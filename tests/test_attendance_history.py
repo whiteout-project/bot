@@ -103,3 +103,37 @@ def test_empty_alliance_returns_nothing(tmp_path, monkeypatch):
     _setup_dbs(tmp_path, monkeypatch)
     assert ah.history_players(999) == []
     assert ah.player_timeline(999, 100) == []
+
+
+def _add_manual_session(tmp_path):
+    """Manual marking pre-fills every member as not_recorded and stores the
+    menu label ("Canyon Clash") as the event type."""
+    with sqlite3.connect(tmp_path / "attendance.sqlite") as c:
+        for pid, st, sub in (("100", "absent", "Legion 1"), ("100", "not_recorded", "Legion 2"),
+                             ("300", "not_recorded", "Legion 2")):
+            c.execute(
+                "INSERT INTO attendance_records (session_id, session_name, event_type, "
+                "event_date, player_id, player_name, alliance_id, alliance_name, status, "
+                "points, event_subtype) VALUES (?, 'm', 'Canyon Clash', '2026-05-12', ?, 'x', "
+                "'1', 'A', ?, 0, ?)",
+                (f"m-{sub}", pid, st, sub),
+            )
+        c.commit()
+
+
+def test_not_recorded_rows_are_hidden(tmp_path, monkeypatch):
+    _setup_dbs(tmp_path, monkeypatch)
+    _add_manual_session(tmp_path)
+    tl = ah.player_timeline(1, 100)
+    assert all(r["status"] != "not_recorded" for r in tl)
+    assert len(tl) == 5
+    fids = {p["fid"] for p in ah.history_players(1)}
+    assert 300 not in fids   # only placeholder rows -> no history
+
+
+def test_manual_labels_group_with_ocr_events(tmp_path, monkeypatch):
+    _setup_dbs(tmp_path, monkeypatch)
+    _add_manual_session(tmp_path)
+    s = ah.summarize(ah.player_timeline(1, 100))
+    assert "Canyon Clash" not in s
+    assert s["canyon_clash"]["present"] == 1 and s["canyon_clash"]["absent"] == 1

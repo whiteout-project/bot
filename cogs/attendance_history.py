@@ -10,7 +10,7 @@ from datetime import datetime
 import discord
 
 from .pimp_my_bot import theme, menu_timeout
-from .attendance_ocr_parsers import EVENT_TYPES
+from .attendance_ocr_parsers import EVENT_TYPES, MANUAL_EVENT_KEYS
 from .bear_track import _isolate_rtl, _ltr_line
 
 logger = logging.getLogger(__name__)
@@ -86,6 +86,7 @@ def history_players(alliance_id: int) -> list[dict]:
                 "SELECT player_id, COUNT(*), MAX(event_date), MAX(player_name) "
                 "FROM attendance_records "
                 "WHERE alliance_id = ? AND CAST(player_id AS INTEGER) > 0 "
+                "AND status != 'not_recorded' "
                 "GROUP BY player_id",
                 (str(alliance_id),),
             ).fetchall()
@@ -130,14 +131,15 @@ def player_timeline(alliance_id: int, fid: int) -> list[dict]:
             rows = conn.execute(
                 "SELECT event_type, event_date, event_subtype, status, points, "
                 "alliance_rank, player_name, session_name FROM attendance_records "
-                "WHERE alliance_id = ? AND player_id = ? ORDER BY event_date DESC",
+                "WHERE alliance_id = ? AND player_id = ? AND status != 'not_recorded' "
+                "ORDER BY event_date DESC",
                 (str(alliance_id), str(fid)),
             ).fetchall()
     except sqlite3.OperationalError:
         return []
     return [
         {
-            "event_type": r[0], "event_date": r[1], "event_subtype": r[2],
+            "event_type": MANUAL_EVENT_KEYS.get(r[0], r[0]), "event_date": r[1], "event_subtype": r[2],
             "status": r[3], "points": r[4] or 0, "alliance_rank": r[5],
             "player_name": r[6], "session_name": r[7],
         }

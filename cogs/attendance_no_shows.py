@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 import discord
 
+from .attendance_ocr_parsers import MANUAL_EVENT_KEYS
 from .bear_track import _isolate_rtl, _ltr_line
 from .pimp_my_bot import theme, check_interaction_user, safe_edit_message, menu_timeout
 
@@ -32,64 +33,90 @@ def _format_rank_line(rank, r):
     )
 
 
+def _stored_event_types(event_types):
+    """OCR keys plus the manual-marking labels that mean the same event."""
+    return [*event_types, *(label for label, key in MANUAL_EVENT_KEYS.items() if key in event_types)]
+
+
+# Manual sessions have no attendance_sessions row; OCR ones are skipped until results are in.
+def _closed_records(alliance_id, event_types, since_date, player_id=None):
+    """Present/absent records of closed sessions, one dict per record, newest first."""
+    stored = _stored_event_types(event_types)
+    placeholders = ",".join("?" for _ in stored)
+    sql = (
+        "SELECT ar.session_id, ar.player_id, ar.player_name, "
+        "COALESCE(s.event_type, ar.event_type) AS et, "
+        "COALESCE(s.event_date, ar.event_date) AS ed, "
+        "ar.status, ar.excused, ar.excused_reason "
+        "FROM attendance_records ar "
+        "LEFT JOIN attendance_sessions s ON s.session_id = ar.session_id "
+        "WHERE ar.alliance_id = ? AND COALESCE(s.awaiting_result, 0) = 0 "
+        f"AND et IN ({placeholders}) AND ar.status IN ('present', 'absent') "
+        "AND (? IS NULL OR ed >= ?) AND (? IS NULL OR ar.player_id = ?) "
+        "ORDER BY ed DESC"
+    )
+    params = [alliance_id, *stored, since_date, since_date, player_id, player_id]
+    with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [{"session_id": sid, "player_id": pid, "name": name,
+             "event_type": MANUAL_EVENT_KEYS.get(et, et), "event_date": (ed or "")[:10],
+             "status": status, "excused": bool(exc), "reason": reason}
+            for sid, pid, name, et, ed, status, exc, reason in rows]
+
+
+def _event_day(rec):
+    """Both legions of one event day share this key, so a player counts once per event."""
+    return str(rec["player_id"]), rec["event_type"], rec["event_date"]
+
+
+def _tally_events(records):
+    """Per player: attended if present in any legion, else one no-show unless every absence is excused."""
+    days = {}
+    for rec in records:
+        days.setdefault(_event_day(rec), []).append(rec)
+    totals = {}
+    for (pid, _et, _ed), recs in days.items():
+        t = totals.setdefault(pid, {"name": "", "attended": 0, "no_shows": 0, "excused": 0})
+        t["name"] = max(t["name"], *(r["name"] or "" for r in recs))
+        if any(r["status"] == "present" for r in recs):
+            t["attended"] += 1
+        elif all(r["excused"] for r in recs):
+            t["excused"] += 1
+        else:
+            t["no_shows"] += 1
+    return totals
+
+
 def compute_no_shows(alliance_id, event_types, since_date=None, min_events=3):
     """Ranked per-player no-show aggregates over closed sessions of the given event types."""
     if not event_types:
         return []
-    placeholders = ",".join("?" for _ in event_types)
-    sql = (
-        "SELECT ar.player_id, MAX(ar.player_name) AS name, "
-        "SUM(ar.status='present') AS attended, "
-        "SUM(ar.status='absent' AND ar.excused=0) AS no_shows, "
-        "SUM(ar.status='absent' AND ar.excused=1) AS excused "
-        "FROM attendance_records ar "
-        "JOIN attendance_sessions s ON s.session_id = ar.session_id "
-        "WHERE s.alliance_id = ? AND s.awaiting_result = 0 "
-        f"AND s.event_type IN ({placeholders}) "
-        "AND (? IS NULL OR s.event_date >= ?) "
-        "GROUP BY ar.player_id"
-    )
-    params = [alliance_id, *event_types, since_date, since_date]
-    with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
-        rows = conn.execute(sql, params).fetchall()
-
+    totals = _tally_events(_closed_records(alliance_id, event_types, since_date))
     out = []
-    for player_id, name, attended, no_shows, excused in rows:
-        attended, no_shows, excused = int(attended or 0), int(no_shows or 0), int(excused or 0)
-        tracked = attended + no_shows + excused
+    for player_id, t in totals.items():
+        tracked = t["attended"] + t["no_shows"] + t["excused"]
         if tracked < min_events:
             continue
-        denom = attended + no_shows
-        rate = (no_shows / denom) if denom else 0.0
+        denom = t["attended"] + t["no_shows"]
+        rate = (t["no_shows"] / denom) if denom else 0.0
         try:
             fid = int(player_id)
         except (TypeError, ValueError):
             continue
-        out.append({"fid": fid, "name": name or str(fid), "attended": attended,
-                    "no_shows": no_shows, "excused": excused, "tracked": tracked, "rate": rate})
+        out.append({"fid": fid, "name": t["name"] or str(fid), "attended": t["attended"],
+                    "no_shows": t["no_shows"], "excused": t["excused"], "tracked": tracked,
+                    "rate": rate})
     out.sort(key=lambda r: (-r["no_shows"], -r["rate"], r["name"].lower()))
     return out
 
 
 def player_no_show_incidents(alliance_id, player_id, event_types, since_date=None):
-    """One player's absent records (excused or not) for the excuse drill-down."""
+    """One player's absences for the excuse drill-down, minus days they attended in the other legion."""
     if not event_types:
         return []
-    placeholders = ",".join("?" for _ in event_types)
-    sql = (
-        "SELECT s.session_id, s.event_type, s.event_date, ar.excused, ar.excused_reason "
-        "FROM attendance_records ar "
-        "JOIN attendance_sessions s ON s.session_id = ar.session_id "
-        "WHERE s.alliance_id = ? AND s.awaiting_result = 0 AND ar.player_id = ? "
-        f"AND ar.status = 'absent' AND s.event_type IN ({placeholders}) "
-        "AND (? IS NULL OR s.event_date >= ?) "
-        "ORDER BY s.event_date DESC"
-    )
-    params = [alliance_id, player_id, *event_types, since_date, since_date]
-    with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
-        rows = conn.execute(sql, params).fetchall()
-    return [{"session_id": sid, "event_type": et, "event_date": ed,
-             "excused": bool(exc), "reason": reason} for sid, et, ed, exc, reason in rows]
+    records = _closed_records(alliance_id, event_types, since_date, player_id)
+    attended = {_event_day(r) for r in records if r["status"] == "present"}
+    return [r for r in records if r["status"] == "absent" and _event_day(r) not in attended]
 
 
 def set_excused(session_id, player_id, excused, reason=None):

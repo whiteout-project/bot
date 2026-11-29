@@ -99,6 +99,9 @@ EVENT_TYPES: dict[str, EventTypeConfig] = {
     ),
 }
 
+# Manual marking stores the menu label as event_type; these map it onto the key above.
+MANUAL_EVENT_KEYS = {"Foundry": "foundry_battle", "Canyon Clash": "canyon_clash"}
+
 
 def detect_kind(event_type: str, ocr_text: str) -> Optional[str]:
     """Which kind (registration/result/...) the OCR matches, or None for a scroll page."""
