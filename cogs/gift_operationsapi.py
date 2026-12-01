@@ -7,6 +7,7 @@ import asyncio
 import sqlite3
 import re
 import random
+import time
 from datetime import datetime
 import discord
 import ssl
@@ -15,6 +16,9 @@ from .pimp_my_bot import theme
 from .browser_headers import get_headers
 
 logger = logging.getLogger('gift')
+
+# The API refuses a delete when its own check says the code is still valid
+REFUSED_DELETE_RETRY_SECONDS = 6 * 60 * 60
 
 class GiftCodeAPI:
     def __init__(self, bot):
@@ -34,7 +38,8 @@ class GiftCodeAPI:
         self.cloudflare_backoff_time = 15
         self.max_backoff_time = 300
         self.current_backoff = self.error_backoff_time
-        
+        self.refused_deletes = {}
+
         if hasattr(bot, 'conn'):
             self.conn = bot.conn
             self.cursor = self.conn.cursor()
@@ -251,7 +256,7 @@ class GiftCodeAPI:
                                         new_codes.append((code, formatted_date, False))
                                     except Exception as e:
                                         self.logger.exception(f"Error inserting new code {code}: {e}")
-                                elif prior[1] == 'invalid':
+                                elif prior[1] == 'invalid' and not self.delete_recently_refused(code):
                                     # API still distributing a code we hold invalid. Don't trust it -
                                     # re-validate ourselves; only our own check can confirm a reactivation.
                                     new_codes.append((code, formatted_date, True))
@@ -578,7 +583,11 @@ class GiftCodeAPI:
             if not from_validation:
                 self.logger.warning(f"Attempted to remove code {giftcode} without validation flag")
                 return False
-            
+
+            if self.delete_recently_refused(giftcode):
+                self.logger.info(f"Not asking the API to remove {giftcode} again: it refused recently because the code is still valid")
+                return False
+
             exists_in_api = await self.check_giftcode(giftcode)
             if not exists_in_api: # Make sure we don't bother API with DELETE if it's not needed
                 self.logger.info(f"Code {giftcode} not found in API - no need to remove")
@@ -609,7 +618,11 @@ class GiftCodeAPI:
                                     await self._safe_commit(self.conn, "remove giftcode")
                                     return True
                                 else:
-                                    self.logger.warning(f"API didn't confirm removal of code {giftcode}: {response_text[:200]}")
+                                    self.refused_deletes[giftcode] = time.monotonic()
+                                    self.logger.warning(
+                                        f"API refused to remove code {giftcode}, its own check says the code is still valid "
+                                        f"({response_text[:200]}). This bot's check disagrees; not retrying for "
+                                        f"{REFUSED_DELETE_RETRY_SECONDS // 3600} hours")
                                     return False
                             except json.JSONDecodeError:
                                 self.logger.warning(f"Invalid JSON response when removing code {giftcode}: {response_text[:200]}")
@@ -626,6 +639,10 @@ class GiftCodeAPI:
             self.logger.exception(f"Unexpected error removing code {giftcode}: {e}")
             return False
             
+    def delete_recently_refused(self, giftcode: str) -> bool:
+        refused_at = self.refused_deletes.get(giftcode)
+        return refused_at is not None and time.monotonic() - refused_at < REFUSED_DELETE_RETRY_SECONDS
+
     async def check_giftcode(self, giftcode: str) -> bool:
         """Check if a gift code exists in the API."""
         try:
