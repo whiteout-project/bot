@@ -3,6 +3,7 @@ Notification event type definitions. Configures icons, durations, and time slots
 """
 import logging
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Tuple
 import pytz
@@ -17,7 +18,7 @@ def get_reference_override(guild_id: Optional[int], event_type: str) -> Optional
     if guild_id is None:
         return None
     try:
-        with sqlite3.connect(_OVERRIDES_DB, timeout=30.0) as conn:
+        with closing(sqlite3.connect(_OVERRIDES_DB, timeout=30.0)) as conn:
             row = conn.execute(
                 "SELECT reference_date FROM event_reference_overrides "
                 "WHERE guild_id = ? AND event_type = ?",
@@ -30,7 +31,7 @@ def get_reference_override(guild_id: Optional[int], event_type: str) -> Optional
 
 def set_reference_override(guild_id: int, event_type: str, reference_date: Optional[str]) -> None:
     """Store or clear (None) a server's reference date override for an event."""
-    with sqlite3.connect(_OVERRIDES_DB, timeout=30.0) as conn:
+    with closing(sqlite3.connect(_OVERRIDES_DB, timeout=30.0)) as conn, conn:
         if reference_date is None:
             conn.execute(
                 "DELETE FROM event_reference_overrides WHERE guild_id = ? AND event_type = ?",

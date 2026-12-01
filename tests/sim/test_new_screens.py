@@ -651,3 +651,406 @@ async def test_add_members_takes_names_from_player_sync(sim, fake_api):
     assert stored is not None, "the members weren't added within 30 seconds"
     assert stored[20001] == ("Synced001", 30, 1)
     assert stored[20010] == ("Player 20010", 0, None), "an ID the API doesn't know keeps the placeholder"
+
+
+# --- Minister day post -------------------------------------------------------------------------
+
+
+async def test_minister_day_post_shows_blocks_and_buttons(sim):
+    import simcord
+    from cogs.minister_post import BLOCK_TITLES
+    with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
+        db.execute("REPLACE INTO reference VALUES ('Research Day channel', ?)", (sim.channel.id,))
+        db.execute("REPLACE INTO reference VALUES ('minister guild id', ?)", (sim.guild.id,))
+        db.execute("REPLACE INTO minister_settings VALUES ('mode', 'fcfs')")
+    post_cog = sim.bot.get_cog("MinisterPost")
+    await post_cog.refresh_day_post("Research Day")
+    stored = sim.env.backend.get_message(sim.channel.id, post_cog.reference("Research Day"))
+    post = simcord.results.to_discord_message(sim.env, stored)
+    assert not post.content
+    assert [f.name for f in post.embeds[0].fields] == list(BLOCK_TITLES)
+    assert labels(post) == ["Sign up", "My Slot"]
+    signup = await sim.click(post, "Sign up", user="member")
+    assert not signup.problems() and "Player ID" in modal_fields(signup), signup.problems()
+    my_slot = await sim.click(post, "My Slot", user="member")
+    assert not my_slot.problems() and my_slot.screen[1], my_slot.problems()
+
+
+# --- Minister sign-up settings -----------------------------------------------------------------
+
+
+def _signup_setting(key):
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        row = db.execute("SELECT value FROM minister_settings WHERE key = ?", (key,)).fetchone()
+    return row and row[0]
+
+
+async def test_minister_signup_settings_toggle_and_close_time(sim):
+    settings = await sim.walk("Minister Scheduling", "Settings")
+    assert "Sign-ups" in labels(settings)
+    screen = await sim.click(settings, "Sign-ups")
+    assert not screen.problems() and title(screen.screen[0]).endswith("Sign-ups"), screen.problems()
+    toggled = await sim.click(screen.screen[0], "Open Registration: Off")
+    assert not toggled.problems() and _signup_setting("open_registration") == "1", toggled.problems()
+    shown = await sim.click(toggled.screen[0], "Close Time")
+    refused = await sim.submit_modal(shown, {"Hours before the day starts": "99"})
+    assert not refused.problems() and "was not changed" in _description(refused.screen[0]), refused.problems()
+    saved = await sim.submit_modal(await sim.click(refused.screen[0], "Close Time"), {"Hours before the day starts": "6"})
+    assert not saved.problems() and "6 hours before the day starts" in _description(saved.screen[0])
+    back = await sim.click(saved.screen[0], "Back")
+    assert not back.problems() and "Sign-ups" in labels(back.screen[0])
+
+
+async def test_minister_signup_mode_change_asks_first_and_keeps_data(sim):
+    settings = await sim.walk("Minister Scheduling", "Settings", "Sign-ups")
+    asked = await sim.select(settings, "Choose the sign-up mode...", "Apply")
+    assert not asked.problems() and asked.screen[1], asked.problems()
+    assert "kept" in _description(asked.screen[0]) and _signup_setting("mode") is None
+    done = await sim.click(asked.screen[0], "Confirm")
+    assert not done.problems() and _signup_setting("mode") == "apply", done.problems()
+    assert "**Mode**: Apply" in _description(sim.current(settings))
+
+
+# --- Minister identity step --------------------------------------------------------------------
+
+
+async def _identity_post(sim, monkeypatch):
+    import simcord
+    import cogs.minister_post as mp
+    reached = []
+
+    async def next_step(interaction, fid):
+        reached.append(fid)
+        await interaction.response.send_message("Registered.", ephemeral=True)
+
+    async def signup_clicked(view, interaction):
+        await mp.IdentityFlow(view.cog.bot, view.cog.svs_conn, view.cog.users_conn, next_step).start(interaction)
+
+    monkeypatch.setattr(mp.DayPostView, "signup_clicked", signup_clicked)
+    with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
+        db.execute("REPLACE INTO reference VALUES ('Research Day channel', ?)", (sim.channel.id,))
+        db.execute("REPLACE INTO reference VALUES ('minister guild id', ?)", (sim.guild.id,))
+        db.execute("REPLACE INTO minister_settings VALUES ('mode', 'fcfs')")
+    with closing(sqlite3.connect("db/users.sqlite")) as db, db:
+        db.execute("INSERT INTO users (fid, nickname, furnace_lv, kid, alliance) VALUES (10004, 'Player 10004', 0, 1, '1')")
+    post_cog = sim.bot.get_cog("MinisterPost")
+    await post_cog.refresh_day_post("Research Day")
+    sim.bot.add_view(mp.DayPostView(post_cog, "Research Day", "fcfs", False))
+    stored = sim.env.backend.get_message(sim.channel.id, post_cog.reference("Research Day"))
+    return simcord.results.to_discord_message(sim.env, stored), reached
+
+
+async def test_minister_identity_first_sign_up_then_no_pop_up(sim, monkeypatch):
+    post, reached = await _identity_post(sim, monkeypatch)
+    shown = await sim.click(post, "Sign up", user="member")
+    assert list(modal_fields(shown)) == ["Player ID", "Alliance tag", "In-game name"]
+    done = await sim.submit_modal(shown, {"Player ID": "10001", "Alliance tag": "[SiR]"}, user="member")
+    assert not done.problems() and reached == [10001], done.problems()
+    again = await sim.click(post, "Sign up", user="member")
+    assert not again.problems() and again.result.modal is None and reached == [10001, 10001], again.problems()
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        assert db.execute("SELECT alliance_tag FROM minister_players WHERE fid = 10001").fetchone() == ("SiR",)
+
+
+async def test_minister_identity_refusals_and_typed_name(sim, monkeypatch):
+    post, reached = await _identity_post(sim, monkeypatch)
+    expected = {"abc": "as a number", "99999": "Ask a leader to add you", "10001": "Ask a leader if it is yours"}
+    with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
+        db.execute("INSERT INTO minister_players (fid, discord_id) VALUES (10001, 1)")
+    for text, wording in expected.items():
+        shown = await sim.click(post, "Sign up", user="member")
+        reply = await sim.submit_modal(shown, {"Player ID": text, "Alliance tag": "SiR"}, user="member")
+        assert not reply.problems(), reply.problems()
+        assert wording in _description(reply.screen[0]), (text, _description(reply.screen[0]))
+        assert labels(reply.screen[0]) == ["Try again"]
+    shown = await sim.click(post, "Sign up", user="global")
+    bad_tag = await sim.submit_modal(shown, {"Player ID": "10004", "Alliance tag": "ab"}, user="global")
+    assert "3 letters or digits" in _description(bad_tag.screen[0]) and labels(bad_tag.screen[0]) == ["Try again"]
+    retry = await sim.click(bad_tag.screen[0], "Try again", user="global")
+    no_name = await sim.submit_modal(retry, {"Player ID": "10004", "Alliance tag": "abc"}, user="global")
+    assert "in-game name" in _description(no_name.screen[0]) and reached == []
+    retry = await sim.click(no_name.screen[0], "Try again", user="global")
+    done = await sim.submit_modal(retry, {"Player ID": "10004", "Alliance tag": "abc", "In-game name": "Phatty"},
+                                  user="global")
+    assert not done.problems() and reached == [10004], done.problems()
+    with closing(sqlite3.connect("db/users.sqlite")) as db:
+        assert db.execute("SELECT nickname FROM users WHERE fid = 10004").fetchone() == ("Phatty",)
+
+
+# --- Minister custom fields --------------------------------------------------------------------
+
+
+async def test_minister_fields_view_renders_and_opens_pickers(sim):
+    from cogs.minister_leaders import FieldsView
+    cog = sim.bot.get_cog("MinisterLeaders")
+
+    async def back(interaction):
+        await interaction.response.edit_message(content=None, embed=None, view=None)
+
+    view = FieldsView(cog, "Research Day", back)
+    message = await sim.bot.get_channel(sim.channel.id).send(embed=view.build_embed(), view=view)
+    await sim.env.settle()
+    shown = sim.current(message)
+    assert labels(shown) == ["Add Preset", "Add Custom", "Remove", "Rank By", "Back"]
+    assert "Research speedups" in shown.embeds[0].description
+    for button in ("Add Preset", "Remove", "Rank By"):
+        picker = await sim.click(sim.current(message), button)
+        assert not picker.problems() and "Back" in labels(picker.screen[0]), picker.problems()
+        assert not (await sim.click(picker.screen[0], "Back")).problems()
+    custom = await sim.click(sim.current(message), "Add Custom")
+    assert not custom.problems() and "Field name" in modal_fields(custom), custom.problems()
+
+
+# --- Minister leaders' panel -------------------------------------------------------------------
+
+
+def _sim_click_ok(click):
+    return click.result.acknowledged and not click.raised and not click.logged
+
+
+async def _leaders_panel(sim):
+    import simcord
+    role = sim.guild.create_role("Leaders")
+    sim.users["leader"] = sim.guild.add_member(sim.env.create_user("leader"), roles=[role])
+    with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
+        db.execute("REPLACE INTO reference VALUES ('minister guild id', ?)", (sim.guild.id,))
+        db.execute("REPLACE INTO minister_settings VALUES ('mode', 'apply')")
+        db.execute("REPLACE INTO minister_settings VALUES ('cycle_started_at', '2026-01-01T00:00:00+00:00')")
+        db.execute("REPLACE INTO minister_settings VALUES ('leaders_channel', ?)", (str(sim.channel.id),))
+        db.execute("REPLACE INTO minister_settings VALUES ('leader_role', ?)", (str(role.id),))
+        db.execute("""INSERT INTO minister_applications (fid, appointment_type, window_from, window_until, field_values,
+                      submitted_at, source, draft_time) VALUES (10001, 'Research Day', 13, 20,
+                      '{"Research speedups": 1500}', '2026-11-15T12:00:00', 'button', '14:15')""")
+        db.execute("INSERT INTO minister_players (fid, alliance_tag) VALUES (10001, 'SiR')")
+    leaders = sim.bot.get_cog("MinisterLeaders")
+    assert await leaders.refresh_panel()
+    stored = sim.env.backend.get_message(sim.channel.id, sim.bot.get_cog("MinisterPost").reference("leaders panel"))
+    return simcord.results.to_discord_message(sim.env, stored)
+
+
+async def test_minister_leaders_panel_refuses_members_and_opens_private_day_screens(sim):
+    panel = await _leaders_panel(sim)
+    assert not panel.content and labels(panel) == ["Construction Day", "Research Day", "Troops Training Day",
+                                                   "Start New Cycle", "Sheet Settings"]
+    refused = await sim.click(panel, "Research Day", user="member")
+    assert not refused.problems() and refused.screen[1], refused.problems()
+    assert "Only leaders can use this" in _description(refused.screen[0])
+    for user in ("leader", "owner"):
+        day = await sim.click(panel, "Research Day", user=user)
+        assert not day.problems() and day.screen[1], (user, day.problems())
+        assert labels(day.screen[0]) == ["Applications", "Suggest Schedule", "Edit Slots", "Fill Day", "Publish",
+                                          "Fields", "Close Sign-ups"]
+    applications = await sim.click(day.screen[0], "Applications")
+    assert _sim_click_ok(applications) and "[SiR] Frosty" in _description(applications.screen[0]).replace("\u202a", "").replace("\u202c", "")
+    back = await sim.click(applications.screen[0], "Back")
+    assert _sim_click_ok(back) and labels(back.screen[0])[0] == "Applications"
+    fields = await sim.click(back.screen[0], "Fields")
+    assert _sim_click_ok(fields) and "Research speedups" in _description(fields.screen[0])
+
+
+async def test_minister_leaders_publish_confirms_and_updates_the_day_screen(sim):
+    panel = await _leaders_panel(sim)
+    day = await sim.click(panel, "Research Day", user="leader")
+    asked = await sim.click(day.screen[0], "Publish", user="leader")
+    assert not asked.problems() and asked.screen[1] and "1 player" in _description(asked.screen[0]), asked.problems()
+    done = await sim.click(asked.screen[0], "Publish", user="leader")
+    assert _sim_click_ok(done), (done.raised, done.logged)
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        assert db.execute("SELECT time, source FROM appointments WHERE fid = 10001").fetchone() == ("14:15", "apply")
+    assert "Published" in _description(sim.current(day.screen[0]))
+
+
+async def test_minister_leaders_panel_from_settings_menu(sim):
+    await _leaders_panel(sim)
+    days = await sim.walk("Minister Scheduling", "Leaders' Panel")
+    assert labels(days)[-1] == "Back" and title(days).endswith("Leaders' Panel")
+    day = await sim.click(days, "Research Day")
+    assert not day.problems() and labels(day.screen[0])[-1] == "Back", day.problems()
+    closed = await sim.click(day.screen[0], "Close Sign-ups")
+    assert not closed.problems() and "Reopen Sign-ups" in labels(closed.screen[0]), closed.problems()
+    back = await sim.click(closed.screen[0], "Back")
+    assert not back.problems() and title(back.screen[0]).endswith("Leaders' Panel")
+    menu = await sim.click(back.screen[0], "Back")
+    assert not menu.problems() and "Leaders' Panel" in labels(menu.screen[0])
+
+
+async def test_minister_leaders_suggest_then_publish(sim):
+    panel = await _leaders_panel(sim)
+    day = await sim.click(panel, "Research Day", user="leader")
+    asked = await sim.click(day.screen[0], "Suggest Schedule", user="leader")
+    assert _sim_click_ok(asked) and asked.screen[1]
+    assert "This replaces 1 draft slot that isn't locked" in _description(asked.screen[0])
+    suggested = await sim.click(asked.screen[0], "Suggest", user="leader")
+    assert _sim_click_ok(suggested), (suggested.raised, suggested.logged)
+    assert "Draft** (1)" in _description(sim.current(day.screen[0]))
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        drafted = db.execute("SELECT draft_time FROM minister_applications WHERE fid = 10001").fetchone()[0]
+        assert drafted and db.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
+    back = await sim.click(sim.current(day.screen[0]), "Back", user="leader")
+    asked = await sim.click(back.screen[0], "Publish", user="leader")
+    done = await sim.click(asked.screen[0], "Publish", user="leader")
+    assert _sim_click_ok(done), (done.raised, done.logged)
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        assert db.execute("SELECT time FROM appointments WHERE fid = 10001").fetchone() == (drafted,)
+
+
+async def test_minister_leaders_edit_slots_adds_a_player_by_id(sim):
+    panel = await _leaders_panel(sim)
+    day = await sim.click(panel, "Research Day", user="owner")
+    edit = await sim.click(day.screen[0], "Edit Slots", user="owner")
+    assert _sim_click_ok(edit) and "Move Discord Link" in labels(edit.screen[0])
+    block = await sim.select(edit.screen[0], "Pick a six-hour block…", "18:00–23:45 · 0 booked", user="owner")
+    assert _sim_click_ok(block), (block.raised, block.logged)
+    slot = await sim.select(block.screen[0], "Pick a slot…", "20:00 · free", user="owner")
+    shown = await sim.click(slot.screen[0], "Add Player", user="owner")
+    added = await sim.submit_modal(shown, {"Player ID": "777", "In-game name": "Outsider", "Alliance tag": "ABC"},
+                                   user="owner")
+    assert _sim_click_ok(added), (added.raised, added.logged)
+    assert "[ABC] Outsider is booked at 20:00" in _description(added.screen[0]).replace("\u202a", "").replace("\u202c", "")
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        assert db.execute("SELECT time, alliance_tag FROM appointments WHERE fid = 777").fetchone() == ("20:00", "ABC")
+
+
+async def test_minister_leaders_start_new_cycle_archives_and_clears(sim):
+    panel = await _leaders_panel(sim)
+    with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
+        db.execute("REPLACE INTO reference VALUES ('minister log channel', ?)", (sim.channel.id,))
+        db.execute("INSERT INTO appointments (fid, appointment_type, time, alliance, alliance_tag, source) "
+                   "VALUES (10001, 'Research Day', '14:15', 0, 'SiR', 'apply')")
+    refused = await sim.click(panel, "Start New Cycle", user="leader")
+    assert _sim_click_ok(refused) and "Global Admins and Server Admins" in _description(refused.screen[0])
+    asked = await sim.click(panel, "Start New Cycle", user="owner")
+    assert _sim_click_ok(asked) and asked.screen[1] and "Event Archive" in _description(asked.screen[0])
+    done = await sim.click(asked.screen[0], "Start New Cycle", user="owner")
+    assert _sim_click_ok(done), (done.raised, done.logged)
+    result = sim.current(asked.screen[0])
+    assert "New cycle started" in _description(result) and labels(result) == []
+    assert "Start New Cycle" in labels(sim.current(panel))
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        assert db.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM minister_applications").fetchone()[0] == 0
+        assert db.execute("SELECT alliance_tag FROM minister_archive_appointments").fetchone() == ("SiR",)
+
+# --- Minister Google Sheet import ----------------------------------------------------------------
+
+SHEET_CSV = ("\ufeffTimestamp,Player ID,Name,Day,From,Until\n"
+             "11/16/2026 13:05:22,10001,Frosty,Construction,13,18\n")
+
+
+class _SheetContent:
+    async def iter_chunked(self, size):
+        yield SHEET_CSV.encode("utf-8")
+
+
+class _SheetResponse:
+    status, content_type, content = 200, "text/csv", _SheetContent()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _SheetSession:
+    def __init__(self, **kwargs):
+        pass
+
+    def get(self, url, **kwargs):
+        return _SheetResponse()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+async def test_minister_sheet_settings_link_then_mapping_preview(sim):
+    from cogs.minister_sheet import LINK_REFUSED, PRIVACY_LINE
+    await _leaders_panel(sim)
+    sim.bot.get_cog("MinisterSheet").session_factory = _SheetSession
+    days = await sim.walk("Minister Scheduling", "Leaders' Panel")
+    shown = await sim.click(days, "Sheet Settings")
+    assert shown.result.modal is not None and "Link of the response sheet" in modal_fields(shown)
+    refused = await sim.submit_modal(shown, {"Link of the response sheet": "https://example.com/sheet"})
+    assert not refused.problems() and LINK_REFUSED in _description(refused.screen[0]), refused.problems()
+    again = await sim.click(refused.screen[0], "Set Link")
+    linked = await sim.submit_modal(again, {"Link of the response sheet":
+                                            "https://docs.google.com/spreadsheets/d/AbC/edit#gid=0"})
+    assert not linked.problems(), linked.problems()
+    text = _description(linked.screen[0])
+    assert PRIVACY_LINE in text and "Still to map: Player ID, Day" in text
+    picked = await sim.select(linked.screen[0], "Player ID column…", "Player ID: Player ID")
+    page = await sim.click(picked.screen[0], "Next")
+    picked = await sim.select(page.screen[0], "Day column…", "Day: Day")
+    assert _sim_click_ok(picked) and "Map **Player ID**, **Day** and **Timestamp**" in _description(picked.screen[0])
+    picked = await sim.select(picked.screen[0], "Available from column…", "Available from: From")
+    picked = await sim.select(picked.screen[0], "Available until column…", "Available until: Until")
+    page = await sim.click(picked.screen[0], "Next")
+    picked = await sim.select(page.screen[0], "Timestamp column…", "Timestamp: Timestamp")
+    assert _sim_click_ok(picked) and "`10001` · No name · Construction Day" in _description(picked.screen[0])
+    assert "Every column the import needs is mapped." in _description(picked.screen[0])
+    back = await sim.click(picked.screen[0], "Back")
+    assert not back.problems() and "Import Now" in labels(back.screen[0]), back.problems()
+    imported = await sim.click(back.screen[0], "Import Now")
+    assert _sim_click_ok(imported) and "Imported 1, 0 problems." in _description(sim.current(back.screen[0]))
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        assert db.execute("SELECT window_from, window_until, source FROM minister_applications WHERE fid = 10001 "
+                          "AND appointment_type = 'Construction Day'").fetchone() == (13, 18, "sheet")
+
+
+
+async def test_minister_sheet_buttons_on_the_public_panel(sim):
+    import json
+    from cogs.minister_sheet import SHEET_REMOVED
+    with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
+        db.execute("REPLACE INTO minister_settings VALUES ('sheet_url', ?)",
+                   ("https://docs.google.com/spreadsheets/d/AbC/edit",))
+        db.execute("REPLACE INTO minister_settings VALUES ('sheet_mapping', ?)",
+                   (json.dumps({"id": "Player ID", "day": "Day", "from": "From", "until": "Until",
+                                "timestamp": "Timestamp"}),))
+    panel = await _leaders_panel(sim)
+    sim.bot.get_cog("MinisterSheet").session_factory = _SheetSession
+    assert labels(panel)[-3:] == ["Sheet Settings", "Import Now", "Sheet Problems"]
+    imported = await sim.click(panel, "Import Now", user="leader")
+    assert _sim_click_ok(imported) and imported.screen[1], (imported.raised, imported.logged)
+    assert "Imported 1, 0 problems." in _description(sim.current(imported.screen[0]))
+    problems = await sim.click(panel, "Sheet Problems", user="leader")
+    assert not problems.problems() and problems.screen[1], problems.problems()
+    assert "Every row from the sheet was imported." in _description(problems.screen[0])
+    settings = await sim.click(panel, "Sheet Settings", user="leader")
+    assert _sim_click_ok(settings) and settings.screen[1], (settings.raised, settings.logged)
+    screen = sim.current(settings.screen[0])
+    assert "Every column the import needs is mapped." in _description(screen) and "Back" not in labels(screen)
+    asked = await sim.click(screen, "Remove Sheet", user="leader")
+    assert _sim_click_ok(asked) and asked.screen[1] and "Remove the sheet?" in asked.screen[0].embeds[0].title
+    done = await sim.click(asked.screen[0], "Remove Sheet", user="leader")
+    assert _sim_click_ok(done), (done.raised, done.logged)
+    after = sim.current(screen)
+    assert SHEET_REMOVED in _description(after) and labels(after) == ["Set Link"]
+    assert labels(sim.current(panel))[-1] == "Sheet Settings"
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        assert db.execute("SELECT COUNT(*) FROM minister_settings WHERE key LIKE 'sheet_%'").fetchone()[0] == 0
+        assert db.execute("SELECT source FROM minister_applications WHERE appointment_type = 'Construction Day'"
+                          ).fetchone() == ("sheet",)
+
+# --- Minister Event Archive ----------------------------------------------------------------------
+
+
+async def test_minister_event_archive_saves_then_clears(sim):
+    with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
+        db.execute("REPLACE INTO reference VALUES ('minister log channel', ?)", (sim.channel.id,))
+        db.execute("INSERT INTO appointments (fid, appointment_type, time, alliance, alliance_tag, source) "
+                   "VALUES (10001, 'Research Day', '14:15', 0, 'SiR', 'button')")
+    archive = await sim.walk("Minister Scheduling", "Event Archive")
+    shown = await sim.click(archive, "Save Current Schedule")
+    saved = await sim.submit_modal(shown, {"Archive Name": "SvS Sim"})
+    assert not saved.raised and not saved.logged, (saved.raised, saved.logged)
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        assert db.execute("SELECT archive_name FROM minister_archives").fetchall() == [("SvS Sim",)]
+    assert "Archive Created" in saved.screen[0].embeds[0].title
+    cleared = await sim.click(saved.screen[0], "Yes, Clear All")
+    assert not cleared.raised and not cleared.logged, (cleared.raised, cleared.logged)
+    with closing(sqlite3.connect("db/svs.sqlite")) as db:
+        assert db.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0

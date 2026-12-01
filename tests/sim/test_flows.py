@@ -1,8 +1,11 @@
 """Behaviour that is tedious to check by hand: permission tiers, missing Administrator,
 expired menus, the menu timeout setting and stale confirmations."""
+import sqlite3
+from contextlib import closing
+
 import pytest
 
-from sim_harness import SETTINGS_TITLE, labels, title
+from sim_harness import SETTINGS_TITLE, labels, modal_fields, title
 
 pytestmark = pytest.mark.asyncio
 
@@ -119,3 +122,90 @@ async def test_restart_button_relaunches_in_place_in_a_container(sim, monkeypatc
     await sim.env.advance_time(5)
     assert relaunched, "the bot exited instead of relaunching in place"
     assert not click.raised
+
+
+# --- Minister sign-up, first come first served -------------------------------------------------
+
+
+def _description(message):
+    return message.embeds[0].description or ""
+
+
+def _post_lines(post):
+    return "\n".join(field.value for field in post.embeds[0].fields).replace("‪", "").replace("‬", "")
+
+
+def _option_starting(message, placeholder, prefix):
+    menu = next(item for row in message.components for item in row.children
+                if getattr(item, "placeholder", None) == placeholder)
+    return next(option.label for option in menu.options if option.label.startswith(prefix))
+
+
+async def _day_post(sim, mode="fcfs"):
+    import simcord
+    with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
+        db.execute("REPLACE INTO reference VALUES ('Research Day channel', ?)", (sim.channel.id,))
+        db.execute("REPLACE INTO reference VALUES ('minister guild id', ?)", (sim.guild.id,))
+        db.execute("REPLACE INTO minister_settings VALUES ('mode', ?)", (mode,))
+    with closing(sqlite3.connect("db/users.sqlite")) as db, db:
+        db.execute("INSERT INTO users (fid, nickname, furnace_lv, kid, alliance) VALUES (10004, 'Player 10004', 0, 1, '1')")
+    post_cog = sim.bot.get_cog("MinisterPost")
+    await post_cog.refresh_day_post("Research Day")
+    stored = sim.env.backend.get_message(sim.channel.id, post_cog.reference("Research Day"))
+    return simcord.results.to_discord_message(sim.env, stored)
+
+
+async def _sign_up(sim, post):
+    shown = await sim.click(post, "Sign up", user="member")
+    assert list(modal_fields(shown)) == ["Player ID", "Alliance tag", "In-game name"]
+    picker = await sim.submit_modal(shown, {"Player ID": "10004", "Alliance tag": "[LOL]", "In-game name": "Phatty"},
+                                    user="member")
+    assert not picker.problems() and labels(picker.screen[0]) == ["Book", "Change Tag"], picker.problems()
+    block = _option_starting(picker.screen[0], "Pick a six-hour block…", "12:00")
+    chosen = await sim.select(picker.screen[0], "Pick a six-hour block…", block, user="member")
+    take = next(label for label in labels(chosen.screen[0]) if label.startswith("Book "))
+    return await sim.click(chosen.screen[0], take, user="member"), take.removeprefix("Book ")
+
+
+async def test_minister_fcfs_sign_up_takes_a_slot(sim):
+    post = await _day_post(sim)
+    done, time = await _sign_up(sim, post)
+    assert not done.problems(), done.problems()
+    message, ephemeral = done.screen
+    assert ephemeral and _description(message) == f"You're registered for Research Day at {time} UTC"
+    assert labels(message) == ["Change Time", "Cancel My Slot", "Change Tag"]
+    assert f"`{time}` [LOL] Phatty" in _post_lines(sim.current(post))
+
+
+async def test_minister_my_slot_cancels_the_booking(sim):
+    post = await _day_post(sim)
+    _, time = await _sign_up(sim, post)
+    my_slot = await sim.click(post, "My Slot", user="member")
+    assert not my_slot.problems() and labels(my_slot.screen[0]) == ["Change Time", "Cancel My Slot", "Change Tag"]
+    cancelled = await sim.click(my_slot.screen[0], "Cancel My Slot", user="member")
+    assert not cancelled.problems() and "is canceled" in _description(cancelled.screen[0])
+    assert not labels(cancelled.screen[0])
+    assert f"`{time}` open" in _post_lines(sim.current(post))
+
+
+async def test_minister_apply_window_then_form_confirms(sim):
+    post = await _day_post(sim, "apply")
+    shown = await sim.click(post, "Apply", user="member")
+    saved = await sim.submit_modal(shown, {"Player ID": "10004", "Alliance tag": "[LOL]", "In-game name": "Phatty"},
+                                   user="member")
+    assert not saved.problems() and labels(saved.screen[0]) == ["Continue"], saved.problems()
+    form = await sim.click(saved.screen[0], "Continue", user="member")
+    fields = ["Online from", "Online until", "Research speedups"]
+    assert not form.problems() and list(modal_fields(form)) == fields, form.problems()
+    answers = {"Online from": ["20"], "Online until": ["3"], "Research speedups": "lots"}
+    bad = await sim.submit_modal(form, answers, user="member")
+    assert not bad.problems() and "Research speedups" in _description(bad.screen[0]), bad.problems()
+    assert labels(bad.screen[0]) == ["Try again"]
+    form = await sim.click(bad.screen[0], "Try again", user="member")
+    done = await sim.submit_modal(form, {**answers, "Research speedups": "1.5k"}, user="member")
+    assert not done.problems(), done.problems()
+    message, ephemeral = done.screen
+    assert ephemeral and "20:00 to 03:00 UTC" in _description(message)
+    assert "**Research speedups:** 1,500" in _description(message)
+    assert labels(message) == ["Edit Application", "Withdraw", "Change Tag"]
+    assert "1 applied" in _description(sim.current(post))

@@ -5,11 +5,48 @@ import discord
 from discord.ext import commands
 import sqlite3
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import NamedTuple
 import json
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout, check_interaction_user
+from .permission_handler import PermissionManager
+from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout, check_interaction_user, count_text
+from .minister_signup import (
+    CYCLE_LOCK, EVENT_NAME, LTR_CLOSE, LTR_OPEN, SLOT_MODE_NAMES, alliance_name, cycle_archive_name,
+    ensure_signup_schema, slot_label, write_archive,
+)
 
 logger = logging.getLogger('bot')
+
+
+class Actor(NamedTuple):
+    id: int
+    display_name: str
+    avatar: object = None
+
+
+def archive_line(alliance_conn: sqlite3.Connection, row: tuple) -> str:
+    time, fid, nickname, alliance_id, tag = row
+    label = slot_label(alliance_name(alliance_conn, alliance_id), tag)
+    prefix = f"{label} " if label else ""
+    return f"`{time}` - {prefix}{LTR_OPEN}{nickname}{LTR_CLOSE} - {fid}"
+
+
+def archive_menu_embed(notice: str | None = None) -> discord.Embed:
+    menu = (
+        f"Manage minister schedule archives and change history:\n\n"
+        f"Available Operations\n"
+        f"{theme.middleDivider}\n\n"
+        f"{theme.saveIcon} **Save Current Schedule**\n"
+        f"└ Archive current minister appointments\n\n"
+        f"{theme.archiveIcon} **View Archives**\n"
+        f"└ Browse previously saved archives\n\n"
+        f"{theme.documentIcon} **Current Change History**\n"
+        f"└ See all changes made since the last archive\n\n"
+        f"{theme.lowerDivider}"
+    )
+    description = menu if notice is None else f"{theme.verifiedIcon} **{notice}**\n\n{menu}"
+    return discord.Embed(title=f"{theme.documentIcon} Minister Schedule Archives", description=description,
+                         color=theme.emColor1 if notice is None else theme.emColor3)
 
 class ArchiveDetailsView(discord.ui.View):
     def __init__(self, bot, cog, archive_id, archive_info, type_counts):
@@ -51,7 +88,7 @@ class ArchiveAppointmentsView(discord.ui.View):
         self.cog = cog
         self.archive_id = archive_id
         self.appointment_type = appointment_type
-        self.appointments = appointments  # List of (time, fid, nickname, alliance) tuples sorted by time
+        self.appointments = appointments  # List of (time, fid, nickname, alliance, alliance_tag) tuples sorted by time
         self.page = page
         self.max_page = (len(appointments) - 1) // 25 if appointments else 0
 
@@ -221,12 +258,6 @@ class ClearAfterSaveView(discord.ui.View):
     async def no_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.cog.show_archive_menu(interaction)
 
-    @discord.ui.button(label="Back to Main Menu", style=discord.ButtonStyle.primary, emoji=f"{theme.backIcon}")
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        minister_menu_cog = self.bot.get_cog("MinisterMenu")
-        if minister_menu_cog:
-            await minister_menu_cog.show_minister_channel_menu(interaction)
-
 class DeleteArchiveConfirmView(discord.ui.View):
     def __init__(self, bot, cog, archive_id, archive_info):
         super().__init__(timeout=confirm_timeout())
@@ -286,8 +317,7 @@ class SaveArchiveModal(discord.ui.Modal, title="Save Minister Schedule Archive")
         super().__init__()
         self.cog = cog
 
-        # Generate default name based on current date
-        default_name = datetime.now().strftime("SvS %Y-%m-%d")
+        default_name = cog.default_archive_name()
 
         self.archive_name = discord.ui.TextInput(
             label="Archive Name",
@@ -301,7 +331,7 @@ class SaveArchiveModal(discord.ui.Modal, title="Save Minister Schedule Archive")
     async def on_submit(self, interaction: discord.Interaction):
         archive_name = self.archive_name.value.strip()
         if not archive_name:
-            archive_name = datetime.now().strftime("SvS %Y-%m-%d")
+            archive_name = self.cog.default_archive_name()
 
         await self.cog.save_current_schedule(interaction, archive_name)
 
@@ -419,6 +449,10 @@ class MinisterArchive(commands.Cog):
                 FOREIGN KEY (archive_id) REFERENCES minister_archives(archive_id)
             );
         """)
+        self.svs_cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_minister_archive_fid "
+            "ON minister_archive_appointments(fid, appointment_type, archive_id)"
+        )
 
         self.svs_cursor.execute("""
             CREATE TABLE IF NOT EXISTS minister_change_history (
@@ -439,6 +473,7 @@ class MinisterArchive(commands.Cog):
             );
         """)
 
+        ensure_signup_schema(self.svs_conn)
         self.svs_conn.commit()
 
     async def cog_unload(self):
@@ -450,128 +485,82 @@ class MinisterArchive(commands.Cog):
             pass
 
     async def is_global_admin(self, user_id: int) -> bool:
-        """Check if user is a global admin"""
-        minister_menu_cog = self.bot.get_cog("MinisterMenu")
-        if minister_menu_cog:
-            is_admin, is_global_admin, _ = await minister_menu_cog.get_admin_permissions(user_id)
-            return is_global_admin
-        return False
+        return PermissionManager.is_admin(user_id)[1]
 
-    async def show_archive_menu(self, interaction: discord.Interaction):
+    async def show_archive_menu(self, interaction: discord.Interaction, notice: str | None = None):
         """Show the main archive menu"""
         # Check global admin permission
         if not await self.is_global_admin(interaction.user.id):
             await interaction.response.send_message(f"{theme.deniedIcon} Only global administrators can access archives.", ephemeral=True)
             return
 
-        embed = discord.Embed(
-            title=f"{theme.documentIcon} Minister Schedule Archives",
-            description=(
-                f"Manage minister schedule archives and change history:\n\n"
-                f"Available Operations\n"
-                f"{theme.middleDivider}\n\n"
-                f"{theme.saveIcon} **Save Current Schedule**\n"
-                f"└ Archive current minister appointments\n\n"
-                f"{theme.archiveIcon} **View Archives**\n"
-                f"└ Browse previously saved archives\n\n"
-                f"{theme.documentIcon} **Current Change History**\n"
-                f"└ See all changes made since the last archive\n\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
-
         view = ArchiveMenuView(self.bot, self)
-        await safe_edit_message(interaction, embed=embed, view=view)
+        await safe_edit_message(interaction, embed=archive_menu_embed(notice), view=view, content=None)
+
+    def default_archive_name(self, now: datetime | None = None) -> str:
+        post = self.bot.get_cog("MinisterPost")
+        now = now or datetime.now(timezone.utc)
+        saturday = post.battle_saturday(now) if post else None
+        return cycle_archive_name(saturday or now.date())
+
+    def appointment_count(self) -> int:
+        return self.svs_conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0]
+
+    def archive_now(self, name: str, actor_id: int, actor_name: str, finished_saturday=None) -> int:
+        with self.svs_conn:
+            archive_id = write_archive(self.svs_conn, self.users_conn, name, actor_id, actor_name)
+            if finished_saturday is not None:
+                self.svs_conn.execute("INSERT OR REPLACE INTO minister_settings (key, value) VALUES (?, ?)",
+                                      ("last_archived_saturday", finished_saturday.isoformat()))
+        return archive_id
+
+    async def log_archive(self, actor, archive_id: int, name: str) -> None:
+        schedule = self.bot.get_cog("MinisterSchedule")
+        if not schedule:
+            return
+        saved = self.svs_conn.execute("SELECT COUNT(*) FROM minister_archive_appointments WHERE archive_id = ?",
+                                      (archive_id,)).fetchone()[0]
+        details = {"archive_id": archive_id, "archive_name": name, "appointment_count": saved}
+        await schedule.log_change(action_type="archive_created", user=actor, additional_data=json.dumps(details),
+                                  archive_id=archive_id)
+
+    async def announce_clear(self, actor, archive_id: int | None, cleared: int) -> None:
+        schedule = self.bot.get_cog("MinisterSchedule")
+        if not schedule:
+            return
+        details = {"archive_id": archive_id, "cleared_count": cleared, "post_archive_clear": True}
+        await schedule.log_change(action_type="clear_all", user=actor, appointment_type="All Types",
+                                  additional_data=json.dumps(details))
+        embed = discord.Embed(
+            title=f"{theme.trashIcon} All Minister Appointments Cleared",
+            description=f"All {cleared} appointments cleared after archiving.\n\nReady for next {EVENT_NAME} prep week.",
+            color=discord.Color.orange()
+        )
+        post = self.bot.get_cog("MinisterPost")
+        if post:
+            await post.post_log(embed, actor, "Cleared by")
+
+    async def save_for_menu(self, name: str, actor) -> tuple[int | None, int]:
+        leaders = self.bot.get_cog("MinisterLeaders")
+        async with CYCLE_LOCK:
+            saved = self.appointment_count()
+            if not saved:
+                return None, 0
+            finished = leaders.finished_cycle() if leaders else None
+            return self.archive_now(name, actor.id, actor.display_name, finished), saved
 
     async def save_current_schedule(self, interaction: discord.Interaction, archive_name: str):
         """Save the current minister schedule to an archive"""
         await interaction.response.defer()
 
         try:
-            # Get current appointments
-            self.svs_cursor.execute("SELECT fid, appointment_type, time, alliance FROM appointments")
-            appointments = self.svs_cursor.fetchall()
-
-            if not appointments:
+            archive_id, saved = await self.save_for_menu(archive_name, interaction.user)
+            if archive_id is None:
                 await interaction.followup.send(f"{theme.deniedIcon} No appointments to archive.", ephemeral=True)
                 return
 
-            # Create archive record
-            created_at = datetime.now().isoformat()
-            created_by_id = interaction.user.id
             created_by_name = interaction.user.display_name
-
-            self.svs_cursor.execute("""
-                INSERT INTO minister_archives (archive_name, created_at, created_by_id, created_by_name)
-                VALUES (?, ?, ?, ?)
-            """, (archive_name, created_at, created_by_id, created_by_name))
-
-            archive_id = self.svs_cursor.lastrowid
-
-            # Save appointments with nicknames
-            for fid, appointment_type, time, alliance in appointments:
-                # Get nickname from users table
-                self.users_cursor.execute("SELECT nickname FROM users WHERE fid=?", (fid,))
-                user_result = self.users_cursor.fetchone()
-                nickname = user_result[0] if user_result else f"ID: {fid}"
-
-                self.svs_cursor.execute("""
-                    INSERT INTO minister_archive_appointments
-                    (archive_id, fid, appointment_type, time, alliance, nickname)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (archive_id, fid, appointment_type, time, alliance, nickname))
-
-            self.svs_conn.commit()
-
-            # Assign change history entries to this archive (only those before archive creation time)
-            self.svs_cursor.execute("""
-                SELECT MAX(archive_id) FROM minister_archives WHERE archive_id < ?
-            """, (archive_id,))
-            last_archive_result = self.svs_cursor.fetchone()
-            last_archive_id = last_archive_result[0] if last_archive_result and last_archive_result[0] else None
-
-            if last_archive_id:
-                self.svs_cursor.execute("""
-                    SELECT created_at FROM minister_archives WHERE archive_id = ?
-                """, (last_archive_id,))
-                last_archive_time = self.svs_cursor.fetchone()[0]
-
-                self.svs_cursor.execute("""
-                    UPDATE minister_change_history
-                    SET archive_id = ?
-                    WHERE archive_id IS NULL AND timestamp > ? AND timestamp <= ?
-                """, (archive_id, last_archive_time, created_at))
-            else:
-                self.svs_cursor.execute("""
-                    UPDATE minister_change_history
-                    SET archive_id = ?
-                    WHERE archive_id IS NULL AND timestamp <= ?
-                """, (archive_id, created_at))
-
-            self.svs_conn.commit()
-
-            # Log archive creation in change history (after commit)
-            minister_schedule_cog = self.bot.get_cog("MinisterSchedule")
-            if minister_schedule_cog:
-                additional_data = json.dumps({
-                    "archive_id": archive_id,
-                    "archive_name": archive_name,
-                    "appointment_count": len(appointments)
-                })
-
-                await minister_schedule_cog.log_change(
-                    action_type="archive_created",
-                    user=interaction.user,
-                    appointment_type=None,
-                    fid=None,
-                    nickname=None,
-                    old_time=None,
-                    new_time=None,
-                    alliance_name=None,
-                    additional_data=additional_data,
-                    archive_id=archive_id
-                )
+            await self.log_archive(interaction.user, archive_id, archive_name)
 
             # Show confirmation and prompt for clearing
             embed = discord.Embed(
@@ -579,18 +568,19 @@ class MinisterArchive(commands.Cog):
                 description=(
                     f"**Archive Name:** {archive_name}\n"
                     f"**Archive ID:** {archive_id}\n"
-                    f"**Appointments Saved:** {len(appointments)}\n"
+                    f"**Appointments Saved:** {saved}\n"
                     f"**Created By:** {created_by_name}\n\n"
                     f"{theme.middleDivider}\n\n"
-                    f"**Would you like to clear all minister appointments to prepare for the next SvS?**\n\n"
-                    f"{theme.warnIcon} This will remove all current appointments across Construction, Research, and Training days."
+                    f"**Would you like to clear all minister appointments to prepare for the next {EVENT_NAME}?**\n\n"
+                    f"{theme.warnIcon} This removes every booking and application across Construction, Research "
+                    f"and Training days, and sign-ups open again for the next {EVENT_NAME}."
                 ),
                 color=theme.emColor3
             )
             embed.set_footer(text=f"Created at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
             view = ClearAfterSaveView(self.bot, self, archive_id, interaction.user.id)
-            await interaction.followup.send(embed=embed, view=view)
+            await safe_edit_message(interaction, embed=embed, view=view, content=None)
 
         except Exception as e:
             logger.error(f"Error creating archive: {e}")
@@ -602,71 +592,19 @@ class MinisterArchive(commands.Cog):
         await interaction.response.defer()
 
         try:
-            minister_schedule_cog = self.bot.get_cog("MinisterSchedule")
-            if not minister_schedule_cog:
-                await interaction.followup.send(f"{theme.deniedIcon} Minister Schedule module not found.", ephemeral=True)
+            leaders = self.bot.get_cog("MinisterLeaders")
+            if not leaders:
+                await interaction.followup.send(f"{theme.deniedIcon} Minister Leaders module not found.", ephemeral=True)
                 return
 
-            cleared_total = 0
-            for appointment_type in ["Construction Day", "Research Day", "Troops Training Day"]:
-                # Get appointments before deletion for logging
-                self.svs_cursor.execute("SELECT fid FROM appointments WHERE appointment_type=?", (appointment_type,))
-                fids = [row[0] for row in self.svs_cursor.fetchall()]
-                cleared_total += len(fids)
-
-                # Delete appointments
-                self.svs_cursor.execute("DELETE FROM appointments WHERE appointment_type=?", (appointment_type,))
-
-            self.svs_conn.commit()
-
-            # Log the clear action
-            additional_data = json.dumps({
-                "archive_id": archive_id,
-                "cleared_count": cleared_total,
-                "post_archive_clear": True
-            })
-
-            await minister_schedule_cog.log_change(
-                action_type="clear_all",
-                user=interaction.user,
-                appointment_type="All Types",
-                fid=None,
-                nickname=None,
-                old_time=None,
-                new_time=None,
-                alliance_name=None,
-                additional_data=additional_data
-            )
-
-            # Update all channel messages
-            minister_menu_cog = self.bot.get_cog("MinisterMenu")
-            if minister_menu_cog:
-                for activity_name in ["Construction Day", "Research Day", "Troops Training Day"]:
-                    await minister_menu_cog.update_channel_message(activity_name)
-
-            # Send log to minister log channel
-            embed = discord.Embed(
-                title=f"{theme.trashIcon} All Minister Appointments Cleared",
-                description=f"All {cleared_total} appointments cleared after archiving.\n\nReady for next SvS prep week.",
-                color=discord.Color.orange()
-            )
-            embed.set_author(
-                name=f"Cleared by {interaction.user.display_name}",
-                icon_url=interaction.user.avatar.url if interaction.user.avatar else None
-            )
-            await minister_schedule_cog.send_embed_to_channel(embed)
-
-            # Return to main menu
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Appointments Cleared",
-                description=f"Successfully cleared {cleared_total} minister appointments.\n\nThe system is now ready for the next SvS prep week.",
-                color=theme.emColor3
-            )
-            await interaction.followup.send(embed=embed, ephemeral=True)
-
-            minister_menu_cog = self.bot.get_cog("MinisterMenu")
-            if minister_menu_cog:
-                await minister_menu_cog.show_minister_channel_menu(interaction)
+            row = self.svs_conn.execute("SELECT archive_name FROM minister_archives WHERE archive_id = ?",
+                                        (archive_id,)).fetchone()
+            name = row[0] if row else f"archive {archive_id}"
+            await leaders.start_new_cycle(interaction.user, saved=(archive_id, name))
+            notice = (f"Saved as {name} and cleared. Every booking and application is gone, "
+                      f"and sign-ups are open for the next {EVENT_NAME}.")
+            await safe_edit_message(interaction, embed=archive_menu_embed(notice), view=ArchiveMenuView(self.bot, self),
+                                    content=None)
 
         except Exception as e:
             logger.error(f"Error clearing appointments: {e}")
@@ -786,14 +724,7 @@ class MinisterArchive(commands.Cog):
     async def show_archive_appointments(self, interaction: discord.Interaction, archive_id: int, appointment_type: str):
         """Show detailed appointment list for a specific activity day in an archive"""
         try:
-            # Get appointments for this archive and appointment type
-            self.svs_cursor.execute("""
-                SELECT time, fid, nickname, alliance
-                FROM minister_archive_appointments
-                WHERE archive_id = ? AND appointment_type = ?
-                ORDER BY time
-            """, (archive_id, appointment_type))
-            appointments = self.svs_cursor.fetchall()
+            appointments = self.archive_rows(archive_id, appointment_type)
 
             if not appointments:
                 embed = discord.Embed(
@@ -822,28 +753,24 @@ class MinisterArchive(commands.Cog):
             print(f"Error loading appointments: {e}")
             await interaction.response.send_message(f"{theme.deniedIcon} Error loading appointments: {e}", ephemeral=True)
 
+    def archive_rows(self, archive_id: int, appointment_type: str) -> list[tuple]:
+        return self.svs_conn.execute(
+            """SELECT time, fid, nickname, alliance, alliance_tag FROM minister_archive_appointments
+               WHERE archive_id = ? AND appointment_type = ? ORDER BY time""",
+            (archive_id, appointment_type)).fetchall()
+
+    def archive_lines(self, appointments) -> list[str]:
+        alliance_conn = sqlite3.connect('db/alliance.sqlite')
+        try:
+            return [archive_line(alliance_conn, row) for row in appointments]
+        finally:
+            alliance_conn.close()
+
     async def update_appointments_embed(self, interaction: discord.Interaction, view: ArchiveAppointmentsView):
         """Update the appointments embed with paginated records"""
-        # Get alliance database connection
-        alliance_conn = sqlite3.connect('db/alliance.sqlite')
-        alliance_cursor = alliance_conn.cursor()
         try:
-            # Calculate page boundaries
             start_idx = view.page * 25
-            end_idx = min(start_idx + 25, len(view.appointments))
-            page_appointments = view.appointments[start_idx:end_idx]
-
-            # Build appointment lines
-            appointment_lines = []
-            for time, fid, nickname, alliance_id in page_appointments:
-                # Get alliance name
-                alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id=?", (alliance_id,))
-                alliance_result = alliance_cursor.fetchone()
-                alliance_name = alliance_result[0] if alliance_result else "Unknown"
-
-                # Format line like current schedule display
-                appointment_lines.append(f"`{time}` - [{alliance_name}] {nickname} - {fid}")
-
+            appointment_lines = self.archive_lines(view.appointments[start_idx:start_idx + 25])
             description = "\n".join(appointment_lines) if appointment_lines else "No appointments to display."
 
             embed = discord.Embed(
@@ -857,8 +784,6 @@ class MinisterArchive(commands.Cog):
         except Exception as e:
             logger.error(f"Error updating appointments embed: {e}")
             print(f"Error updating appointments embed: {e}")
-        finally:
-            alliance_conn.close()
 
     async def show_channel_selector_for_post(self, interaction: discord.Interaction, archive_id: int, appointment_type: str, appointments):
         """Show channel selector for posting archive appointments"""
@@ -879,10 +804,7 @@ class MinisterArchive(commands.Cog):
         """Post archive appointments to selected channel"""
         await interaction.response.defer()
 
-        alliance_conn = sqlite3.connect('db/alliance.sqlite')
         try:
-            alliance_cursor = alliance_conn.cursor()
-
             # Get archive info
             self.svs_cursor.execute("""
                 SELECT archive_name, created_at
@@ -898,16 +820,7 @@ class MinisterArchive(commands.Cog):
             archive_name, created_at = archive_info
             created_date = datetime.fromisoformat(created_at).strftime("%Y-%m-%d")
 
-            # Build appointment list
-            appointment_lines = []
-            for time, fid, nickname, alliance_id in appointments:
-                # Get alliance name
-                alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id=?", (alliance_id,))
-                alliance_result = alliance_cursor.fetchone()
-                alliance_name = alliance_result[0] if alliance_result else "Unknown"
-
-                # Format line like current schedule display
-                appointment_lines.append(f"`{time}` - [{alliance_name}] {nickname} - {fid}")
+            appointment_lines = self.archive_lines(appointments)
 
             # Split into chunks if too long (Discord embed description limit is 4096 characters)
             description_text = "\n".join(appointment_lines)
@@ -974,8 +887,6 @@ class MinisterArchive(commands.Cog):
             logger.error(f"Error posting to channel: {e}")
             print(f"Error posting to channel: {e}")
             await interaction.followup.send(f"{theme.deniedIcon} Error posting to channel: {e}", ephemeral=True)
-        finally:
-            alliance_conn.close()
 
     async def show_delete_archive_confirmation(self, interaction: discord.Interaction, archive_id: int, archive_info):
         """Show confirmation dialog before deleting an archive"""
@@ -1053,9 +964,8 @@ class MinisterArchive(commands.Cog):
 
             self.svs_conn.commit()
 
-            # Log the deletion to minister log channel
-            minister_schedule_cog = self.bot.get_cog("MinisterSchedule")
-            if minister_schedule_cog:
+            post = self.bot.get_cog("MinisterPost")
+            if post:
                 embed = discord.Embed(
                     title=f"{theme.trashIcon} Archive Deleted",
                     description=(
@@ -1067,11 +977,7 @@ class MinisterArchive(commands.Cog):
                     ),
                     color=discord.Color.dark_red()
                 )
-                embed.set_author(
-                    name=f"Deleted by {interaction.user.display_name}",
-                    icon_url=interaction.user.avatar.url if interaction.user.avatar else None
-                )
-                await minister_schedule_cog.send_embed_to_channel(embed)
+                await post.post_log(embed, interaction.user, "Deleted by")
 
             # Show success message and return to archive list
             success_embed = discord.Embed(
@@ -1164,7 +1070,9 @@ class MinisterArchive(commands.Cog):
             "reschedule": f"{theme.refreshIcon}",
             "clear_all": f"{theme.trashIcon}",
             "time_slot_mode_change": f"{theme.timeIcon}",
-            "archive_created": f"{theme.saveIcon}"
+            "archive_created": f"{theme.saveIcon}",
+            "publish": f"{theme.announceIcon}",
+            "discord_link": f"{theme.linkIcon}",
         }
 
         for timestamp, username, action_type, appointment_type, fid, nickname, old_time, new_time, alliance_name, additional_data in page_records:
@@ -1180,7 +1088,10 @@ class MinisterArchive(commands.Cog):
             elif action_type == "clear_all":
                 history_lines.append(f"{emoji} `{dt}` **{username}** cleared {appointment_type} appointments")
             elif action_type == "time_slot_mode_change":
-                history_lines.append(f"{emoji} `{dt}` **{username}** changed time slot mode")
+                modes = json.loads(additional_data or "{}")
+                old_mode, new_mode = (SLOT_MODE_NAMES.get(modes.get(key), "?") for key in ("old_mode", "new_mode"))
+                direction = f"{old_mode} → {new_mode}"
+                history_lines.append(f"{emoji} `{dt}` **{username}** changed time slot mode ({direction})")
             elif action_type == "archive_created":
                 if additional_data:
                     try:
@@ -1191,6 +1102,12 @@ class MinisterArchive(commands.Cog):
                         history_lines.append(f"{emoji} `{dt}` **{username}** created an archive")
                 else:
                     history_lines.append(f"{emoji} `{dt}` **{username}** created an archive")
+            elif action_type == "publish":
+                placed = json.loads(additional_data or "{}").get("placed", 0)
+                history_lines.append(f"{emoji} `{dt}` **{username}** published {appointment_type} ({count_text(placed, 'player')} placed)")
+            elif action_type == "discord_link":
+                discord_id = json.loads(additional_data or "{}").get("discord_id")
+                history_lines.append(f"{emoji} `{dt}` **{username}** linked **{nickname or fid}** to <@{discord_id}>")
             else:
                 history_lines.append(f"{emoji} `{dt}` **{username}** - {action_type}")
 

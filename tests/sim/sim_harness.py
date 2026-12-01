@@ -163,9 +163,16 @@ def screen_problems(message: discord.Message, ephemeral: bool) -> list[str]:
 
 
 def modal_fields(shown: Click) -> dict[str, str]:
-    """Label -> custom_id of the text fields in the modal a click opened."""
+    """Label -> custom_id of the fields in the modal a click opened."""
     from simcord.actors import _modal_components
-    return {c["label"]: c["custom_id"] for c in _modal_components(shown.result.modal)}
+    fields = {}
+    for component in shown.result.modal.get("components") or []:
+        wrapped = component.get("component")
+        if wrapped is not None:
+            fields[component["label"]] = wrapped["custom_id"]
+        else:
+            fields.update({c["label"]: c["custom_id"] for c in _modal_components({"components": [component]})})
+    return fields
 
 
 def labels(message: discord.Message, *, enabled_only: bool = False) -> list[str]:

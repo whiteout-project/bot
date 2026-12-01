@@ -19,7 +19,7 @@ from cogs.notification_event_types import (
     get_event_config,
     validate_time_slot,
 )
-from cogs.minister_schedule import MinisterSchedule
+from cogs.minister_schedule import time_slots
 from cogs.notification_schedule import NotificationSchedule
 
 # Fixed reference instant (a Thursday, well after every event reference_date).
@@ -167,7 +167,7 @@ def test_validate_time_slot_any_allows_non_5min():
 # --- minister time slots ---
 
 def test_minister_slots_mode0_is_48_half_hours():
-    slots = MinisterSchedule.get_time_slots(None, 0)
+    slots = time_slots(0)
     assert len(slots) == 48
     assert slots[0] == "00:00" and slots[-1] == "23:30"
     assert all(HHMM.match(s) for s in slots)
@@ -176,7 +176,7 @@ def test_minister_slots_mode0_is_48_half_hours():
 
 
 def test_minister_slots_mode1_offset():
-    slots = MinisterSchedule.get_time_slots(None, 1)
+    slots = time_slots(1)
     assert len(slots) == 49
     assert slots[0] == "00:00" and "23:45" in slots
     assert all(HHMM.match(s) for s in slots)

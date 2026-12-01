@@ -2,17 +2,26 @@
 Minister scheduling menu. UI for managing state minister appointments and rotations.
 """
 import asyncio
+import json
 import discord
 from discord.ext import commands
 import sqlite3
 import logging
 from contextlib import closing
 from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout, check_interaction_user
+from .pimp_my_bot import (
+    theme, safe_edit_message, menu_timeout, confirm_timeout, check_interaction_user, require_global_admin,
+)
 from .alliance_api_sync import syncs_names
-from .alliance_member_edit import apply_member_edit, log_avatar_url
+from .alliance_member_edit import apply_member_edit
+from .minister_schedule import day_slots
+from .minister_signup import (
+    DAYS, EVENT_NAME, SIGNUP_MODE_LABELS, SLOT_MODE_NAMES, book_slot, booking_label, free_day, free_slot,
+    get_setting, member_alliance, player_name, set_draft_time, set_setting, upsert_player,
+)
 
 logger = logging.getLogger('bot')
+UNKNOWN_ID_LIMIT = 10
 
 
 async def update_names_guide() -> str:
@@ -24,6 +33,31 @@ async def update_names_guide() -> str:
     if auto:
         return "Set booked ministers' names by hand. Player Sync fills them in on each sync"
     return "Manually set booked ministers' names"
+
+
+async def minister_settings_embed(notice: str | None = None) -> discord.Embed:
+    names_guide = await update_names_guide()
+    actions = (
+        f"Administrative settings for minister scheduling:\n\n"
+        f"Available Actions\n"
+        f"{theme.upperDivider}\n\n"
+        f"{theme.editListIcon} **Update Names**\n"
+        f"└ {names_guide}\n\n"
+        f"{theme.timeIcon} **Time Slot Mode**\n"
+        f"└ Toggle between standard (00:00/00:30) and offset (00:00/00:15/00:45) time slots\n\n"
+        f"{theme.calendarIcon} **Sign-ups**\n"
+        f"└ Let players book their own slots, and set how sign-ups open, close and archive\n\n"
+        f"{theme.calendarIcon} **Delete All Reservations**\n"
+        f"└ Clear appointments for a specific day\n\n"
+        f"{theme.announceIcon} **Clear Channels**\n"
+        f"└ Clear channel configurations\n\n"
+        f"{theme.fidIcon} **Delete Server ID**\n"
+        f"└ Remove configured server from database\n\n"
+        f"{theme.lowerDivider}"
+    )
+    description = actions if notice is None else f"{theme.verifiedIcon} **{notice}**\n\n{actions}"
+    return discord.Embed(title=f"{theme.settingsIcon} Minister Settings", description=description,
+                         color=theme.emColor1 if notice is None else theme.emColor3)
 
 
 class UserFilterModal(discord.ui.Modal, title="Filter Users"):
@@ -65,9 +99,25 @@ class UpdateNamesModal(discord.ui.Modal):
         )
         self.add_item(self.lines_input)
 
+    def is_member(self, fid: int) -> bool:
+        return self.cog.users_conn.execute("SELECT 1 FROM users WHERE fid = ?", (fid,)).fetchone() is not None
+
+    def is_signed_up(self, fid: int) -> bool:
+        return self.cog.svs_conn.execute(
+            """SELECT 1 FROM appointments WHERE fid = ?
+               UNION SELECT 1 FROM minister_applications WHERE fid = ?
+               UNION SELECT 1 FROM minister_players WHERE fid = ?""", (fid, fid, fid)).fetchone() is not None
+
+    def save_name(self, fid: int, name: str) -> bool:
+        if self.is_member(fid):
+            return bool(apply_member_edit(fid, nickname=name))
+        upsert_player(self.cog.svs_conn, fid, nickname=name)
+        return True
+
     async def on_submit(self, interaction: discord.Interaction):
         updated = 0
         skipped = 0
+        unknown = []
         for line in self.lines_input.value.splitlines():
             line = line.strip()
             if not line:
@@ -80,36 +130,21 @@ class UpdateNamesModal(discord.ui.Modal):
             if not fid_str.isdigit() or not name:
                 skipped += 1
                 continue
-            if apply_member_edit(int(fid_str), nickname=name):
+            fid = int(fid_str)
+            if not self.is_member(fid) and not self.is_signed_up(fid):
+                unknown.append(fid_str)
+            elif self.save_name(fid, name):
                 updated += 1
 
         result_msg = f"Updated {updated} name(s) for {self.activity_name}"
         if skipped:
             result_msg += f" ({skipped} line(s) skipped)"
+        if unknown:
+            shown = ", ".join(unknown[:UNKNOWN_ID_LIMIT]) + (" and more" if len(unknown) > UNKNOWN_ID_LIMIT else "")
+            result_msg += f". These IDs aren't booked or signed up, so their names weren't saved: {shown}"
 
         _, is_global, _ = await self.cog.get_admin_permissions(interaction.user.id)
-        names_guide = await update_names_guide()
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Minister Settings",
-            description=(
-                f"{theme.verifiedIcon} **{result_msg}**\n\n"
-                f"Administrative settings for minister scheduling:\n\n"
-                f"Available Actions\n"
-                f"{theme.upperDivider}\n\n"
-                f"{theme.editListIcon} **Update Names**\n"
-                f"└ {names_guide}\n\n"
-                f"{theme.listIcon} **Schedule List Type**\n"
-                f"└ Change the type of schedule list message when adding/removing people\n\n"
-                f"{theme.calendarIcon} **Delete All Reservations**\n"
-                f"└ Clear appointments for a specific day\n\n"
-                f"{theme.announceIcon} **Clear Channels**\n"
-                f"└ Clear channel configurations\n\n"
-                f"{theme.fidIcon} **Delete Server ID**\n"
-                f"└ Remove configured server from database\n\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor3
-        )
+        embed = await minister_settings_embed(result_msg)
         view = MinisterSettingsView(self.cog.bot, self.cog, is_global)
         await interaction.response.edit_message(embed=embed, view=view, content=None)
 
@@ -119,7 +154,7 @@ class FilteredUserSelectView(discord.ui.View):
         self.bot = bot
         self.cog = cog
         self.activity_name = activity_name
-        self.users = users  # List of (fid, nickname, alliance_id) tuples
+        self.users = [(fid, nickname or "Unknown", alliance_id) for fid, nickname, alliance_id in users]
         self.booked_times = booked_times  # Dict of time: (fid, alliance) for this activity
         self.page = page
         self.filter_text = ""
@@ -318,86 +353,22 @@ class ClearConfirmationView(discord.ui.View):
     async def confirm_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         
-        minister_schedule_cog = self.bot.get_cog("MinisterSchedule")
-        
         if self.is_global_admin:
-            # Get all appointments to log before clearing
-            self.cog.svs_cursor.execute("SELECT time, fid, alliance FROM appointments WHERE appointment_type=?", (self.activity_name,))
-            cleared_fids = {row[0]: (row[1], row[2]) for row in self.cog.svs_cursor.fetchall()}
-
-            time_list, _ = minister_schedule_cog.generate_time_list(cleared_fids)
-
-            # Split into chunks if too long for embed description (4096 char limit)
-            header = f"**Previous {self.activity_name} schedule** (before clearing):"
-            message_chunks = minister_schedule_cog.split_message_content(header, time_list, max_length=4000)
-
-            for i, chunk in enumerate(message_chunks):
-                title = f"Cleared {self.activity_name}" if i == 0 else f"Cleared {self.activity_name} (continued)"
-                clear_list_embed = discord.Embed(
-                    title=title,
-                    description=chunk,
-                    color=discord.Color.orange()
-                )
-                await minister_schedule_cog.send_embed_to_channel(clear_list_embed)
-
-            # Clear all appointments
-            self.cog.svs_cursor.execute("DELETE FROM appointments WHERE appointment_type=?", (self.activity_name,))
-            self.cog.svs_conn.commit()
-            
-            cleared_count = len(cleared_fids)
+            cleared_count = await self.bot.get_cog("MinisterSchedule").log_and_clear_day(self.activity_name)
             message = f"Cleared all {cleared_count} appointments for {self.activity_name}"
         else:
-            # Get appointments for allowed alliances
-            placeholders = ','.join('?' for _ in self.alliance_ids)
-            query = f"SELECT fid FROM appointments WHERE appointment_type=? AND alliance IN ({placeholders})"
-            self.cog.svs_cursor.execute(query, [self.activity_name] + self.alliance_ids)
-            cleared_fids = [row[0] for row in self.cog.svs_cursor.fetchall()]
-            
-            # Clear alliance appointments
-            query = f"DELETE FROM appointments WHERE appointment_type=? AND alliance IN ({placeholders})"
-            self.cog.svs_cursor.execute(query, [self.activity_name] + self.alliance_ids)
-            self.cog.svs_conn.commit()
-            
-            cleared_count = len(cleared_fids)
+            cleared_count = free_day(self.cog.svs_conn, self.activity_name, self.alliance_ids)
             message = f"Cleared {cleared_count} alliance appointments for {self.activity_name}"
+
+        post = self.bot.get_cog("MinisterPost")
+        if post and cleared_count > 0:
+            await post.send_log(f"Appointments Cleared - {self.activity_name}", f"{cleared_count} appointments were cleared",
+                                interaction.user, "Cleared by", "emColor2")
+            await post.refresh_days([self.activity_name])
         
-        # Send log
-        if minister_schedule_cog and cleared_count > 0:
-            embed = discord.Embed(
-                title=f"Appointments Cleared - {self.activity_name}",
-                description=f"{cleared_count} appointments were cleared",
-                color=theme.emColor2
-            )
-            embed.set_author(name=f"Cleared by {interaction.user.display_name}", icon_url=interaction.user.avatar.url if interaction.user.avatar else None)
-            await minister_schedule_cog.send_embed_to_channel(embed)
-            await self.cog.update_channel_message(self.activity_name)
-        
-        # Return to settings menu with success message
-        names_guide = await update_names_guide()
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Minister Settings",
-            description=(
-                f"{theme.verifiedIcon} **{message}**\n\n"
-                f"Administrative settings for minister scheduling:\n\n"
-                f"Available Actions\n"
-                f"{theme.upperDivider}\n\n"
-                f"{theme.editListIcon} **Update Names**\n"
-                f"└ {names_guide}\n\n"
-                f"{theme.listIcon} **Schedule List Type**\n"
-                f"└ Change the type of schedule list message when adding/removing people\n\n"
-                f"{theme.calendarIcon} **Delete All Reservations**\n"
-                f"└ Clear appointments for a specific day\n\n"
-                f"{theme.announceIcon} **Clear Channels**\n"
-                f"└ Clear channel configurations\n\n"
-                f"{theme.fidIcon} **Delete Server ID**\n"
-                f"└ Remove configured server from database\n\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor3
-        )
-        
+        embed = await minister_settings_embed(message)
         view = MinisterSettingsView(self.cog.bot, self.cog, self.is_global_admin)
-        await interaction.followup.send(embed=embed, view=view)
+        await interaction.edit_original_response(content=None, embed=embed, view=view)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji=f"{theme.deniedIcon}")
     async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -430,6 +401,202 @@ class ActivitySelectView(discord.ui.View):
     async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.cog.show_settings_menu(interaction)
 
+MODE_DESCRIPTIONS = {
+    "off": "Leaders book every slot. The day posts have no sign-up button.",
+    "fcfs": "Players pick a free time and it is theirs at once.",
+    "apply": "Players apply with the times they are online. Leaders hand out the slots.",
+}
+PANEL_REMOVED = f"{theme.verifiedIcon} The leaders' panel is removed. Pick a channel again to post it."
+PANEL_NOT_POSTED = (f"{theme.warnIcon} The bot can't post in <#{{channel}}>. "
+                    "Give it Send Messages and Embed Links there.")
+RESERVATION_MOVED = "{name} is no longer at {time}. Someone changed it in the meantime, so nothing was removed."
+CLOSE_TIME_MAX_HOURS = 72
+CLOSE_TIME_REFUSAL = f"{theme.deniedIcon} Close Time was not changed. Please enter a whole number of hours from 0 to {CLOSE_TIME_MAX_HOURS}."
+
+
+def signup_settings_embed(conn: sqlite3.Connection, notice: str | None = None) -> discord.Embed:
+    mode = get_setting(conn, "mode", "off")
+    registration = "On" if get_setting(conn, "open_registration") == "1" else "Off"
+    auto_cycle = "On" if get_setting(conn, "archive_mode") == "automatic" else "Off"
+    hours = int(get_setting(conn, "close_offset_hours", "0"))
+    close_time = f"{hours} hour{'' if hours == 1 else 's'} before the day starts" if hours else "when the day starts"
+    channel, role = get_setting(conn, "leaders_channel"), get_setting(conn, "leader_role")
+    lines = [
+        f"{theme.calendarIcon} **Mode**: {SIGNUP_MODE_LABELS[mode]}",
+        f"└ {MODE_DESCRIPTIONS[mode]} Changing it keeps all bookings and applications.",
+        f"{theme.announceIcon} **Leaders Channel**: {f'<#{channel}>' if channel else 'not set'}",
+        "└ The channel where the leaders' panel will be posted. Clear the choice to remove the panel.",
+        f"{theme.shieldIcon} **Leader Role**: {f'<@&{role}>' if role else 'not set'}",
+        "└ Optional. Members with this role can use the leaders' panel besides bot admins.",
+        f"{theme.userIcon} **Open Registration**: {registration}",
+        "└ On: any player ID can sign up. Off: only IDs in the bot's member list, plus players a leader added by hand.",
+        f"{theme.archiveIcon} **Auto-Cycle**: {auto_cycle}",
+        f"└ On: the Sunday after the battle (00:00 UTC), the schedule is archived and cleared for the next "
+        f"{EVENT_NAME}. Off: a bot admin taps **Start New Cycle**.",
+        f"{theme.timeIcon} **Close Time**: {close_time}",
+        "└ How long before each day starts that sign-ups close.",
+    ]
+    description = "Let players book their own minister slots from the day posts.\n\n" + "\n".join(lines)
+    if notice:
+        description = f"{notice}\n\n{description}"
+    return discord.Embed(title=f"{theme.calendarIcon} Sign-ups", description=description, color=theme.emColor1)
+
+
+SIGNUPS_DENIED = "You do not have permission to change sign-up settings."
+
+
+class CloseTimeModal(discord.ui.Modal):
+    def __init__(self, cog):
+        super().__init__(title="Close Time", timeout=menu_timeout())
+        self.cog = cog
+        self.hours = discord.ui.TextInput(
+            label="Hours before the day starts",
+            placeholder=f"Whole hours, 0 to {CLOSE_TIME_MAX_HOURS}",
+            default=get_setting(cog.svs_conn, "close_offset_hours", "0"),
+            max_length=3,
+        )
+        self.add_item(self.hours)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await require_global_admin(interaction, SIGNUPS_DENIED):
+            return
+        text = self.hours.value.strip()
+        valid = text.isascii() and text.isdigit() and int(text) <= CLOSE_TIME_MAX_HOURS
+        if valid:
+            set_setting(self.cog.svs_conn, "close_offset_hours", str(int(text)))
+        await self.cog.show_signup_settings(interaction, None if valid else CLOSE_TIME_REFUSAL)
+        post = self.cog.bot.get_cog("MinisterPost")
+        if valid and post:
+            await post.refresh_days(DAYS)
+
+
+class ModeConfirmView(discord.ui.View):
+    def __init__(self, cog, new_mode: str, parent_interaction: discord.Interaction):
+        super().__init__(timeout=confirm_timeout())
+        self.cog, self.new_mode, self.parent_interaction = cog, new_mode, parent_interaction
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await require_global_admin(interaction, SIGNUPS_DENIED)
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.success, emoji=f"{theme.verifiedIcon}")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        set_setting(self.cog.svs_conn, "mode", self.new_mode)
+        await interaction.response.defer()
+        post = self.cog.bot.get_cog("MinisterPost")
+        if post:
+            await post.refresh_days(DAYS)
+        await self.close(interaction)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji=f"{theme.deniedIcon}")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await self.close(interaction)
+
+    async def close(self, interaction: discord.Interaction):
+        self.stop()
+        await interaction.delete_original_response()
+        # Rebuilt either way, so a canceled pick doesn't stay selected in the mode picker.
+        try:
+            await self.parent_interaction.message.edit(
+                content=None, embed=signup_settings_embed(self.cog.svs_conn), view=SignupSettingsView(self.cog))
+        except discord.HTTPException as e:
+            logger.warning(f"Minister sign-ups: could not update the settings message: {e}")
+
+
+class ModeSelect(discord.ui.Select):
+    def __init__(self, current: str):
+        super().__init__(
+            placeholder="Choose the sign-up mode...",
+            options=[discord.SelectOption(label=label, value=value, default=value == current)
+                     for value, label in SIGNUP_MODE_LABELS.items()],
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        new_mode = self.values[0]
+        embed = discord.Embed(
+            title=f"{theme.warnIcon} Change sign-up mode?",
+            description=(f"Switch to **{SIGNUP_MODE_LABELS[new_mode]}**: {MODE_DESCRIPTIONS[new_mode]}\n\n"
+                         "All bookings and applications are kept."),
+            color=theme.emColor1,
+        )
+        await interaction.response.send_message(
+            embed=embed, view=ModeConfirmView(self.view.cog, new_mode, interaction), ephemeral=True)
+
+
+class LeadersChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self, current: str | None = None):
+        chosen = [discord.SelectDefaultValue(id=int(current), type=discord.SelectDefaultValueType.channel)] if current else []
+        super().__init__(placeholder="Choose the leaders channel...", channel_types=[discord.ChannelType.text],
+                         min_values=0, default_values=chosen, row=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        cog = self.view.cog
+        await interaction.response.defer()
+        leaders = cog.bot.get_cog("MinisterLeaders")
+        if not self.values:
+            if leaders is not None:
+                await leaders.remove_panel_setup()
+            set_setting(cog.svs_conn, "leaders_channel", None)
+            await cog.show_signup_settings(interaction, PANEL_REMOVED)
+            return
+        channel_id = self.values[0].id
+        set_setting(cog.svs_conn, "leaders_channel", str(channel_id))
+        posted = leaders is None or await leaders.refresh_panel()
+        await cog.show_signup_settings(interaction, None if posted else PANEL_NOT_POSTED.format(channel=channel_id))
+
+
+class LeaderRoleSelect(discord.ui.RoleSelect):
+    def __init__(self, current: str | None = None):
+        chosen = [discord.SelectDefaultValue(id=int(current), type=discord.SelectDefaultValueType.role)] if current else []
+        super().__init__(placeholder="Choose the leader role (optional)...", min_values=0, max_values=1,
+                         default_values=chosen, row=2)
+
+    async def callback(self, interaction: discord.Interaction):
+        role = self.values[0].id if self.values else None
+        set_setting(self.view.cog.svs_conn, "leader_role", None if role is None else str(role))
+        await self.view.cog.show_signup_settings(interaction)
+
+
+def show_toggle(button: discord.ui.Button, feature: str, enabled: bool) -> None:
+    button.label = f"{feature}: {'On' if enabled else 'Off'}"
+    button.style = discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary
+
+
+class SignupSettingsView(discord.ui.View):
+    def __init__(self, cog):
+        super().__init__(timeout=menu_timeout())
+        self.cog = cog
+        self.add_item(ModeSelect(get_setting(cog.svs_conn, "mode", "off")))
+        self.add_item(LeadersChannelSelect(get_setting(cog.svs_conn, "leaders_channel")))
+        self.add_item(LeaderRoleSelect(get_setting(cog.svs_conn, "leader_role")))
+        show_toggle(self.open_registration, "Open Registration", get_setting(cog.svs_conn, "open_registration") == "1")
+        show_toggle(self.auto_cycle, "Auto-Cycle", get_setting(cog.svs_conn, "archive_mode") == "automatic")
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await require_global_admin(interaction, SIGNUPS_DENIED)
+
+    @discord.ui.button(label="Open Registration", style=discord.ButtonStyle.secondary, emoji=f"{theme.userIcon}", row=3)
+    async def open_registration(self, interaction: discord.Interaction, button: discord.ui.Button):
+        turned_on = get_setting(self.cog.svs_conn, "open_registration") != "1"
+        set_setting(self.cog.svs_conn, "open_registration", "1" if turned_on else "0")
+        await self.cog.show_signup_settings(interaction)
+
+    @discord.ui.button(label="Auto-Cycle", style=discord.ButtonStyle.secondary, emoji=f"{theme.archiveIcon}", row=3)
+    async def auto_cycle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        automatic = get_setting(self.cog.svs_conn, "archive_mode") == "automatic"
+        set_setting(self.cog.svs_conn, "archive_mode", "manual" if automatic else "automatic")
+        await self.cog.show_signup_settings(interaction)
+
+    @discord.ui.button(label="Close Time", style=discord.ButtonStyle.secondary, emoji=f"{theme.timeIcon}", row=3)
+    async def close_time(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(CloseTimeModal(self.cog))
+
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.primary, emoji=f"{theme.backIcon}", row=3)
+    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.cog.show_settings_menu(interaction)
+
+
 class MinisterSettingsView(discord.ui.View):
     def __init__(self, bot, cog, is_global: bool = False):
         super().__init__(timeout=menu_timeout())
@@ -441,8 +608,7 @@ class MinisterSettingsView(discord.ui.View):
         if not is_global:
             for child in self.children:
                 if isinstance(child, discord.ui.Button) and child.label in [
-                    "Schedule List Type", "Time Slot Mode",
-                    "Delete All Reservations", "Clear Channels", "Delete Server ID"
+                    "Time Slot Mode", "Sign-ups", "Delete All Reservations", "Clear Channels", "Delete Server ID"
                 ]:
                     child.disabled = True
 
@@ -455,15 +621,6 @@ class MinisterSettingsView(discord.ui.View):
 
         await self.cog.show_activity_selection_for_update(interaction)
 
-    @discord.ui.button(label="Schedule List Type", style=discord.ButtonStyle.secondary, emoji=f"{theme.listIcon}", row=1)
-    async def list_type(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Check if user is admin
-        if not await self.cog.is_admin(interaction.user.id):
-            await interaction.response.send_message(f"{theme.deniedIcon} You do not have permission to update names.", ephemeral=True)
-            return
-
-        await self.cog.show_activity_selection_for_list_type(interaction)
-
     @discord.ui.button(label="Time Slot Mode", style=discord.ButtonStyle.secondary, emoji=f"{theme.timeIcon}", row=1)
     async def time_slot_mode(self, interaction: discord.Interaction, button: discord.ui.Button):
         # Check if user is admin
@@ -472,7 +629,13 @@ class MinisterSettingsView(discord.ui.View):
             return
 
         await self.cog.show_time_slot_mode_menu(interaction)
-    
+
+    @discord.ui.button(label="Sign-ups", style=discord.ButtonStyle.secondary, emoji=f"{theme.calendarIcon}", row=1)
+    async def signups(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await require_global_admin(interaction, SIGNUPS_DENIED):
+            return
+        await self.cog.show_signup_settings(interaction)
+
     @discord.ui.button(label="Delete All Reservations", style=discord.ButtonStyle.danger, emoji=f"{theme.calendarIcon}", row=2)
     async def clear_reservations(self, interaction: discord.Interaction, button: discord.ui.Button):
         # Check if user is global admin
@@ -493,7 +656,7 @@ class MinisterSettingsView(discord.ui.View):
         
         await self.cog.show_clear_channels_selection(interaction)
     
-    @discord.ui.button(label="Delete Server ID", style=discord.ButtonStyle.danger, emoji=f"{theme.fidIcon}", row=3)
+    @discord.ui.button(label="Delete Server ID", style=discord.ButtonStyle.danger, emoji=f"{theme.fidIcon}", row=2)
     async def delete(self, interaction: discord.Interaction, button: discord.ui.Button):
         # Check if user is global admin
         is_admin, is_global_admin, _ = await self.cog.get_admin_permissions(interaction.user.id)
@@ -510,7 +673,7 @@ class MinisterSettingsView(discord.ui.View):
         except Exception as e:
             await interaction.response.send_message(f"{theme.deniedIcon} Failed to delete server ID: {e}", ephemeral=True)
 
-    @discord.ui.button(label="Back", style=discord.ButtonStyle.primary, emoji=f"{theme.backIcon}", row=3)
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.primary, emoji=f"{theme.backIcon}", row=2)
     async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.cog.show_minister_channel_menu(interaction)
 
@@ -530,17 +693,26 @@ class MinisterChannelView(discord.ui.View):
                 ]:
                     child.disabled = True
 
-    @discord.ui.button(label="Construction Day", style=discord.ButtonStyle.primary, emoji=f"{theme.constructionIcon}")
+    @discord.ui.button(label="Construction Day", style=discord.ButtonStyle.primary, emoji=f"{theme.constructionIcon}", row=0)
     async def construction_day(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._handle_activity_selection(interaction, "Construction Day")
 
-    @discord.ui.button(label="Research Day", style=discord.ButtonStyle.primary, emoji=f"{theme.researchIcon}")
+    @discord.ui.button(label="Research Day", style=discord.ButtonStyle.primary, emoji=f"{theme.researchIcon}", row=0)
     async def research_day(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._handle_activity_selection(interaction, "Research Day")
 
-    @discord.ui.button(label="Troops Training Day", style=discord.ButtonStyle.primary, emoji=f"{theme.trainingIcon}")
+    @discord.ui.button(label="Troops Training Day", style=discord.ButtonStyle.primary, emoji=f"{theme.trainingIcon}", row=0)
     async def troops_training_day(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._handle_activity_selection(interaction, "Troops Training Day")
+
+    @discord.ui.button(label="Leaders' Panel", style=discord.ButtonStyle.success, emoji=f"{theme.ministerIcon}", row=1)
+    async def leaders_panel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        leaders = self.cog.bot.get_cog("MinisterLeaders")
+        if leaders is None:
+            await interaction.response.send_message(f"{theme.deniedIcon} Minister Leaders module not found.", ephemeral=True)
+            return
+        if await leaders.check_leader(interaction):
+            await leaders.show_days(interaction, back=self.cog.show_minister_channel_menu)
 
     @discord.ui.button(label="Channel Setup", style=discord.ButtonStyle.success, emoji=f"{theme.editListIcon}", row=1)
     async def channel_setup(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -567,7 +739,7 @@ class MinisterChannelView(discord.ui.View):
 
         await archive_cog.show_archive_menu(interaction)
 
-    @discord.ui.button(label="Settings", style=discord.ButtonStyle.secondary, emoji=f"{theme.settingsIcon}", row=1)
+    @discord.ui.button(label="Settings", style=discord.ButtonStyle.secondary, emoji=f"{theme.settingsIcon}", row=2)
     async def settings(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.cog.show_settings_menu(interaction)
 
@@ -603,7 +775,7 @@ class MinisterChannelView(discord.ui.View):
 
         if not log_guild:
             await interaction.response.send_message(
-                "Could not find the minister log server. Make sure the bot is in that server.\n\nIf issue persists, run the `/settings` command --> Other Features --> Minister Scheduling --> Delete Server ID and try again in the desired server",
+                "Could not find the minister log server. Make sure the bot is in that server.\n\nIf issue persists, run `/settings` → Minister Scheduling → Delete Server ID and try again in the desired server",
                 ephemeral=True
             )
             return
@@ -613,7 +785,7 @@ class MinisterChannelView(discord.ui.View):
 
         if not channel or not log_channel:
             await interaction.response.send_message(
-                f"Could not find {activity_name} channel or log channel. Make sure to select a channel for each minister type for the bot to send the updated list, and a log channel.\n\nYou can do so by running the `/settings` command --> Other Features --> Minister Scheduling --> Channel Setup",
+                f"Could not find {activity_name} channel or log channel. Make sure to select a channel for each minister type for the bot to send the updated list, and a log channel.\n\nYou can do so by running `/settings` → Minister Scheduling → Channel Setup",
                 ephemeral=True
             )
             return
@@ -622,7 +794,7 @@ class MinisterChannelView(discord.ui.View):
         if interaction.guild.id != log_guild.id:
             await interaction.response.send_message(
                 f"This menu must be used in the configured server: `{log_guild}`.\n\n"
-                "If you want to change the server, run `/settings` command --> Other Features --> Minister Scheduling --> Delete Server ID and try again in the desired server",
+                "If you want to change the server, run `/settings` → Minister Scheduling → Delete Server ID and try again in the desired server",
                 ephemeral=True
             )
             return
@@ -650,7 +822,7 @@ class ChannelConfigurationView(discord.ui.View):
 
     @discord.ui.button(label="Log Channel", style=discord.ButtonStyle.secondary, emoji=f"{theme.documentIcon}")
     async def log_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._handle_channel_selection(interaction, "minister log channel", "general logging")
+        await self._handle_channel_selection(interaction, "minister log channel", "Log")
 
     @discord.ui.button(label="Back", style=discord.ButtonStyle.primary, emoji=f"{theme.backIcon}", row=1)
     async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -705,15 +877,17 @@ class ChannelConfigurationView(discord.ui.View):
                 view = ChannelConfigurationView(self.bot, self.cog)
                 
                 await interaction.response.edit_message(
-                    content=None, # Clear the "Select a channel for..." content
+                    content=None,
                     embed=embed,
                     view=view
                 )
 
+        embed = discord.Embed(title=f"{theme.announceIcon} {activity_name} Channel",
+                              description="Pick a channel from the list.", color=theme.emColor1)
         await interaction.response.edit_message(
-            content=f"Select a channel for {activity_name}:",
+            content=None,
             view=ChannelSelectWithBackView(self.bot, channel_context, self.cog),
-            embed=None
+            embed=embed
         )
 
 class TimeSelectView(discord.ui.View):
@@ -841,7 +1015,6 @@ class MinisterMenu(commands.Cog):
         self.users_conn = sqlite3.connect('db/users.sqlite', timeout=30.0, check_same_thread=False)
         self.users_cursor = self.users_conn.cursor()
         self.alliance_conn = sqlite3.connect('db/alliance.sqlite', timeout=30.0, check_same_thread=False)
-        self.alliance_cursor = self.alliance_conn.cursor()
         self.svs_conn = sqlite3.connect("db/svs.sqlite", timeout=30.0, check_same_thread=False)
         self.svs_cursor = self.svs_conn.cursor()
 
@@ -881,10 +1054,12 @@ class MinisterMenu(commands.Cog):
                 f"└ Manage Research Day appointments\n\n"
                 f"{theme.trainingIcon} **Training Day**\n"
                 f"└ Manage Troops Training Day appointments\n\n"
+                f"{theme.ministerIcon} **Leaders' Panel**\n"
+                f"└ Run sign-ups: see applications, publish the slots, close or reopen days\n\n"
                 f"{theme.editListIcon} **Channel Setup**\n"
                 f"└ Configure channels for appointments and logging\n\n"
                 f"{theme.archiveIcon} **Event Archive**\n"
-                f"└ Save and view past SvS minister schedules\n\n"
+                f"└ Save and view past {EVENT_NAME} minister schedules\n\n"
                 f"{theme.settingsIcon} **Settings**\n"
                 f"└ Update names, clear reservations and more\n"
                 f"{theme.lowerDivider}"
@@ -1016,7 +1191,7 @@ class MinisterMenu(commands.Cog):
         await interaction.response.defer()
         
         # Get bookings
-        self.svs_cursor.execute("SELECT time, fid, alliance FROM appointments WHERE appointment_type=? ORDER BY time", (activity_name,))
+        self.svs_cursor.execute("SELECT time, fid, alliance, alliance_tag FROM appointments WHERE appointment_type=? ORDER BY time", (activity_name,))
         bookings = self.svs_cursor.fetchall()
         
         if not bookings:
@@ -1030,18 +1205,11 @@ class MinisterMenu(commands.Cog):
         
         # Build booking list with user info
         booking_lines = []
-        for time, fid, alliance_id in bookings:
-            # Get user info
-            self.users_cursor.execute("SELECT nickname FROM users WHERE fid=?", (fid,))
-            user_result = self.users_cursor.fetchone()
-            nickname = user_result[0] if user_result else f"Unknown ({fid})"
-            
-            # Get alliance info
-            self.alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id=?", (alliance_id,))
-            alliance_result = self.alliance_cursor.fetchone()
-            alliance_name = alliance_result[0] if alliance_result else "Unknown"
-            
-            booking_lines.append(f"`{time}` - [{alliance_name}] {nickname} ({fid})")
+        for time, fid, alliance_id, alliance_tag in bookings:
+            nickname = player_name(self.svs_conn, self.users_conn, fid) or "Unknown"
+            label = booking_label(self.svs_conn, self.alliance_conn, fid, alliance_id, alliance_tag)
+            prefix = f"{label} " if label else ""
+            booking_lines.append(f"`{time}` - {prefix}{nickname} ({fid})")
         
         # Create embed with all bookings
         embed = discord.Embed(
@@ -1112,12 +1280,7 @@ class MinisterMenu(commands.Cog):
             await interaction.response.send_message(f"{theme.deniedIcon} No booked ministers to update for {activity_name}.", ephemeral=True)
             return
 
-        prefill_lines = []
-        for fid in fids:
-            self.users_cursor.execute("SELECT nickname FROM users WHERE fid=?", (fid,))
-            row = self.users_cursor.fetchone()
-            nickname = row[0] if row else ""
-            prefill_lines.append(f"{fid}, {nickname}")
+        prefill_lines = [f"{fid}, {player_name(self.svs_conn, self.users_conn, fid) or ''}" for fid in fids]
 
         modal = UpdateNamesModal(self, activity_name, "\n".join(prefill_lines))
         await interaction.response.send_modal(modal)
@@ -1159,24 +1322,12 @@ class MinisterMenu(commands.Cog):
         await safe_edit_message(interaction, embed=embed, view=view)
 
     async def show_time_selection(self, interaction: discord.Interaction, activity_name: str, fid: str, current_time: str = None):
-        # Get current slot mode
-        self.svs_cursor.execute("SELECT context_id FROM reference WHERE context=?", ("slot_mode",))
-        row = self.svs_cursor.fetchone()
-        slot_mode = int(row[0]) if row else 0
-
-        # Get MinisterSchedule cog to access get_time_slots
-        minister_schedule_cog = self.bot.get_cog("MinisterSchedule")
-        if not minister_schedule_cog:
-            await interaction.response.send_message(f"{theme.deniedIcon} Minister Schedule module not found.", ephemeral=True)
-            return
-
         # Get available time slots
         self.svs_cursor.execute("SELECT time FROM appointments WHERE appointment_type=?", (activity_name,))
         booked_times = {row[0] for row in self.svs_cursor.fetchall()}
 
-        # Generate time slots based on mode
-        time_slots = minister_schedule_cog.get_time_slots(slot_mode)
-        available_times = [time_slot for time_slot in time_slots if time_slot not in booked_times or time_slot == current_time]
+        available_times = [time_slot for time_slot in day_slots(self.svs_conn)
+                           if time_slot not in booked_times or time_slot == current_time]
 
         if not available_times:
             await interaction.response.send_message(
@@ -1238,71 +1389,18 @@ class MinisterMenu(commands.Cog):
                 )
                 return
 
-            alliance_id, nickname = user_data
+            alliance_id, _ = user_data
+            nickname = player_name(self.svs_conn, self.users_conn, int(fid)) or "Unknown"
 
-            # Get alliance name
-            self.alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id=?", (alliance_id,))
-            alliance_result = self.alliance_cursor.fetchone()
-            alliance_name = alliance_result[0] if alliance_result else "Unknown"
-
-            # Delete and insert commit together so no failure can drop the appointment.
-            self.svs_cursor.execute("SELECT time FROM appointments WHERE fid=? AND appointment_type=?", (fid, activity_name))
+            self.svs_cursor.execute("SELECT time, alliance_tag, source FROM appointments WHERE fid=? AND appointment_type=?",
+                                    (fid, activity_name))
             existing_booking = self.svs_cursor.fetchone()
-            old_time = existing_booking[0] if existing_booking else None
-            if existing_booking:
-                self.svs_cursor.execute("DELETE FROM appointments WHERE fid=? AND appointment_type=?", (fid, activity_name))
-
-            self.svs_cursor.execute(
-                "INSERT INTO appointments (fid, appointment_type, time, alliance) VALUES (?, ?, ?, ?)",
-                (fid, activity_name, selected_time, alliance_id)
-            )
-            self.svs_conn.commit()
-
-            avatar_image = await log_avatar_url(fid)
-
-            # Send log embed and log change
-            minister_schedule_cog = self.bot.get_cog("MinisterSchedule")
-            if minister_schedule_cog:
-                if existing_booking:
-                    # This was a reschedule
-                    embed = discord.Embed(
-                        title=f"Player rescheduled in {activity_name}",
-                        description=f"{nickname} ({fid}) from **{alliance_name}** moved from {old_time} to {selected_time}",
-                        color=theme.emColor1
-                    )
-                    # Log reschedule
-                    await minister_schedule_cog.log_change(
-                        action_type="reschedule",
-                        user=interaction.user,
-                        appointment_type=activity_name,
-                        fid=int(fid),
-                        nickname=nickname,
-                        old_time=old_time,
-                        new_time=selected_time,
-                        alliance_name=alliance_name
-                    )
-                else:
-                    # This was a new booking
-                    embed = discord.Embed(
-                        title=f"Player added to {activity_name}",
-                        description=f"{nickname} ({fid}) from **{alliance_name}** at {selected_time}",
-                        color=theme.emColor3
-                    )
-                    # Log add
-                    await minister_schedule_cog.log_change(
-                        action_type="add",
-                        user=interaction.user,
-                        appointment_type=activity_name,
-                        fid=int(fid),
-                        nickname=nickname,
-                        old_time=None,
-                        new_time=selected_time,
-                        alliance_name=alliance_name
-                    )
-                embed.set_thumbnail(url=avatar_image)
-                embed.set_author(name=f"Added by {interaction.user.display_name}", icon_url=interaction.user.avatar.url if interaction.user.avatar else None)
-                await minister_schedule_cog.send_embed_to_channel(embed)
-                await self.update_channel_message(activity_name)
+            old_time, alliance_tag, source = existing_booking if existing_booking else (None, None, None)
+            book_slot(self.svs_conn, int(fid), activity_name, selected_time, alliance_tag, alliance_id, source)
+            post = self.bot.get_cog("MinisterPost")
+            if post:
+                await post.record_change(interaction.user, activity_name, int(fid), alliance_id, old_time,
+                                         selected_time, alliance_tag=alliance_tag)
 
             if existing_booking:
                 success_msg = f"Successfully moved {nickname} from {old_time} to {selected_time}"
@@ -1319,47 +1417,6 @@ class MinisterMenu(commands.Cog):
                 logger.error(f"Failed to show error message for booking: {e}")
                 print(f"Failed to show error message for booking: {e}")
 
-    async def update_channel_message(self, activity_name: str):
-        """Update the channel message with current available slots"""
-        try:
-            minister_schedule_cog = self.bot.get_cog("MinisterSchedule")
-            if not minister_schedule_cog:
-                return
-
-            # Get current booked times
-            self.svs_cursor.execute("SELECT time, fid, alliance FROM appointments WHERE appointment_type=?", (activity_name,))
-            booked_times = {row[0]: (row[1], row[2]) for row in self.svs_cursor.fetchall()}
-
-            # Generate time list
-            list_type = await minister_schedule_cog.get_channel_id("list type")
-            if list_type == 3:
-                time_list, _ = minister_schedule_cog.generate_time_list(booked_times)
-                message_content = f"**{activity_name}** slots:\n" + "\n".join(time_list)
-            elif list_type == 2:
-                time_list = minister_schedule_cog.generate_booked_time_list(booked_times)
-                message_content = f"**{activity_name}** booked slots:\n" + "\n".join(time_list)
-            else:
-                time_list = minister_schedule_cog.generate_available_time_list(booked_times)
-                available_slots = len(time_list) > 0
-                message_content = f"**{activity_name}** available slots:\n" + "\n".join(
-                    time_list) if available_slots else f"All appointment slots are filled for {activity_name}"
-
-            context = f"{activity_name}"
-            channel_context = f"{activity_name} channel"
-
-            # Get channel
-            channel_id = await minister_schedule_cog.get_channel_id(channel_context)
-            if channel_id:
-                log_guild = await minister_schedule_cog.get_log_guild(None)
-                if log_guild:
-                    channel = log_guild.get_channel(channel_id)
-                    if channel:
-                        await minister_schedule_cog.get_or_create_message(context, message_content, channel)
-
-        except Exception as e:
-            logger.error(f"Error updating channel message: {e}")
-            print(f"Error updating channel message: {e}")
-
     async def clear_user_reservation(self, interaction: discord.Interaction, activity_name: str, fid: str, current_time: str):
         """Clear a user's reservation and return to the day management page"""
         try:
@@ -1367,55 +1424,20 @@ class MinisterMenu(commands.Cog):
             if not interaction.response.is_done():
                 await interaction.response.defer()
             
-            # Get user info for logging
-            self.users_cursor.execute("SELECT nickname, alliance FROM users WHERE fid=?", (fid,))
-            user_data = self.users_cursor.fetchone()
-            
-            if not user_data:
-                await interaction.followup.send(f"{theme.deniedIcon} User not found.", ephemeral=True)
+            nickname = player_name(self.svs_conn, self.users_conn, int(fid)) or "Unknown"
+            booking = self.svs_conn.execute("SELECT alliance_tag FROM appointments WHERE fid=? AND appointment_type=? AND time=?",
+                                            (fid, activity_name, current_time)).fetchone()
+            if booking is None:
+                await self.show_filtered_user_select_with_message(
+                    interaction, activity_name, RESERVATION_MOVED.format(name=nickname, time=current_time), is_error=True)
                 return
-            
-            nickname, alliance_id = user_data
-            
-            # Get alliance name
-            self.alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id=?", (alliance_id,))
-            alliance_result = self.alliance_cursor.fetchone()
-            alliance_name = alliance_result[0] if alliance_result else "Unknown"
-            
-            # Delete the reservation
-            self.svs_cursor.execute("DELETE FROM appointments WHERE fid=? AND appointment_type=? AND time=?", 
-                                  (fid, activity_name, current_time))
-            self.svs_conn.commit()
-            
-            avatar_image = await log_avatar_url(fid)
-            
-            # Send log embed and log change
-            minister_schedule_cog = self.bot.get_cog("MinisterSchedule")
-            if minister_schedule_cog:
-                embed = discord.Embed(
-                    title=f"Player removed from {activity_name}",
-                    description=f"{nickname} ({fid}) from **{alliance_name}** at {current_time}",
-                    color=theme.emColor2
-                )
-                embed.set_thumbnail(url=avatar_image)
-                embed.set_author(name=f"Removed by {interaction.user.display_name}",
-                               icon_url=interaction.user.avatar.url if interaction.user.avatar else None)
-                await minister_schedule_cog.send_embed_to_channel(embed)
+            free_slot(self.svs_conn, int(fid), activity_name)
+            post = self.bot.get_cog("MinisterPost")
+            if post:
+                await post.record_change(interaction.user, activity_name, int(fid),
+                                         member_alliance(self.users_conn, int(fid)), current_time, None,
+                                         alliance_tag=booking[0])
 
-                # Log the change
-                await minister_schedule_cog.log_change(
-                    action_type="remove",
-                    user=interaction.user,
-                    appointment_type=activity_name,
-                    fid=int(fid),
-                    nickname=nickname,
-                    old_time=None,
-                    new_time=None,
-                    alliance_name=alliance_name
-                )
-
-                await self.update_channel_message(activity_name)
-            
             # Return to day management with confirmation
             success_msg = f"Successfully cleared {nickname}'s reservation at {current_time}"
             await self.show_filtered_user_select_with_message(interaction, activity_name, success_msg)
@@ -1458,7 +1480,7 @@ class MinisterMenu(commands.Cog):
                         for value in select.values:
                             if value == "ALL":
                                 # Clear all minister channels
-                                for activity in ["Construction Day", "Research Day", "Troops Training Day"]:
+                                for activity in DAYS:
                                     await self._clear_channel_config(svs_cursor, activity, interaction.guild)
                                     cleared_channels.append(f"{activity} channel")
 
@@ -1478,30 +1500,7 @@ class MinisterMenu(commands.Cog):
                     # Show success message
                     success_message = "Successfully cleared the following configurations:\n" + "\n".join([f"• {ch}" for ch in cleared_channels])
                     
-                    # Return to settings menu with success message
-                    names_guide = await update_names_guide()
-                    embed = discord.Embed(
-                        title="⚙️ Minister Settings",
-                        description=(
-                            f"{theme.verifiedIcon} **{success_message}**\n\n"
-                            f"Administrative settings for minister scheduling:\n\n"
-                            f"Available Actions\n"
-                            f"{theme.upperDivider}\n\n"
-                            f"{theme.editListIcon} **Update Names**\n"
-                            f"└ {names_guide}\n\n"
-                            f"{theme.listIcon} **Schedule List Type**\n"
-                            f"└ Change the type of schedule list message when adding/removing people\n\n"
-                            f"{theme.calendarIcon} **Delete All Reservations**\n"
-                            f"└ Clear appointments for a specific day\n\n"
-                            f"{theme.announceIcon} **Clear Channels**\n"
-                            f"└ Clear channel configurations\n\n"
-                            f"{theme.fidIcon} **Delete Server ID**\n"
-                            f"└ Remove configured server from database\n\n"
-                            f"{theme.lowerDivider}"
-                        ),
-                        color=theme.emColor3
-                    )
-                    
+                    embed = await minister_settings_embed(success_message)
                     view = MinisterSettingsView(self.parent_cog.bot, self.parent_cog, is_global=True)
                     await interaction.followup.edit_message(
                         message_id=interaction.message.id,
@@ -1557,32 +1556,13 @@ class MinisterMenu(commands.Cog):
     async def show_settings_menu(self, interaction: discord.Interaction):
         """Show the minister settings menu"""
         _, is_global, _ = await self.get_admin_permissions(interaction.user.id, interaction.guild.id if interaction.guild else None)
-        names_guide = await update_names_guide()
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Minister Settings",
-            description=(
-                f"Administrative settings for minister scheduling:\n\n"
-                f"Available Actions\n"
-                f"{theme.upperDivider}\n\n"
-                f"{theme.editListIcon} **Update Names**\n"
-                f"└ {names_guide}\n\n"
-                f"{theme.listIcon} **Schedule List Type**\n"
-                f"└ Change the type of schedule list message when adding/removing people\n\n"
-                f"{theme.timeIcon} **Time Slot Mode**\n"
-                f"└ Toggle between standard (00:00/00:30) and offset (00:00/00:15/00:45) time slots\n\n"
-                f"{theme.calendarIcon} **Delete All Reservations**\n"
-                f"└ Clear appointments for a specific day\n\n"
-                f"{theme.announceIcon} **Clear Channels**\n"
-                f"└ Clear channel configurations\n\n"
-                f"{theme.fidIcon} **Delete Server ID**\n"
-                f"└ Remove configured server from database\n\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
-
+        embed = await minister_settings_embed()
         view = MinisterSettingsView(self.bot, self, is_global)
         await safe_edit_message(interaction, embed=embed, view=view, content=None)
+
+    async def show_signup_settings(self, interaction: discord.Interaction, notice: str | None = None):
+        view = SignupSettingsView(self)
+        await safe_edit_message(interaction, embed=signup_settings_embed(self.svs_conn, notice), view=view, content=None)
 
     async def show_activity_selection_for_update(self, interaction: discord.Interaction):
         """Show activity selection for updating names"""
@@ -1606,7 +1586,7 @@ class MinisterMenu(commands.Cog):
         log_guild = await minister_schedule_cog.get_log_guild(interaction.guild)
         if not log_guild:
             await interaction.response.send_message(
-                "Could not find the minister log server. Make sure the bot is in that server.\n\nIf issue persists, run the `/settings` command --> Other Features --> Minister Scheduling --> Delete Server ID and try again in the desired server",
+                "Could not find the minister log server. Make sure the bot is in that server.\n\nIf issue persists, run `/settings` → Minister Scheduling → Delete Server ID and try again in the desired server",
                 ephemeral=True
             )
             return
@@ -1616,7 +1596,7 @@ class MinisterMenu(commands.Cog):
 
         if not log_channel:
             await interaction.response.send_message(
-                f"[Warning] Could not find a log channel. Log channel is needed before clearing the appointment \n\nRun the `/settings` command --> Other Features --> Minister Scheduling --> Channel Setup and choose a log channel", ephemeral=True)
+                f"[Warning] Could not find a log channel. Log channel is needed before clearing the appointment \n\nRun `/settings` → Minister Scheduling → Channel Setup and choose a log channel", ephemeral=True)
             return
 
         embed = discord.Embed(
@@ -1628,7 +1608,7 @@ class MinisterMenu(commands.Cog):
         view = ActivitySelectView(self.bot, self, "clear_reservations")
         await safe_edit_message(interaction, embed=embed, view=view)
 
-    async def show_time_slot_mode_menu(self, interaction: discord.Interaction):
+    async def show_time_slot_mode_menu(self, interaction: discord.Interaction, notice: str | None = None):
         """Show time slot mode selection menu"""
         self.svs_cursor.execute("SELECT context_id FROM reference WHERE context=?", ("slot_mode",))
         row = self.svs_cursor.fetchone()
@@ -1656,6 +1636,8 @@ class MinisterMenu(commands.Cog):
             ),
             color=theme.emColor1
         )
+        if notice:
+            embed.description = f"{notice}\n\n{embed.description}"
 
         view = discord.ui.View(timeout=confirm_timeout())
 
@@ -1671,7 +1653,7 @@ class MinisterMenu(commands.Cog):
             new_mode = int(select.values[0])
 
             if new_mode == current_mode:
-                await interaction.response.send_message(f"{theme.infoIcon} Already using this mode.", ephemeral=True)
+                await self.show_time_slot_mode_menu(interaction, f"{theme.infoIcon} Already using this mode.")
                 return
 
             # Migrate reservations
@@ -1690,35 +1672,24 @@ class MinisterMenu(commands.Cog):
         await safe_edit_message(interaction, embed=embed, view=view, content=None)
 
     async def migrate_time_slots(self, interaction: discord.Interaction, old_mode: int, new_mode: int):
-        """Migrate all reservations from old mode to new mode"""
+        """Migrate all reservations and draft slots from old mode to new mode"""
         try:
             await interaction.response.defer()
 
-            # Get all appointments
             self.svs_cursor.execute("SELECT fid, appointment_type, time, alliance FROM appointments")
-            appointments = self.svs_cursor.fetchall()
+            migrations = [(fid, appointment_type, old_time, self.convert_time_slot(old_time, old_mode, new_mode), alliance)
+                          for fid, appointment_type, old_time, alliance in self.svs_cursor.fetchall()]
+            self.svs_cursor.execute(
+                "SELECT fid, appointment_type, draft_time FROM minister_applications "
+                "WHERE draft_time IS NOT NULL AND draft_time != ''")
+            draft_moves = [(fid, appointment_type, old_time, self.convert_time_slot(old_time, old_mode, new_mode), None)
+                           for fid, appointment_type, old_time in self.svs_cursor.fetchall()]
+            self.svs_cursor.execute(
+                "SELECT fid, appointment_type, flagged_time FROM minister_applications WHERE flagged_time IS NOT NULL")
+            flag_moves = [(self.convert_time_slot(old_time, old_mode, new_mode), fid, appointment_type)
+                          for fid, appointment_type, old_time in self.svs_cursor.fetchall()]
 
-            if not appointments:
-                # No appointments to migrate, just update mode
-                self.svs_cursor.execute("UPDATE reference SET context_id=? WHERE context=?", (new_mode, "slot_mode"))
-                self.svs_conn.commit()
-
-                embed = discord.Embed(
-                    title=f"{theme.verifiedIcon} Time Slot Mode Updated",
-                    description=f"Successfully switched to **Mode {new_mode}** (no reservations to migrate).",
-                    color=theme.emColor3
-                )
-                await interaction.followup.send(embed=embed, ephemeral=True)
-                await self.show_settings_menu(interaction)
-                return
-
-            # Build migration mapping
-            migrations = []
-            for fid, appointment_type, old_time, alliance in appointments:
-                new_time = self.convert_time_slot(old_time, old_mode, new_mode)
-                migrations.append((fid, appointment_type, old_time, new_time, alliance))
-
-            collisions = self.find_slot_collisions(migrations)
+            collisions = self.find_slot_collisions(migrations + draft_moves)
             if collisions:
                 await interaction.followup.send(
                     f"{theme.deniedIcon} The mode stays as it is. These reservations would end up in the same new time slot:\n"
@@ -1728,77 +1699,60 @@ class MinisterMenu(commands.Cog):
                 )
                 return
 
-            # Update database atomically
             for fid, appointment_type, old_time, new_time, alliance in migrations:
                 self.svs_cursor.execute(
                     "UPDATE appointments SET time=? WHERE fid=? AND appointment_type=?",
                     (new_time, fid, appointment_type)
                 )
+            for fid, appointment_type, old_time, new_time, _ in draft_moves:
+                set_draft_time(self.svs_conn, fid, appointment_type, new_time)
+            self.svs_cursor.executemany(
+                "UPDATE minister_applications SET flagged_time=? WHERE fid=? AND appointment_type=?", flag_moves)
 
-            # Update slot mode
             self.svs_cursor.execute("UPDATE reference SET context_id=? WHERE context=?", (new_mode, "slot_mode"))
             self.svs_conn.commit()
 
-            # Log to minister log channel and change history
             minister_schedule_cog = self.bot.get_cog("MinisterSchedule")
-            if minister_schedule_cog:
-                migration_text = "\n".join([f"`{old}` → `{new}` - {atype}" for _, atype, old, new, _ in migrations[:20]])
-                if len(migrations) > 20:
-                    migration_text += f"\n... and {len(migrations) - 20} more"
+            if minister_schedule_cog and migrations:
+                await self.log_slot_migration(minister_schedule_cog, interaction.user, old_mode, new_mode, migrations)
 
-                embed = discord.Embed(
-                    title=f"Time Slot Mode Changed: Mode {old_mode} → Mode {new_mode}",
-                    description=f"**Migrated {len(migrations)} reservations:**\n\n{migration_text}",
-                    color=discord.Color.orange()
-                )
-                embed.set_author(name=f"Changed by {interaction.user.display_name}",
-                               icon_url=interaction.user.avatar.url if interaction.user.avatar else None)
-                await minister_schedule_cog.send_embed_to_channel(embed)
+            post = self.bot.get_cog("MinisterPost")
+            if post:
+                await post.refresh_days(DAYS)
 
-                # Log the time slot mode change
-                import json
-                additional_data = json.dumps({
-                    "old_mode": old_mode,
-                    "new_mode": new_mode,
-                    "migrations_count": len(migrations)
-                })
-                await minister_schedule_cog.log_change(
-                    action_type="time_slot_mode_change",
-                    user=interaction.user,
-                    appointment_type=None,
-                    fid=None,
-                    nickname=None,
-                    old_time=None,
-                    new_time=None,
-                    alliance_name=None,
-                    additional_data=additional_data
-                )
-
-                # Update all channel messages
-                for activity_name in ["Construction Day", "Research Day", "Troops Training Day"]:
-                    await self.update_channel_message(activity_name)
-
-            # Show success
-            mode_labels = {0: "Standard", 1: "Offset"}
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Time Slot Mode Updated",
-                description=f"Successfully switched to **{mode_labels[new_mode]}** mode.\n\n{len(migrations)} reservations were migrated.",
-                color=theme.emColor3
-            )
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            await self.show_settings_menu(interaction)
+            moved = f"{len(migrations)} reservations were moved." if migrations else "There were no reservations to move."
+            await self.show_time_slot_mode_menu(
+                interaction, f"{theme.verifiedIcon} Switched to **{SLOT_MODE_NAMES[new_mode]}**. {moved}")
 
         except Exception as e:
             await interaction.followup.send(f"{theme.deniedIcon} Error migrating time slots: {e}", ephemeral=True)
 
+    async def log_slot_migration(self, minister_schedule_cog, user, old_mode: int, new_mode: int, migrations):
+        migration_text = "\n".join([f"`{old}` → `{new}` - {atype}" for _, atype, old, new, _ in migrations[:20]])
+        if len(migrations) > 20:
+            migration_text += f"\n... and {len(migrations) - 20} more"
+        embed = discord.Embed(
+            title=f"Time Slot Mode Changed: {SLOT_MODE_NAMES[old_mode]} → {SLOT_MODE_NAMES[new_mode]}",
+            description=f"**Migrated {len(migrations)} reservations:**\n\n{migration_text}",
+            color=discord.Color.orange()
+        )
+        post = self.bot.get_cog("MinisterPost")
+        if post:
+            await post.post_log(embed, user, "Changed by")
+        additional_data = json.dumps({"old_mode": old_mode, "new_mode": new_mode, "migrations_count": len(migrations)})
+        await minister_schedule_cog.log_change(
+            action_type="time_slot_mode_change", user=user, appointment_type=None, fid=None, nickname=None,
+            old_time=None, new_time=None, alliance_name=None, additional_data=additional_data
+        )
+
     def find_slot_collisions(self, migrations) -> list[str]:
         sources = {}
-        for _, appointment_type, old_time, new_time, _ in migrations:
-            sources.setdefault((appointment_type, new_time), []).append(old_time)
+        for fid, appointment_type, old_time, new_time, _ in migrations:
+            sources.setdefault((appointment_type, new_time), {})[fid] = old_time
         return [
-            f"{appointment_type}: {', '.join(f'`{t}`' for t in sorted(old_times))} → `{new_time}`"
-            for (appointment_type, new_time), old_times in sources.items()
-            if len(old_times) > 1
+            f"{appointment_type}: {', '.join(f'`{t}`' for t in sorted(set(owners.values())))} → `{new_time}`"
+            for (appointment_type, new_time), owners in sources.items()
+            if len(owners) > 1
         ]
 
     def convert_time_slot(self, time_str: str, old_mode: int, new_mode: int) -> str:
@@ -1827,65 +1781,6 @@ class MinisterMenu(commands.Cog):
             return f"{new_hour:02}:{new_min:02}"
 
         return time_str
-
-    async def show_activity_selection_for_list_type(self, interaction: discord.Interaction):
-        """Show activity selection for changing the list type"""
-
-        self.svs_cursor.execute("SELECT context_id FROM reference WHERE context=?", ("list type",))
-        row = self.svs_cursor.fetchone()
-        current_value = row[0]
-
-        labels = {1: "Available", 2: "Booked", 3: "All"}
-        current_label = labels[current_value]
-
-        embed = discord.Embed(
-            title=f"{theme.copyIcon} Schedule List Type",
-            description=f"Select the type of generated minister list message when adding/removing people:\n\n**Currently showing:** {current_label}",
-            color=theme.emColor3
-        )
-
-        view = discord.ui.View(timeout=confirm_timeout())
-
-        select = discord.ui.Select(
-            placeholder=f"Choose a schedule list type:",
-            options=[
-                discord.SelectOption(label="Available", description="Show only available slots", value="1"),
-                discord.SelectOption(label="Booked", description="Show only booked slots", value="2"),
-                discord.SelectOption(label="All", description="Show all slots", value="3")
-            ]
-        )
-
-        async def select_callback(interaction: discord.Interaction):
-            value = int(select.values[0])
-
-            self.svs_cursor.execute(
-                "UPDATE reference SET context_id=? WHERE context=?", (value, "list type")
-            )
-            self.svs_conn.commit()
-
-            updated_embed = discord.Embed(
-                title=f"{theme.copyIcon} Schedule List Type",
-                description=f"{theme.verifiedIcon} Schedule list type updated successfully!\n\n**Now showing:** {labels[value]}\n\nNew changes will take effect when you add/remove a person to/from the minister schedule.",
-                color=theme.emColor3
-            )
-
-            await interaction.response.edit_message(
-                content=None,
-                embed=updated_embed,
-                view=view
-            )
-
-        select.callback = select_callback
-        view.add_item(select)
-
-        back_button = discord.ui.Button(label="Back", style=discord.ButtonStyle.primary, emoji=f"{theme.backIcon}")
-
-        async def back_callback(interaction: discord.Interaction):
-            await self.show_settings_menu(interaction)
-
-        back_button.callback = back_callback
-        view.add_item(back_button)
-        await safe_edit_message(interaction, embed=embed, view=view, content=None)
 
 async def setup(bot):
     await bot.add_cog(MinisterMenu(bot))
