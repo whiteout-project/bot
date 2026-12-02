@@ -617,6 +617,7 @@ async def run_sync(fetch, profile, *, alliance_id=None, queue=None, started_at=N
     for fid, alliance in members:
         if _should_stop(queue, result):
             break
+        checked_before = result.checked
         try:
             if not await _sync_member(fetch, profile, fid, alliance, lambda: _take_slot(profile, today),
                                       sleep, result, queue):
@@ -624,7 +625,7 @@ async def run_sync(fetch, profile, *, alliance_id=None, queue=None, started_at=N
         except Exception as e:
             logger.warning(f"Player Sync: {fid} failed, skipped: {e}")
         if reporter:
-            await reporter.advance(str(alliance))
+            await reporter.advance(str(alliance), checked=result.checked > checked_before)
     return result
 
 
@@ -643,7 +644,7 @@ async def remove_transfers(cog, result: RunResult) -> set:
                 result.kingdom_changed.append(transfer.fid)
     if not candidates:
         return set()
-    removed = {fid for _, fid, _ in await apply_removals(cog, candidates)}
+    removed = {fid for _, fid, _ in await apply_removals(cog, candidates, api_confirmed=True)}
     for transfer in result.transfers:
         transfer.removed = transfer.fid in removed
     return removed
@@ -872,10 +873,17 @@ def paused_lines(done, total, sections, power) -> list:
             f"The sync continues on its own and posts a new message."] + _body(sections, power)
 
 
-def results_lines(done, total, sections, power, result: RunResult) -> list:
+def not_checked_text(count) -> str:
+    return (f"{count_text(count, 'member')} couldn't be checked, usually because the API didn't answer. "
+            f"Nothing changed for them, and the next sync tries again.")
+
+
+def results_lines(done, total, sections, power, result: RunResult, skipped=0) -> list:
     lines = [f"Checked `{done}` of {count_text(total, 'member')}."] + _body(sections, power)
     if not sections and not power and done and not result.error:
         lines += ["", NO_CHANGES]
+    if skipped:
+        lines += ["", f"{theme.warnIcon} {not_checked_text(skipped)}"]
     reason = result.error or result.stopped
     if reason:
         lines += ["", f"{theme.warnIcon} {reason}"]
@@ -898,6 +906,7 @@ class _Post:
     total: int
     edited_at: float
     done: int = 0
+    skipped: int = 0
 
 
 class SyncLogReporter:
@@ -930,11 +939,14 @@ class SyncLogReporter:
             return
         self.posts[alliance] = _Post(message, channel, name, total, self.clock())
 
-    async def advance(self, alliance):
+    async def advance(self, alliance, checked=True):
         post = self.posts.get(alliance)
         if post is None:
             return
-        post.done += 1
+        if checked:
+            post.done += 1
+        else:
+            post.skipped += 1
         if self.clock() - post.edited_at >= PROGRESS_EDIT_SECONDS:
             post.edited_at = self.clock()
             await self._edit(alliance, progress_embed(post.name, post.done, post.total))
@@ -947,8 +959,9 @@ class SyncLogReporter:
             if result.preempted:
                 lines, color = paused_lines(post.done, post.total, shown, power), theme.emColor1
             else:
-                lines = results_lines(post.done, post.total, shown, power, result)
-                color = theme.emColor2 if result.error else theme.emColor3
+                lines = results_lines(post.done, post.total, shown, power, result, post.skipped)
+                nobody_checked = post.skipped and not post.done
+                color = theme.emColor2 if result.error or nobody_checked else theme.emColor3
             keep_minutes = None if sections and self.keep_history else self.keep_minutes
             await self._publish(alliance, post, pages(lines), color, keep_minutes)
 

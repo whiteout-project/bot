@@ -573,6 +573,16 @@ def set_scan_enabled(on):
     _put_setting('kingdom_scan_enabled', '1' if on else '0')
 
 
+def get_transfer_cap():
+    """Most of an alliance (in %) Auto-remove may drop at once on the API's word; None means no cap."""
+    value = _setting('auto_remove_transfer_cap')
+    return int(value) if value and value.isdigit() else None
+
+
+def set_transfer_cap(percent):
+    _put_setting('auto_remove_transfer_cap', percent or '')
+
+
 def set_scan_range(lo, hi):
     if not (1 <= lo <= hi <= SCAN_MAX_KINGDOM):
         raise ValueError(f"range must satisfy 1 <= min <= max <= {SCAN_MAX_KINGDOM}")

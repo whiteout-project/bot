@@ -436,7 +436,9 @@ async def _resolve_through_api(cog, details, remaining, found_states, check_yiel
                 checked.append(fid)
             save()
     finally:
-        await _apply_scan_removals(cog, removals)
+        removed = await _apply_scan_removals(cog, removals)
+        details['removed'] = details.get('removed', 0) + removed
+        details['kept'] = details.get('kept', 0) + len(removals) - removed
     save()
     cog.logger.info(f"GiftOps: state scan placed {details.get('api_found', 0)} member(s) through the API"
                     + (", daily request limit reached" if details['limit_reached'] else ""))
@@ -444,13 +446,25 @@ async def _resolve_through_api(cog, details, remaining, found_states, check_yiel
 
 
 async def _apply_scan_removals(cog, removals):
-    """Never lets a removal failure replace the scan's own exception."""
+    """How many were removed. Never lets a removal failure replace the scan's own exception."""
     if not removals:
-        return
+        return 0
     try:
-        await apply_removals(cog, removals)
+        return len(await apply_removals(cog, removals, api_confirmed=True))
     except Exception as e:
         cog.logger.exception(f"GiftOps: state scan could not apply its auto-removals: {e}")
+        return 0
+
+
+def _scan_result_lines(details, via_api=""):
+    """The counts both scan summaries share; moved members only appear when there are any."""
+    lines = [f"{theme.verifiedIcon} **States found:** `{details.get('resolved', 0)}`{via_api}"]
+    if details.get('removed'):
+        lines.append(f"{theme.transferIcon} **Moved and removed:** `{details['removed']}`")
+    if details.get('kept'):
+        lines.append(f"{theme.warnIcon} **Moved, but kept:** `{details['kept']}`")
+    lines.append(f"{theme.deniedIcon} **Still unknown:** `{details.get('unresolved', 0)}`")
+    return "\n".join(lines)
 
 
 async def _quietly(cog, fn, *args):
@@ -591,15 +605,14 @@ class _StateScanProgress:
             self.cog.logger.warning(f"GiftOps: could not update scan progress for {alliance_id}: {e}")
         return nickname
 
-    async def finish(self, resolved, unresolved):
+    async def finish(self, details):
         """Close out every posted message so none is left mid-scan."""
         embed = discord.Embed(
             title=f"{theme.verifiedIcon} Member State Detection Complete",
             description=(
                 f"{theme.upperDivider}\n"
                 f"{theme.membersIcon} **Members checked:** `{self.total}`\n"
-                f"{theme.verifiedIcon} **States found:** `{resolved}`\n"
-                f"{theme.deniedIcon} **Still unknown:** `{unresolved}`\n"
+                f"{_scan_result_lines(details)}\n"
                 f"{theme.lowerDivider}"
             ),
             color=theme.emColor1,
@@ -773,9 +786,10 @@ async def handle_state_resolve_process(cog, process):
 
     cog.logger.info(
         f"GiftOps: state scan ({mode}) complete - found {details['resolved']}, "
+        f"removed {details.get('removed', 0)}, kept {details.get('kept', 0)}, "
         f"still unknown {details['unresolved']}, of {details['total']} member(s)"
     )
-    await progress.finish(details['resolved'], details['unresolved'])
+    await progress.finish(details)
     if mode == 'now':
         await _notify_state_resolve_done(cog, details)
 
@@ -806,8 +820,7 @@ async def _notify_state_resolve_done(cog, details):
             f"Checked {count_text(details['total'], 'member')} "
             f"with a missing or wrong state.\n\n"
             f"{theme.upperDivider}\n"
-            f"{theme.verifiedIcon} **States found:** `{details.get('resolved', 0)}`{via_api}\n"
-            f"{theme.deniedIcon} **Still unknown:** `{unresolved}`\n"
+            f"{_scan_result_lines(details, via_api)}\n"
             f"{theme.lowerDivider}{tail}"
         ),
         color=theme.emColor1,
@@ -1716,8 +1729,8 @@ async def redeem_giftcode_once(cog, player_id, giftcode, kid, session):
         return "UNKNOWN_API_RESPONSE"
 
 
-# An alliance losing this share of its roster in one run is far more likely to be an
-# upstream fault than a real exodus, so hold the removals back and flag instead.
+# Without the API's word, an alliance losing this share of its roster in one run is far more likely
+# an upstream fault than a real exodus, so those removals are held back and flagged instead.
 AUTO_REMOVE_MAX_SHARE = 0.20
 AUTO_REMOVE_MIN_TO_GUARD = 3
 
@@ -1791,10 +1804,10 @@ async def _confirm_one(cog, fid, kid, new_kid, collector):
 async def confirm_mismatches(cog, api_checks, collector):
     """Ask Player Sync's API about the members a run rejected, before its removals are applied.
     A new state replaces the flag or removal candidate. A candidate the API didn't confirm outside
-    the alliance's state is held and flagged, never removed."""
+    the alliance's state is held and flagged, never removed. Returns the IDs the API confirmed."""
     from . import alliance_api_sync
     if not api_checks:
-        return
+        return set()
     confirmed = set()
     asking = await alliance_api_sync.api_available_async()
     for fid, kid in api_checks:
@@ -1813,6 +1826,7 @@ async def confirm_mismatches(cog, api_checks, collector):
         except sqlite3.Error as e:
             cog.logger.warning(f"GiftOps: could not apply the API's state for FID {fid}: {e}")
     await hold_unconfirmed(cog, [check for check in api_checks if check[0] not in confirmed], collector)
+    return confirmed
 
 
 async def hold_unconfirmed(cog, api_checks, collector):
@@ -1832,11 +1846,12 @@ async def finish_removals(cog, api_checks, removals, *, confirm):
     """End of a redemption run: with `confirm` the API is asked first, else the unconfirmed are only
     held; then the remaining candidates go through apply_removals and its roster guard."""
     if confirm:
-        await confirm_mismatches(cog, api_checks, removals)
+        confirmed = await confirm_mismatches(cog, api_checks, removals)
     else:
+        confirmed = set()
         await hold_unconfirmed(cog, api_checks, removals)
     if removals:
-        await apply_removals(cog, removals)
+        await apply_removals(cog, removals, api_confirmed=all(fid in confirmed for _, fid, _ in removals))
 
 
 def state_mismatch_note(api_on):
@@ -1851,39 +1866,48 @@ def state_mismatch_note(api_on):
             f"Fix them under {fix} and they redeem again.")
 
 
-async def apply_removals(cog, candidates):
-    """Delete the collected transfer candidates, one decision per alliance, and return those
-    removed. An alliance that would lose more than AUTO_REMOVE_MAX_SHARE of its roster keeps
-    every member; they are flagged wrong-state instead, so a bad API run cannot empty a roster."""
+def _roster_size(alliance_id):
+    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
+        return conn.execute("SELECT COUNT(*) FROM users WHERE alliance = ?", (alliance_id,)).fetchone()[0]
+
+
+def _delete_members(fids):
+    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
+        conn.executemany("DELETE FROM users WHERE fid = ?", [(f,) for f in fids])
+        conn.commit()
+
+
+async def _held_back(cog, alliance_id, members, cap=None):
+    """Flag `members` instead of removing them when they're over the cap (%), or AUTO_REMOVE_MAX_SHARE without one."""
+    if len(members) < AUTO_REMOVE_MIN_TO_GUARD:
+        return False
+    roster = await asyncio.to_thread(_roster_size, alliance_id)
+    if not roster or len(members) / roster <= (cap / 100 if cap else AUTO_REMOVE_MAX_SHARE):
+        return False
+    await asyncio.to_thread(gift_state_resolver.flag_state_mismatch_many, [f for f, _ in members])
+    reason = f"moved, over the {cap}% transfer cap" if cap else "looked transferred"
+    cog.logger.warning(
+        f"GiftOps: auto-removal held back for alliance {alliance_id}: {len(members)} of {roster} members "
+        f"{reason} ({len(members) / roster:.0%}); flagged wrong state instead")
+    print(f"Auto-removal held back for alliance {alliance_id}: {len(members)}/{roster} members")
+    await post_removal_blocked(cog, alliance_id, len(members), roster, cap)
+    return True
+
+
+async def apply_removals(cog, candidates, *, api_confirmed=False):
+    """Delete the transfer candidates and return those removed. Per alliance, removals the API confirmed
+    only stop at the admin's transfer cap, if set; the rest at AUTO_REMOVE_MAX_SHARE."""
     by_alliance = {}
     for alliance_id, fid, nickname in candidates:
         by_alliance.setdefault(alliance_id, []).append((fid, nickname))
-
-    def _roster_size(alliance_id):
-        with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-            return conn.execute(
-                "SELECT COUNT(*) FROM users WHERE alliance = ?", (alliance_id,)).fetchone()[0]
-
-    def _delete(fids):
-        with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-            conn.executemany("DELETE FROM users WHERE fid = ?", [(f,) for f in fids])
-            conn.commit()
+    cap = await asyncio.to_thread(gift_state_resolver.get_transfer_cap) if api_confirmed else None
+    guarded = cap or not api_confirmed
 
     removed = []
     for alliance_id, members in by_alliance.items():
-        if len(members) >= AUTO_REMOVE_MIN_TO_GUARD:
-            roster = await asyncio.to_thread(_roster_size, alliance_id)
-            if roster and len(members) / roster > AUTO_REMOVE_MAX_SHARE:
-                await asyncio.to_thread(gift_state_resolver.flag_state_mismatch_many,
-                                        [f for f, _ in members])
-                cog.logger.warning(
-                    f"GiftOps: auto-removal held back for alliance {alliance_id}: {len(members)} of "
-                    f"{roster} members looked transferred ({len(members) / roster:.0%}); "
-                    f"flagged wrong state instead")
-                print(f"Auto-removal held back for alliance {alliance_id}: {len(members)}/{roster} members")
-                await post_removal_blocked(cog, alliance_id, len(members), roster)
-                continue
-        await asyncio.to_thread(_delete, [f for f, _ in members])
+        if guarded and await _held_back(cog, alliance_id, members, cap):
+            continue
+        await asyncio.to_thread(_delete_members, [f for f, _ in members])
         for fid, nickname in members:
             cog.logger.info(
                 f"GiftOps: auto-removed FID {fid} from alliance {alliance_id} (transferred out of its state)")
@@ -1906,7 +1930,23 @@ def _alliance_log_channel(cog, alliance_id):
     return cog.bot.get_channel(int(row[0])) if row and row[0] else None
 
 
-async def post_removal_blocked(cog, alliance_id, flagged, roster):
+def _removal_blocked_text(flagged, roster, cap):
+    if cap:
+        lead = (f"{flagged} of {roster} members moved to another state. That's more than the "
+                f"{cap}% transfer cap allows at once, so nobody was removed.")
+        body = ("They're flagged under **Member States -> Members to Fix**. To remove them, raise or "
+                "clear the cap under **Member States -> Transfer Cap** and press **Scan These Now** "
+                "in Members to Fix, or remove them by hand.")
+    else:
+        lead = (f"{flagged} of {roster} members looked like they had left this alliance's "
+                f"state, so nobody was removed to be safe.")
+        body = ("That many at once usually means the player data was wrong, not that people "
+                "left. They're flagged instead, so you can check them under "
+                "**Member States -> Members to Fix** and remove anyone who really moved by hand.")
+    return f"{lead}\n{theme.upperDivider}\n{body}\n{theme.lowerDivider}"
+
+
+async def post_removal_blocked(cog, alliance_id, flagged, roster, cap=None):
     """Tell the alliance's log channel that a mass auto-removal was held back."""
     try:
         channel = _alliance_log_channel(cog, alliance_id)
@@ -1914,15 +1954,7 @@ async def post_removal_blocked(cog, alliance_id, flagged, roster):
             return
         embed = discord.Embed(
             title=f"{theme.warnIcon} Auto-removal Held Back",
-            description=(
-                f"{flagged} of {roster} members looked like they had left this alliance's "
-                f"state, so nobody was removed to be safe.\n"
-                f"{theme.upperDivider}\n"
-                f"That many at once usually means the player data was wrong, not that people "
-                f"left. They're flagged instead, so you can check them under "
-                f"**Member States -> Members to Fix** and remove anyone who really moved by hand.\n"
-                f"{theme.lowerDivider}"
-            ),
+            description=_removal_blocked_text(flagged, roster, cap),
             color=theme.emColor1,
         )
         await channel.send(embed=embed)

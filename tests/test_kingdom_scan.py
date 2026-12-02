@@ -875,9 +875,10 @@ def test_api_pass_removes_a_member_outside_the_alliance_state_with_auto_remove_o
     applied = []
     real_apply = gr.apply_removals
 
-    async def recording_apply(cog, candidates):
+    async def recording_apply(cog, candidates, *, api_confirmed):
+        assert api_confirmed, "the scan's API removals are API-confirmed"
         applied.append(list(candidates))
-        return await real_apply(cog, candidates)
+        return await real_apply(cog, candidates, api_confirmed=api_confirmed)
 
     monkeypatch.setattr(gr, "apply_removals", recording_apply)
     details = _run_scan({'mode': 'now', 'remaining': [1], 'total': 1})
@@ -892,7 +893,7 @@ def test_a_failed_removal_never_hides_the_scan_interruption(monkeypatch, dbs, ap
     _user(2)
     api.kids = {1: 250}
 
-    async def broken_apply(cog, candidates):
+    async def broken_apply(cog, candidates, *, api_confirmed):
         raise RuntimeError("log channel gone")
 
     async def check_yield():
@@ -920,3 +921,76 @@ def test_api_pass_saves_a_member_outside_the_alliance_state_with_auto_remove_off
     monkeypatch.setattr(gr, "enqueue_member_redemption", lambda cog, fid: 0)
     _run_scan({'mode': 'now', 'remaining': [1], 'total': 1})
     assert kid_and_flag(1) == (250, None)
+
+
+def test_scan_counts_the_members_it_removed(monkeypatch, dbs, api):
+    _single_state_alliance(auto_remove=1)
+    _user(1)
+    api.kids = {1: 250}
+    _probed(monkeypatch)
+    details = _run_scan({'mode': 'now', 'remaining': [1], 'total': 1})
+    assert (details['removed'], details['kept']) == (1, 0)
+
+
+def test_scan_counts_the_members_the_transfer_cap_kept(monkeypatch, dbs, api):
+    _single_state_alliance(auto_remove=1)
+    gsr.set_transfer_cap(20)
+    for fid in (1, 2, 3):
+        _user(fid)
+    api.kids = {1: 250, 2: 250, 3: 250}
+    _probed(monkeypatch)
+    details = _run_scan({'mode': 'now', 'remaining': [1, 2, 3], 'total': 3})
+    assert (details['removed'], details['kept']) == (0, 3) and kid_and_flag(1) is not None
+
+
+def test_scan_counts_members_as_kept_when_the_removal_fails(monkeypatch, dbs, api):
+    _single_state_alliance(auto_remove=1)
+    _user(1)
+    api.kids = {1: 250}
+    _probed(monkeypatch)
+
+    async def broken_apply(cog, candidates, *, api_confirmed):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(gr, "apply_removals", broken_apply)
+    details = _run_scan({'mode': 'now', 'remaining': [1], 'total': 1})
+    assert (details['removed'], details['kept']) == (0, 1)
+
+
+class _FinishedMessage:
+    async def edit(self, embed):
+        self.text = embed.description
+
+
+def _scan_summaries(monkeypatch, details):
+    """The finished scan's log message and the DM to the Global Admins."""
+    sent = []
+
+    async def dm(cog, embed):
+        sent.append(embed.description)
+
+    monkeypatch.setattr(gr, "_dm_global_admins", dm)
+    progress = gr._StateScanProgress(_log_cog(), details['total'], posted={"5": [1, 2]})
+    progress.messages["5"] = message = _FinishedMessage()
+    asyncio.run(progress.finish(details))
+    asyncio.run(gr._notify_state_resolve_done(_log_cog(), details))
+    return message.text, sent[0]
+
+
+def test_both_scan_summaries_show_removed_and_kept_members(monkeypatch):
+    details = {'total': 5, 'resolved': 0, 'unresolved': 0, 'removed': 2, 'kept': 3, 'api_checked': []}
+    for text in _scan_summaries(monkeypatch, details):
+        assert "**Moved and removed:** `2`" in text and "**Moved, but kept:** `3`" in text
+
+
+def test_scan_summaries_leave_out_moves_when_nobody_moved(monkeypatch):
+    for text in _scan_summaries(monkeypatch, {'total': 1, 'resolved': 1, 'unresolved': 0, 'removed': 0, 'kept': 0}):
+        assert "Moved" not in text
+
+
+def test_transfer_cap_is_off_until_set(dbs):
+    assert gsr.get_transfer_cap() is None
+    gsr.set_transfer_cap(25)
+    assert gsr.get_transfer_cap() == 25
+    gsr.set_transfer_cap(None)
+    assert gsr.get_transfer_cap() is None

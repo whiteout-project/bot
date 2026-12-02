@@ -185,8 +185,9 @@ def test_rejected_states_go_to_the_api_after_the_loop_and_before_removals(monkey
 
     async def confirm(cog_, checks, collector):
         events.append(("confirm", list(checks), list(collector)))
+        return set()
 
-    async def apply(cog_, candidates):
+    async def apply(cog_, candidates, *, api_confirmed):
         events.append("apply")
         return []
 
@@ -213,7 +214,8 @@ def test_preempt_flags_unconfirmed_members_instead_of_removing_them(monkeypatch)
         removal_collector.append(("5", fid, "member"))
         return "STATE_MISMATCH"
 
-    async def apply(cog_, candidates):
+    async def apply(cog_, candidates, *, api_confirmed):
+        assert not api_confirmed, "the game's rejection alone is not an API confirmation"
         applied.append(list(candidates))
         return []
 
@@ -237,7 +239,8 @@ def test_preempt_without_the_api_keeps_the_immediate_removal(monkeypatch):
         removal_collector.append(("5", fid, "member"))   # no API: nothing goes into api_checks
         return "STATE_MISMATCH"
 
-    async def apply(cog_, candidates):
+    async def apply(cog_, candidates, *, api_confirmed):
+        assert not api_confirmed, "the game's rejection alone is not an API confirmation"
         applied.append(list(candidates))
         return []
 

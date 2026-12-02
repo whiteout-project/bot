@@ -28,6 +28,14 @@ def api_limit(monkeypatch):
     return state
 
 
+@pytest.fixture(autouse=True)
+def transfer_cap(monkeypatch):
+    state = types.SimpleNamespace(cap=None, saved=[])
+    monkeypatch.setattr(ams.gsr, "get_transfer_cap", lambda: state.cap)
+    monkeypatch.setattr(ams.gsr, "set_transfer_cap", state.saved.append)
+    return state
+
+
 @pytest.mark.parametrize("lo,hi,expected", [("1", "2000", (1, 2000)), (" 50 ", "60", (50, 60))])
 def test_parse_scan_range_ok(lo, hi, expected):
     assert ams.parse_scan_range(lo, hi) == expected
@@ -38,7 +46,7 @@ def test_parse_scan_range_rejects(lo, hi):
     assert isinstance(ams.parse_scan_range(lo, hi), str)
 
 
-def test_hub_has_three_submenus_and_back(monkeypatch):
+def _hub(monkeypatch):
     monkeypatch.setattr(ams, "_hub_counts",
                         lambda: {"wrong": 2, "missing": 3, "unbound": 0, "bindable": 0})
     monkeypatch.setattr(ams.gsr, "get_scan_settings", lambda: SETTINGS_OFF)
@@ -46,11 +54,55 @@ def test_hub_has_three_submenus_and_back(monkeypatch):
     async def build():
         view = ams.StateManagementView(_cog(), 1)
         embed = await view.build_embed()
-        return _labels(view), embed.description
+        return view, embed.description
 
-    labels, text = asyncio.run(build())
-    assert labels == ["Members to Fix (5)", "Alliance States", "State Scan: Off", "Back"]
-    assert "**Members to Fix**" in text and "**State Scan**" in text
+    return asyncio.run(build())
+
+
+def test_hub_has_three_submenus_the_transfer_cap_and_back(monkeypatch):
+    view, text = _hub(monkeypatch)
+    assert _labels(view) == ["Members to Fix (5)", "Alliance States", "State Scan: Off",
+                             "Transfer Cap: Off", "Back"]
+    assert [c.row for c in view.children] == [0, 0, 1, 1, 2]
+    assert "**Members to Fix**" in text and "**State Scan**" in text and "**Transfer Cap**" in text
+    assert text.index("**State Scan**") < text.index("**Transfer Cap**")
+
+
+def test_hub_shows_the_transfer_cap_when_set(monkeypatch, transfer_cap):
+    transfer_cap.cap = 25
+    view, text = _hub(monkeypatch)
+    assert "Transfer Cap: 25%" in _labels(view) and "25%" in text
+
+
+@pytest.mark.parametrize("text,expected", [("", None), ("  ", None), ("25", 25), (" 5 ", 5), ("99", 99)])
+def test_parse_transfer_cap_ok(text, expected):
+    assert ams.parse_transfer_cap(text) == expected
+
+
+@pytest.mark.parametrize("text", ["0", "100", "abc", "-3", "12.5"])
+def test_parse_transfer_cap_rejects(text):
+    assert isinstance(ams.parse_transfer_cap(text), str)
+
+
+def test_transfer_cap_modal_saves_and_refreshes_the_hub(monkeypatch, transfer_cap):
+    monkeypatch.setattr(PermissionManager, "is_admin", staticmethod(lambda uid: (True, True)))
+    refreshed = []
+
+    async def refresh(interaction):
+        refreshed.append(interaction)
+
+    parent = types.SimpleNamespace(original_user_id=1, last_result=None, refresh=refresh)
+    inter = types.SimpleNamespace(user=types.SimpleNamespace(id=1))
+
+    async def submit(value):
+        modal = ams.TransferCapModal(parent, None)
+        modal.cap._value = value
+        await modal.on_submit(inter)
+
+    asyncio.run(submit("30"))
+    asyncio.run(submit(""))
+    assert transfer_cap.saved == [30, None] and len(refreshed) == 2
+    assert "no cap" in parent.last_result.lower()
 
 
 def test_members_to_fix_buttons_follow_what_is_listed(monkeypatch):

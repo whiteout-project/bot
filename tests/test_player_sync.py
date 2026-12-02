@@ -12,6 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import cogs.alliance_api_sync as sync
+import cogs.gift_state_resolver as gsr
 import cogs.process_queue as pq
 from cogs.alliance_api_sync import FetchResult, normalise
 from cogs.bot_health import describe_job
@@ -952,6 +953,32 @@ def test_no_up_to_date_line_when_nobody_was_checked_or_it_failed(done, result):
     assert sync.NO_CHANGES not in found[555].sent[0].text
 
 
+def test_members_without_a_usable_answer_are_not_counted_as_checked(run_dbs):
+    reporter, found = _reporter({"10": 555})
+    fetch, _ = _fetcher({1: FetchResult(500), 2: FetchResult(0), 3: _ok()})
+    asyncio.run(reporter.finish(_run(fetch, reporter=reporter)))
+    message = found[555].sent[0]
+    assert message.text == f"Checked `0` of 2 members.\n\n{sync.theme.warnIcon} {sync.not_checked_text(2)}"
+    assert message.embeds[-1].color.value == sync.theme.emColor2
+
+
+def test_partly_answered_run_says_both(run_dbs):
+    reporter, found = _reporter({"10": 555})
+    fetch, _ = _fetcher({1: FetchResult(500), 2: _ok(), 3: _ok()})
+    asyncio.run(reporter.finish(_run(fetch, reporter=reporter)))
+    message = found[555].sent[0]
+    assert message.text == (f"Checked `1` of 2 members.\n\n{sync.NO_CHANGES}\n\n"
+                            f"{sync.theme.warnIcon} {sync.not_checked_text(1)}")
+    assert message.embeds[-1].color.value == sync.theme.emColor3
+
+
+def test_paused_message_does_not_count_unanswered_members(run_dbs):
+    reporter, found = _reporter({"10": 555})
+    fetch, _ = _fetcher({1: FetchResult(500), 2: _ok(), 3: _ok()})
+    asyncio.run(reporter.finish(_run(fetch, queue=_PreemptAfter(1), reporter=reporter)))
+    assert found[555].sent[0].text.startswith("Paused after `0` of 2 members")
+
+
 def test_preempted_run_requeues_even_when_finish_fails(dbs, monkeypatch, caplog):
     async def fake_run(fetch, profile, **kwargs):
         return sync.RunResult(preempted=True)
@@ -1392,7 +1419,8 @@ def test_transfers_heading_has_no_note_when_nobody_was_removed():
 def _removals(monkeypatch, removed=None):
     calls = []
 
-    async def fake_apply(cog, candidates):
+    async def fake_apply(cog, candidates, *, api_confirmed):
+        assert api_confirmed, "Player Sync transfers are API-confirmed"
         calls.append((cog, list(candidates)))
         return list(candidates) if removed is None else removed
     monkeypatch.setattr(sync, "apply_removals", fake_apply)
@@ -1476,14 +1504,25 @@ def test_auto_remove_transfer_keeps_the_old_state_until_removal_decides(run_dbs)
     assert _user(1) is None and result.transfers[0].removed
 
 
-def test_held_back_sync_transfers_keep_their_old_state_flagged(run_dbs):
+def _three_of_five_transfer():
     _alliance(10, auto_remove=1)
     with closing(sqlite3.connect("db/users.sqlite")) as conn:
         conn.executemany("INSERT INTO users (fid, nickname, kid, alliance) VALUES (?, ?, 172, '10')",
                          [(4, "Delta"), (5, "Echo")])
         conn.commit()
     fetch, _ = _fetcher({1: _ok(kid=456), 2: _ok(), 3: _ok(), 4: _ok(kid=456), 5: _ok(kid=456)})
-    result = _run(fetch)
+    return _run(fetch)
+
+
+def test_sync_transfers_of_a_large_group_are_removed(run_dbs):
+    result = _three_of_five_transfer()
+    assert asyncio.run(sync.remove_transfers(_real_removal_cog(), result)) == {1, 4, 5}
+    assert all(t.removed for t in result.transfers)
+
+
+def test_held_back_sync_transfers_keep_their_old_state_flagged(run_dbs):
+    gsr.set_transfer_cap(20)
+    result = _three_of_five_transfer()
     assert asyncio.run(sync.remove_transfers(_real_removal_cog(), result)) == set()
     assert [(kid, flag is not None) for kid, flag in map(kid_and_flag, (1, 4, 5))] == [(172, True)] * 3
     assert result.kingdom_changed == [] and not any(t.removed for t in result.transfers)

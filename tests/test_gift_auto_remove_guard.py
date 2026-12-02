@@ -2,7 +2,8 @@
 
 STATE_MISMATCH for most of an alliance means the Gift Redemption API is
 misreporting, not that everyone transferred, so apply_removals holds the
-deletions back and flags the members wrong-state instead.
+deletions back and flags the members wrong-state instead. Transfers
+Player Sync's API confirmed are trusted, unless an admin set a transfer cap.
 """
 import asyncio
 import logging
@@ -13,7 +14,7 @@ import cogs.gift_redemption as gr
 from harness import fake_player_api
 
 
-def _harness(monkeypatch, roster_size, settings_rows=((5, 1),)):
+def _harness(monkeypatch, roster_size, settings_rows=((5, 1),), cap=None):
     users = sqlite3.connect(":memory:", check_same_thread=False)
     users.execute("CREATE TABLE users (fid INTEGER, nickname TEXT, alliance TEXT)")
     for fid in range(1, roster_size + 1):
@@ -39,6 +40,7 @@ def _harness(monkeypatch, roster_size, settings_rows=((5, 1),)):
 
     monkeypatch.setattr(gr.sqlite3, "connect", fake_connect)
     monkeypatch.setattr(gr.gift_state_resolver, "is_multistate", lambda aid: False)
+    monkeypatch.setattr(gr.gift_state_resolver, "get_transfer_cap", lambda: cap)
 
     flagged = []
     monkeypatch.setattr(gr.gift_state_resolver, "flag_state_mismatch_many", flagged.extend)
@@ -102,6 +104,41 @@ def test_guard_is_per_alliance(monkeypatch):
     assert sorted(flagged) == list(range(1, 51))
 
 
+def test_api_confirmed_mass_transfer_is_removed(monkeypatch):
+    """Half an alliance really moving: the API confirmed it, so nobody is held back."""
+    cog, users, flagged = _harness(monkeypatch, roster_size=100)
+    moved = _candidates(50)
+
+    removed = asyncio.run(gr.apply_removals(cog, moved, api_confirmed=True))
+
+    assert len(removed) == 50 and flagged == []
+    assert users.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 50
+
+
+def test_transfer_cap_holds_back_api_confirmed_transfers(monkeypatch):
+    cog, users, flagged = _harness(monkeypatch, roster_size=100, cap=20)
+    moved = _candidates(30)
+
+    assert asyncio.run(gr.apply_removals(cog, moved, api_confirmed=True)) == []
+    assert sorted(flagged) == list(range(1, 31))
+
+
+def test_transfers_under_the_cap_are_removed(monkeypatch):
+    cog, users, flagged = _harness(monkeypatch, roster_size=100, cap=40)
+    moved = _candidates(30)
+
+    assert len(asyncio.run(gr.apply_removals(cog, moved, api_confirmed=True))) == 30
+    assert flagged == []
+
+
+def test_unconfirmed_removals_keep_the_fixed_guard_whatever_the_cap(monkeypatch):
+    """Without the API's word the game's rejection is all there is, so the 20% guard stays."""
+    cog, users, flagged = _harness(monkeypatch, roster_size=100, cap=90)
+
+    assert asyncio.run(gr.apply_removals(cog, _candidates(30))) == []
+    assert sorted(flagged) == list(range(1, 31))
+
+
 # --- A rejected state is confirmed through Player Sync's API first ---------------------------
 
 import pytest
@@ -122,6 +159,9 @@ def mismatch(tmp_path, monkeypatch):
         c.execute("CREATE TABLE alliancesettings (alliance_id INTEGER, auto_remove_on_transfer INTEGER)")
         c.execute("INSERT INTO alliance_list VALUES (5, 'A', 100, 0, 0)")
         c.execute("INSERT INTO alliancesettings VALUES (5, 0)")
+    with sqlite3.connect("db/settings.sqlite") as c:
+        c.execute("CREATE TABLE bot_global_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT)")
+        c.execute("CREATE TABLE alliance_logs (alliance_id INTEGER, channel_id INTEGER)")
 
     state = fake_player_api(monkeypatch, lambda fid: {"kid": state.kid} if state.kid is not None else None)
     state.kid, state.queued = None, []
@@ -222,22 +262,42 @@ def test_mismatch_note_points_to_the_api_when_it_is_set_up():
     assert "API" not in gr.state_mismatch_note(False)
 
 
-def test_held_back_api_transfers_keep_their_old_state_flagged(mismatch):
+def _three_of_ten_transfer(state):
+    """Members 1-3 of a ten-member alliance rejected by the game, then confirmed elsewhere by the API."""
     with sqlite3.connect("db/users.sqlite") as c:
         c.executemany("INSERT INTO users VALUES (?, ?, 100, '5', NULL, NULL, NULL)",
                       [(fid, f"p{fid}") for fid in range(2, 11)])
-    with sqlite3.connect("db/settings.sqlite") as c:
-        c.execute("CREATE TABLE alliance_logs (alliance_id INTEGER, channel_id INTEGER)")
     _auto_remove(True)
-    mismatch.kid = 250
-    collector = []
+    state.kid = 250
+    collector, checks = [], []
     for fid in (1, 2, 3):
-        _mismatch(mismatch, collector, fid=fid)
-    removed = asyncio.run(gr.apply_removals(mismatch.cog, collector))
+        asyncio.run(gr.handle_state_mismatch(state.cog, fid, 100, collector, checks))
+    return collector, checks
+
+
+def _roster_rows():
     with sqlite3.connect("db/users.sqlite") as c:
         rows = c.execute("SELECT fid, kid, state_mismatch_at IS NOT NULL FROM users WHERE fid <= 3").fetchall()
-        roster = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    assert removed == [] and roster == 10
+        return rows, c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+
+def test_confirm_mismatches_reports_who_the_api_confirmed(mismatch):
+    collector, checks = _three_of_ten_transfer(mismatch)
+    assert asyncio.run(gr.confirm_mismatches(mismatch.cog, checks, collector)) == {1, 2, 3}
+
+
+def test_api_confirmed_redemption_transfers_are_removed(mismatch):
+    collector, checks = _three_of_ten_transfer(mismatch)
+    asyncio.run(gr.finish_removals(mismatch.cog, checks, collector, confirm=True))
+    assert _roster_rows() == ([], 7)
+
+
+def test_held_back_api_transfers_keep_their_old_state_flagged(mismatch):
+    gr.gift_state_resolver.set_transfer_cap(20)
+    collector, checks = _three_of_ten_transfer(mismatch)
+    asyncio.run(gr.finish_removals(mismatch.cog, checks, collector, confirm=True))
+    rows, roster = _roster_rows()
+    assert roster == 10
     assert rows == [(1, 100, 1), (2, 100, 1), (3, 100, 1)]   # old state, flagged: the next scan places them
 
 

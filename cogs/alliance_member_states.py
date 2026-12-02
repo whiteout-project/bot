@@ -74,6 +74,20 @@ def parse_scan_range(lo_text, hi_text):
     return lo, hi
 
 
+def parse_transfer_cap(text):
+    """The cap in % from the modal, None for blank (no cap), or the error text."""
+    raw = text.strip()
+    if not raw:
+        return None
+    if not raw.isdigit() or not 1 <= int(raw) <= 99:
+        return "Enter a whole number from 1 to 99, or leave it empty for no cap."
+    return int(raw)
+
+
+def _transfer_cap_text(cap):
+    return f"{cap}%" if cap else "Off"
+
+
 def _queue_result_text(queued, api_on=False):
     if queued is None:
         return "A state scan is already running."
@@ -149,11 +163,12 @@ class _PagedView(_MenuView):
 
 
 class StateManagementView(_MenuView):
-    """Member States hub: status at a glance and the three sub-menus."""
+    """Member States hub: status at a glance, the three sub-menus and the transfer cap."""
 
     async def build_embed(self):
         counts = await asyncio.to_thread(_hub_counts)
         settings = await asyncio.to_thread(gsr.get_scan_settings)
+        self.transfer_cap = cap = await asyncio.to_thread(gsr.get_transfer_cap)
         api_on = await api_available_async()
         to_fix = counts['wrong'] + counts['missing']
 
@@ -164,8 +179,10 @@ class StateManagementView(_MenuView):
         self._add_button("Alliance States", theme.allianceIcon, discord.ButtonStyle.primary,
                          0, self._open(AllianceKingdomsView))
         self._add_button(f"State Scan: {'On' if settings['enabled'] else 'Off'}", theme.searchIcon,
-                         discord.ButtonStyle.primary, 0, self._open(KingdomScanView))
-        self._add_button("Back", theme.backIcon, discord.ButtonStyle.secondary, 1, self._on_back)
+                         discord.ButtonStyle.primary, 1, self._open(KingdomScanView))
+        self._add_button(f"Transfer Cap: {_transfer_cap_text(cap)}", theme.transferIcon,
+                         discord.ButtonStyle.primary, 1, self._on_transfer_cap)
+        self._add_button("Back", theme.backIcon, discord.ButtonStyle.secondary, 2, self._on_back)
 
         scan = (f"On, states {settings['min']}-{settings['max']}" if settings['enabled'] else "Off")
         lines = [
@@ -176,6 +193,8 @@ class StateManagementView(_MenuView):
             f"{theme.allianceIcon} **Alliances without a state:** `{counts['unbound']}` "
             f"({counts['bindable']} can be auto-bound)",
             f"{theme.searchIcon} **State scan:** {scan}",
+            f"{theme.transferIcon} **Transfer cap:** "
+            + (f"{cap}% of an alliance at once" if cap else "Off, every confirmed transfer is removed"),
         ]
         lines.extend(_scan_lines(self.cog))
         lines.extend(_catchup_lines(self.cog))
@@ -188,9 +207,17 @@ class StateManagementView(_MenuView):
             "└ Give alliances their state and mark alliances that span several states.",
             f"{theme.searchIcon} **State Scan**",
             "└ Let the bot find missing states by itself while it has nothing else to do.",
+            f"{theme.transferIcon} **Transfer Cap**",
+            "└ With Auto-remove Transfers on, keep members and flag them when more than this share "
+            "of an alliance moves at once.",
         ]
+        if self.last_result:
+            lines.append(f"\n{theme.verifiedIcon} {self.last_result}")
         return discord.Embed(title=f"{theme.stateIcon} Member States",
                              description="\n".join(lines), color=theme.emColor1)
+
+    async def _on_transfer_cap(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(TransferCapModal(self, self.transfer_cap))
 
     def _open(self, view_class):
         async def callback(interaction: discord.Interaction):
@@ -467,6 +494,34 @@ class ScanRangeModal(discord.ui.Modal):
         await asyncio.to_thread(gsr.set_scan_range, lo, hi)
         logger.info(f"GiftOps: admin set the state scan range to {lo}-{hi}")
         self.parent_view.last_result = f"State scan range set to {lo}-{hi}."
+        await self.parent_view.refresh(interaction)
+
+
+class TransferCapModal(discord.ui.Modal):
+    """The share of an alliance Auto-remove Transfers may drop at once; empty for no cap."""
+
+    def __init__(self, parent_view, cap):
+        super().__init__(title="Transfer Cap")
+        self.parent_view = parent_view
+        self.cap = discord.ui.TextInput(label="Most of an alliance removed at once (%)",
+                                        default=str(cap) if cap else None,
+                                        placeholder="Leave empty for no cap", required=False, max_length=2)
+        self.add_item(self.cap)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await require_global_admin(interaction, DENIAL):
+            return
+        if not await check_interaction_user(interaction, self.parent_view.original_user_id):
+            return
+        cap = parse_transfer_cap(self.cap.value)
+        if isinstance(cap, str):
+            await interaction.response.send_message(f"{theme.deniedIcon} {cap}", ephemeral=True)
+            return
+        await asyncio.to_thread(gsr.set_transfer_cap, cap)
+        logger.info(f"GiftOps: admin set the transfer cap to {_transfer_cap_text(cap)}")
+        self.parent_view.last_result = (
+            f"Transfer cap set to {cap}%. When more of an alliance moves at once, they're kept and flagged."
+            if cap else "No cap. Every transfer your API confirms is removed.")
         await self.parent_view.refresh(interaction)
 
 
