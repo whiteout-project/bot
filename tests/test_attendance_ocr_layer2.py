@@ -12,8 +12,13 @@ Two layers of assertion:
     (legion, header_date, min_rows, named rows with values + roster
     match quality).
 
-Slow (~5-30s per fixture). Run:
-  python -m pytest test_attendance_ocr_layer2.py -v
+Slow (~5-30s per fixture). `python -m pytest tests` skips this file.
+Run it with `--ocr`:
+
+    python -m pytest tests/test_attendance_ocr_layer2.py -v --ocr
+
+Naming this file without `--ocr` fails the run. The path list for when to
+run it is in tests/README.md.
 """
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 import pytest
 from discord.utils import escape_markdown
@@ -10,10 +10,15 @@ from cogs.minister_signup import (
     amount_text,
     block_lines,
     cut_name,
+    day_closes_at,
+    day_date,
+    day_number,
+    ensure_signup_schema,
+    is_day_closed,
     next_battle_saturday,
     normalise_tag,
     parse_amount,
-    prep_day_dates,
+    set_day_number,
     slot_blocks,
     usual_slot,
 )
@@ -72,9 +77,53 @@ def test_amount_text_drops_a_trailing_zero(value, text):
     assert amount_text(value) == text
 
 
-def test_prep_days():
-    d = prep_day_dates(date(2026, 11, 21))
-    assert d["Construction Day"] == date(2026, 11, 16) and d["Troops Training Day"] == date(2026, 11, 19)
+SATURDAY = date(2026, 11, 21)
+
+
+@pytest.fixture
+def settings():
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT, alliance INTEGER)")
+    ensure_signup_schema(db)
+    yield db
+    db.close()
+
+
+@pytest.mark.parametrize("day", signup.DAYS)
+@pytest.mark.parametrize("number,expected", [(1, 16), (2, 17), (3, 18), (4, 19), (5, 20)])
+def test_any_day_can_be_on_any_prep_day(settings, day, number, expected):
+    set_day_number(settings, day, number)
+    assert day_number(settings, day) == number
+    assert day_date(settings, day, SATURDAY) == date(2026, 11, expected)
+
+
+def test_no_day_has_a_date_until_one_is_chosen(settings):
+    assert [day_date(settings, day, SATURDAY) for day in signup.DAYS] == [None] * 3
+    assert day_closes_at(settings, "Research Day", SATURDAY) is None
+
+
+def test_a_chosen_day_has_no_date_without_a_battle_date(settings):
+    set_day_number(settings, "Research Day", 2)
+    assert day_date(settings, "Research Day", None) is None
+
+
+def test_a_cleared_day_has_no_date(settings):
+    set_day_number(settings, "Research Day", 2)
+    set_day_number(settings, "Research Day", None)
+    assert day_number(settings, "Research Day") is None
+
+
+@pytest.mark.parametrize("stored", ["0", "6", "soon", ""])
+def test_an_unreadable_day_number_counts_as_not_set(settings, stored):
+    signup.set_setting(settings, signup.day_number_key("Research Day"), stored)
+    assert day_number(settings, "Research Day") is None
+
+
+def test_a_day_without_a_date_stays_open_until_the_battle_starts(settings):
+    friday = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
+    battle = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+    assert not is_day_closed(settings, "Research Day", friday, SATURDAY)
+    assert is_day_closed(settings, "Research Day", battle, SATURDAY)
 
 
 def test_next_battle_saturday_uses_event_date(monkeypatch):

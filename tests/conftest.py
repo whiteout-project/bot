@@ -39,12 +39,66 @@ for _test_file, _needed in _REQUIRES.items():
 
 SIM_INSTALL_HINT = 'python -m pip install "simcord[pytest]>=2.2.1,<3" tzdata'
 
+# Real screenshot suites. A directory run skips them. Naming one without
+# --ocr is a usage error: pytest does not consult ignore_collect for a path
+# given on the command line, and skipping that path would collect nothing.
+_SCREENSHOT_FILES = frozenset({
+    "test_attendance_ocr_layer2.py",
+    "test_layer2_ocr.py",
+})
+
+
+def _is_screenshot_file(path: Path) -> bool:
+    if path.name not in _SCREENSHOT_FILES:
+        return False
+    try:
+        parent = path.resolve().parent
+    except OSError:
+        parent = path.parent
+    return parent == _HERE
+
+
+def _named_screenshot_args(config) -> list[str]:
+    named = []
+    for arg in config.args:
+        if Path(arg.split("::", 1)[0]).name in _SCREENSHOT_FILES:
+            named.append(arg)
+    return named
+
+
+def _screenshot_usage(named: list[str]) -> str:
+    shown = ", ".join(named)
+    return (
+        f"pass --ocr to run screenshot OCR ({shown}). "
+        "See tests/README.md for the path list."
+    )
+
 
 def pytest_addoption(parser):
     parser.addoption("--sim", action="store_true", help="run the SimCord UI suite in tests/sim")
+    parser.addoption(
+        "--ocr",
+        action="store_true",
+        help="run the screenshot OCR suites",
+    )
+
+
+def pytest_configure(config):
+    if config.getoption("--ocr"):
+        return
+    named = _named_screenshot_args(config)
+    if named:
+        raise pytest.UsageError(_screenshot_usage(named))
 
 
 def pytest_ignore_collect(collection_path, config):
+    if _is_screenshot_file(collection_path):
+        if config.getoption("--ocr"):
+            return None
+        named = _named_screenshot_args(config)
+        if named:
+            raise pytest.UsageError(_screenshot_usage(named))
+        return True
     if collection_path.name != "sim" or collection_path.parent != _HERE:
         return None
     if not config.getoption("--sim"):

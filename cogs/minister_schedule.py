@@ -4,6 +4,7 @@ Minister rotation logic. Handles scheduling, swaps, and automatic role assignmen
 import discord
 from discord import app_commands
 from discord.ext import commands
+from discord.utils import escape_markdown
 import asyncio
 import sqlite3
 import logging
@@ -39,6 +40,12 @@ def time_slots(slot_mode: int) -> list[str]:
 
 def day_slots(conn: sqlite3.Connection) -> list[str]:
     return time_slots(get_reference(conn, "slot_mode") or 0)
+
+
+def list_slot_text(text: str) -> str:
+    """A line break becomes a space, and markdown stays inside that slot."""
+    flat = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
+    return escape_markdown(flat)
 
 
 class ChannelSelectView(discord.ui.View):
@@ -450,7 +457,8 @@ class MinisterSchedule(commands.Cog):
             if booked_fid:
                 booked_nickname = player_name(self.svs_conn, self.users_conn, booked_fid) or f"ID: {booked_fid}"
                 label = booking_label(self.svs_conn, self.alliance_conn, booked_fid, booked_alliance, booked_tag)
-                label = f"{label} " if label else ""
+                label = f"{list_slot_text(label)} " if label else ""
+                booked_nickname = list_slot_text(booked_nickname)
                 # LTR embedding keeps right-to-left names from reversing the line
                 time_list.append(f"`{time_slot}` - {label}\u202a{booked_nickname}\u202c - {booked_fid}")
             else:
@@ -870,19 +878,23 @@ class MinisterSchedule(commands.Cog):
             if all_or_available == "all":
                 time_list, _ = self.generate_time_list(booked_times)
 
-                # Format the time list for the embed
-                time_list = "\n".join(time_list)
-
                 if time_list:
-                    embed = discord.Embed(
-                        title=f"Schedule for {appointment_type}",
-                        description=time_list,
-                        color=theme.emColor1
-                    )
-                    try:
-                        await interaction.edit_original_response(embed=embed)
-                    except discord.NotFound:
-                        pass  # Interaction expired; nothing to do
+                    # Embed descriptions hold 4096 characters, so a long schedule goes out in parts.
+                    # The title is the schedule label, so the description is the slot lines.
+                    for index, chunk in enumerate(self.split_message_content("", time_list, max_length=4000)):
+                        title = f"Schedule for {appointment_type}" if index == 0 else f"Schedule for {appointment_type} (continued)"
+                        embed = discord.Embed(
+                            title=title,
+                            description=chunk.removeprefix("\n"),
+                            color=theme.emColor1
+                        )
+                        try:
+                            if index == 0:
+                                await interaction.edit_original_response(embed=embed)
+                            else:
+                                await interaction.followup.send(embed=embed)
+                        except discord.NotFound:
+                            pass  # Interaction expired; nothing to do
 
             elif all_or_available == "available only":
                 available_slots = self.generate_available_time_list(booked_times)

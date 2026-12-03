@@ -434,7 +434,7 @@ def signup_settings_embed(conn: sqlite3.Connection, notice: str | None = None) -
         f"└ On: the Sunday after the battle (00:00 UTC), the schedule is archived and cleared for the next "
         f"{EVENT_NAME}. Off: a bot admin taps **Start New Cycle**.",
         f"{theme.timeIcon} **Close Time**: {close_time}",
-        "└ How long before each day starts that sign-ups close.",
+        "└ How long before a day starts that sign-ups close. Leaders pick the day in the leaders' panel.",
     ]
     description = "Let players book their own minister slots from the day posts.\n\n" + "\n".join(lines)
     if notice:

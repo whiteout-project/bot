@@ -39,10 +39,13 @@ def load_roster(name: str = "default") -> list[tuple[int, str]]:
 
 
 def ocr_image(path: Path, lang: str = "en") -> str:
-    """Run the bot's OCR engine on a PNG fixture and return the raw text."""
-    import asyncio
+    """Run the bot's OCR engine on a PNG fixture and return the raw text.
+
+    The shared holder keeps one language loaded across fixtures.
+    """
+    from ocr_hold import ocr_text
     data = path.read_bytes()
-    return asyncio.run(bear_track.ocr_bytes(data, lang=lang))
+    return ocr_text(data, lang)
 
 
 @dataclass

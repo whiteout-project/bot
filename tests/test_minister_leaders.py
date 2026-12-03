@@ -25,12 +25,14 @@ from cogs.minister_signup import (
     LTR_OPEN,
     book_slot,
     closed_days,
+    day_number,
     ensure_signup_schema,
     get_application,
     get_player,
     get_setting,
     player_for_discord,
     save_application,
+    set_day_number,
     set_fields,
     set_setting,
     upsert_player,
@@ -391,7 +393,7 @@ def test_day_screen_buttons_per_mode(cog):
     apply_view = build(lambda: LeaderDayView(cog, DAY, back))
     assert labels_of(apply_view) == ["Applications", "Suggest Schedule", "Edit Slots", "Fill Day", "Publish",
                                      "Fields", "Close Sign-ups", "Back"]
-    assert [item.row for item in apply_view.children] == [0, 0, 0, 0, 1, 1, 1, 1]
+    assert [item.row for item in apply_view.children] == [0, 1, 1, 1, 1, 2, 2, 2, 2]
     set_setting(cog.svs_conn, "mode", "fcfs")
     assert labels_of(build(lambda: LeaderDayView(cog, DAY, back))) == ["Edit Slots", "Fill Day", "Close Sign-ups",
                                                                        "Fields", "Back"]
@@ -401,7 +403,54 @@ def test_day_screen_buttons_per_mode(cog):
 
 def test_private_day_screen_without_back_keeps_rows_even(cog):
     view = build(lambda: LeaderDayView(cog, DAY, None))
-    assert [item.row for item in view.children] == [0, 0, 0, 0, 1, 1, 1]
+    assert [item.row for item in view.children] == [0, 1, 1, 1, 1, 2, 2, 2]
+
+
+def day_select(view):
+    return next(item for item in view.children if isinstance(item, discord.ui.Select))
+
+
+def pick_day(cog, value):
+    select = day_select(build(lambda: LeaderDayView(cog, DAY, None)))
+    select._values = [value]
+    interaction = FakeInteraction()
+    run(select.callback(interaction))
+    return interaction.response.shown
+
+
+def test_day_picker_offers_every_prep_day_and_starts_unset(cog):
+    options = day_select(build(lambda: LeaderDayView(cog, DAY, None))).options
+    assert [option.label for option in options] == [
+        "Not set", "Day 1 · Mon 16 Nov", "Day 2 · Tue 17 Nov", "Day 3 · Wed 18 Nov", "Day 4 · Thu 19 Nov",
+        "Day 5 · Fri 20 Nov"]
+    assert [option.label for option in options if option.default] == ["Not set"]
+
+
+def test_day_picker_works_without_a_battle_date(cog, monkeypatch):
+    monkeypatch.setattr(mp, "next_battle_saturday", lambda guild_id, now: None)
+    options = day_select(build(lambda: LeaderDayView(cog, DAY, None))).options
+    assert [option.label for option in options] == ["Not set", "Day 1", "Day 2", "Day 3", "Day 4", "Day 5"]
+
+
+def test_picking_a_day_saves_it_and_refreshes_the_post(cog):
+    screen = pick_day(cog, "5")
+    assert day_number(cog.svs_conn, DAY) == 5 and cog.refreshed == [DAY]
+    assert [o.label for o in day_select(screen["view"]).options if o.default] == ["Day 5 · Fri 20 Nov"]
+    assert "Fri 20 Nov" in screen["embed"].description
+
+
+def test_picking_not_set_clears_the_day(cog):
+    set_day_number(cog.svs_conn, DAY, 5)
+    pick_day(cog, "0")
+    assert day_number(cog.svs_conn, DAY) is None and cog.refreshed == [DAY]
+
+
+def test_moving_a_started_day_later_opens_sign_ups_again(cog, monkeypatch):
+    monkeypatch.setattr(mp, "utc_now", lambda: datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc))
+    set_day_number(cog.svs_conn, DAY, 2)
+    assert cog.day_state(DAY).closed
+    pick_day(cog, "5")
+    assert not cog.day_state(DAY).closed
 
 
 def test_day_screen_rows_stay_balanced():
@@ -666,6 +715,7 @@ def test_minister_menu_has_leaders_panel_button_in_balanced_rows():
 
 
 def test_reopen_is_disabled_once_the_close_time_has_passed(cog, monkeypatch):
+    set_day_number(cog.svs_conn, DAY, 2)
     set_setting(cog.svs_conn, "closed_days", f'["{DAY}"]')
     monkeypatch.setattr(mp, "utc_now", lambda: datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc))
     view = build(lambda: LeaderDayView(cog, DAY, None))
@@ -940,6 +990,7 @@ def test_move_discord_link_says_when_it_took_the_account_from_another_player(cog
 
 
 def test_reopen_click_rechecks_the_close_time(cog, monkeypatch):
+    set_day_number(cog.svs_conn, DAY, 2)
     set_setting(cog.svs_conn, "closed_days", f'["{DAY}"]')
     view = build(lambda: LeaderDayView(cog, DAY, None))
     monkeypatch.setattr(mp, "utc_now", lambda: datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc))

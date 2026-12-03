@@ -261,7 +261,8 @@ def player_for_discord(conn: sqlite3.Connection, discord_id: int) -> int | None:
     return None if row is None else row[0]
 
 
-PREP_DAY_OFFSETS = {"Construction Day": -5, "Research Day": -4, "Troops Training Day": -2}
+PREP_DAY_NUMBERS = range(1, 6)
+BATTLE_DAY_NUMBER = 6
 EVENT_KEY = "SvS"
 SLOT_MODE_NAMES = {0: "Standard", 1: "Offset"}
 EVENT_NAME = "SvS"
@@ -293,8 +294,30 @@ def amount_text(value: float) -> str:
     return f"{value:,.1f}".removesuffix(".0")
 
 
-def prep_day_dates(battle_saturday: date) -> dict[str, date]:
-    return {day: battle_saturday + timedelta(days=PREP_DAY_OFFSETS[day]) for day in DAYS}
+def day_number_key(appointment_type: str) -> str:
+    return f"{appointment_type} number"
+
+
+def day_number(conn: sqlite3.Connection, appointment_type: str) -> int | None:
+    value = get_setting(conn, day_number_key(appointment_type)) or ""
+    return int(value) if value in map(str, PREP_DAY_NUMBERS) else None
+
+
+def set_day_number(conn: sqlite3.Connection, appointment_type: str, number: int | None) -> None:
+    set_setting(conn, day_number_key(appointment_type), str(number) if number else None)
+
+
+def prep_date(battle_saturday: date, number: int) -> date:
+    return battle_saturday + timedelta(days=number - BATTLE_DAY_NUMBER)
+
+
+def day_date(conn: sqlite3.Connection, appointment_type: str, battle_saturday: date | None) -> date | None:
+    number = day_number(conn, appointment_type)
+    return prep_date(battle_saturday, number) if battle_saturday and number else None
+
+
+def date_text(day: date) -> str:
+    return f"{day:%a} {day.day} {day:%b}"
 
 
 def cycle_archive_name(day: date) -> str:
@@ -306,8 +329,11 @@ def next_battle_saturday(guild_id: int | None, now: datetime) -> date | None:
     return None if occurrence is None else occurrence.date()
 
 
-def day_closes_at(conn: sqlite3.Connection, appointment_type: str, battle_saturday: date) -> datetime:
-    day_start = datetime.combine(prep_day_dates(battle_saturday)[appointment_type], time(0), tzinfo=timezone.utc)
+def day_closes_at(conn: sqlite3.Connection, appointment_type: str, battle_saturday: date | None) -> datetime | None:
+    day = day_date(conn, appointment_type, battle_saturday)
+    if day is None:
+        return None
+    day_start = datetime.combine(day, time(0), tzinfo=timezone.utc)
     return day_start - timedelta(hours=float(get_setting(conn, "close_offset_hours") or 0))
 
 
@@ -329,7 +355,10 @@ def _aware(now: datetime) -> datetime:
 
 def closed_by_time(conn: sqlite3.Connection, appointment_type: str, now: datetime, battle_saturday: date | None
                    ) -> bool:
-    return battle_saturday is not None and _aware(now) >= day_closes_at(conn, appointment_type, battle_saturday)
+    if battle_saturday is None:
+        return False
+    closes_at = day_closes_at(conn, appointment_type, battle_saturday)
+    return battle_started(battle_saturday, now) if closes_at is None else _aware(now) >= closes_at
 
 
 def is_day_closed(conn: sqlite3.Connection, appointment_type: str, now: datetime, battle_saturday: date | None) -> bool:
@@ -377,6 +406,8 @@ def _put_cycle_state(conn: sqlite3.Connection, saturday: date | None, now: datet
     _put_setting(conn, "cycle_saturday", saturday.isoformat() if saturday else None)
     _put_setting(conn, "cycle_started_at", _aware(now).isoformat())
     _put_setting(conn, "closed_days", None)
+    for day in DAYS:
+        _put_setting(conn, day_number_key(day), None)
 
 
 def start_cycle_state(conn: sqlite3.Connection, saturday: date | None, now: datetime) -> None:

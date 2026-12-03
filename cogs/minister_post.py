@@ -24,7 +24,9 @@ from .minister_signup import (
     closed_by_time,
     current_cycle,
     cut_name,
+    date_text,
     day_closes_at,
+    day_date,
     free_slot,
     get_application,
     get_fields,
@@ -43,7 +45,6 @@ from .minister_signup import (
     player_for_discord,
     player_name,
     player_tag,
-    prep_day_dates,
     save_application,
     set_player_tag,
     set_reference,
@@ -584,6 +585,23 @@ class IdentityFlow:
             await self.refresh(days)
 
 
+def pack_block_fields(title: str, text: str) -> list[tuple[str, str]]:
+    if not text:
+        return [(title, SPACER)]
+    groups, current, size = [], [], 0
+    for line in text.split("\n"):
+        extra = len(line) if not current else len(line) + 1
+        if current and size + extra > FIELD_LIMIT:
+            groups.append(current)
+            current, size = [line], len(line)
+        else:
+            current.append(line)
+            size += extra
+    groups.append(current)
+    return [(title if index == 0 else f"{title} (continued)", "\n".join(group))
+            for index, group in enumerate(groups)]
+
+
 class MinisterPost(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -648,18 +666,14 @@ class MinisterPost(commands.Cog):
 
     def day_title(self, appointment_type: str, battle_saturday: date | None) -> str:
         title = f"{getattr(theme, DAY_ICONS[appointment_type])} {appointment_type}"
-        if battle_saturday is None:
-            return title
-        day = prep_day_dates(battle_saturday)[appointment_type]
-        return f"{title} · {day:%a} {day.day} {day:%b}"
+        day = day_date(self.svs_conn, appointment_type, battle_saturday)
+        return f"{title} · {date_text(day)}" if day else title
 
     def closing_text(self, appointment_type: str, state: DayState) -> str | None:
         if state.closed:
             return CLOSED_LABEL
-        if state.battle_saturday is None:
-            return None
         closes_at = day_closes_at(self.svs_conn, appointment_type, state.battle_saturday)
-        return f"Sign-ups close <t:{int(closes_at.timestamp())}:f>"
+        return f"Sign-ups close <t:{int(closes_at.timestamp())}:f>" if closes_at else None
 
     def day_description(self, appointment_type: str, state: DayState, taken: int, total: int) -> str:
         if state.mode == "apply":
@@ -696,8 +710,9 @@ class MinisterPost(commands.Cog):
             description=self.day_description(appointment_type, state, taken, len(slots)),
             color=theme.emColor1,
         )
-        for name, block in zip(BLOCK_TITLES, slot_blocks(slots)):
-            embed.add_field(name=name, value=block_lines(block, booked)[:FIELD_LIMIT] or SPACER, inline=False)
+        for title, block in zip(BLOCK_TITLES, slot_blocks(slots)):
+            for name, value in pack_block_fields(title, block_lines(block, booked)):
+                embed.add_field(name=name, value=value, inline=False)
         return embed
 
     def day_view(self, appointment_type: str, state: DayState | None = None) -> DayPostView:

@@ -16,6 +16,7 @@ from cogs.minister_signup import (
     get_application,
     in_window,
     save_application,
+    set_day_number,
     set_fields,
     set_setting,
     upsert_player,
@@ -395,6 +396,7 @@ def test_stale_apply_button_in_fcfs_mode_points_to_sign_up(cog):
 
 
 def test_apply_header_counts_applications(cog):
+    set_day_number(cog.svs_conn, DAY, 2)
     submit(cog, fake_interaction())
     save_application(cog.svs_conn, 2, DAY, 1, 4, {}, "button", NOW)
     assert "· 2 applied" in cog.build_day_embed(DAY).description

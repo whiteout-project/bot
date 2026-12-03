@@ -10,7 +10,9 @@ import discord
 import pytest
 
 import cogs.minister_post as mp
-from cogs.minister_signup import ensure_signup_schema, is_day_closed, set_setting
+from cogs.minister_signup import (
+    block_lines, ensure_signup_schema, is_day_closed, set_day_number, set_setting, slot_blocks,
+)
 
 CHANNEL_ID = 500
 OLD_MESSAGE_ID = 700
@@ -137,6 +139,27 @@ def _field_text(embed):
     return "\n".join(field.value for field in embed.fields)
 
 
+def _block_text(embed, title):
+    return "\n".join(field.value for field in embed.fields
+                     if field.name == title or field.name == f"{title} (continued)")
+
+
+def _appointment_rows(cog, day):
+    return cog.svs_conn.execute(
+        "SELECT fid, time, alliance, alliance_tag FROM appointments WHERE appointment_type = ? ORDER BY time, fid",
+        (day,),
+    ).fetchall()
+
+
+def _embed_chars(embed):
+    def text_len(value):
+        return len(value) if isinstance(value, str) else 0
+
+    total = text_len(embed.title) + text_len(embed.description)
+    total += text_len(embed.footer.text) + text_len(embed.author.name)
+    return total + sum(text_len(field.name) + text_len(field.value) for field in embed.fields)
+
+
 def test_embed_has_four_blocks_and_counts(make_cog):
     cog = make_cog()
     _book(cog, 1, "Troops Training Day", "00:15", 5)
@@ -148,8 +171,18 @@ def test_embed_has_four_blocks_and_counts(make_cog):
 
 
 def test_embed_title_shows_day_and_date(make_cog):
-    embed = make_cog().build_day_embed("Troops Training Day")
+    cog = make_cog()
+    set_day_number(cog.svs_conn, "Troops Training Day", 4)
+    embed = cog.build_day_embed("Troops Training Day")
     assert embed.title.endswith("Troops Training Day · Thu 19 Nov")
+
+
+def test_embed_shows_no_date_until_a_day_is_chosen(make_cog):
+    cog = make_cog()
+    set_setting(cog.svs_conn, "mode", "fcfs")
+    embed = cog.build_day_embed("Research Day")
+    assert embed.title.endswith("Research Day")
+    assert "Sign-ups close" not in embed.description
 
 
 def test_embed_title_without_known_date(make_cog, monkeypatch):
@@ -176,6 +209,7 @@ def test_header_shows_closing_time(make_cog):
     cog = make_cog()
     set_setting(cog.svs_conn, "mode", "fcfs")
     set_setting(cog.svs_conn, "close_offset_hours", "2")
+    set_day_number(cog.svs_conn, "Research Day", 2)
     closes_at = int(datetime(2026, 11, 16, 22, 0, tzinfo=timezone.utc).timestamp())
     assert f"<t:{closes_at}:f>" in cog.build_day_embed("Research Day").description
 
@@ -331,6 +365,7 @@ def test_is_day_closed_by_offset():
     conn.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
     ensure_signup_schema(conn)
     set_setting(conn, "close_offset_hours", "2")
+    set_day_number(conn, "Research Day", 2)
     saturday = date(2026, 11, 21)
     assert is_day_closed(conn, "Research Day", datetime(2026, 11, 16, 22, 0, tzinfo=timezone.utc), saturday)
     assert not is_day_closed(conn, "Research Day", datetime(2026, 11, 16, 21, 59, tzinfo=timezone.utc), saturday)
@@ -384,7 +419,9 @@ def test_player_tag_shows_when_booking_has_none(make_cog):
 
 def test_title_date_has_no_leading_zero(make_cog, monkeypatch):
     monkeypatch.setattr(mp, "next_battle_saturday", lambda guild_id, now: date(2026, 11, 14))
-    assert make_cog().build_day_embed("Construction Day").title.endswith("Construction Day · Mon 9 Nov")
+    cog = make_cog()
+    set_day_number(cog.svs_conn, "Construction Day", 1)
+    assert cog.build_day_embed("Construction Day").title.endswith("Construction Day · Mon 9 Nov")
 
 
 def test_tag_modal_title_names_both_inputs():
@@ -479,3 +516,49 @@ def test_refresh_days_reports_a_failed_day(make_cog):
     _set_channel(cog, "Research Day", OLD_MESSAGE_ID)
     assert asyncio.run(cog.refresh_days(["Research Day"])) is True
     assert asyncio.run(cog.refresh_days(["Research Day", "Construction Day"])) is False
+
+
+def test_long_block_keeps_every_slot_on_whole_lines(make_cog):
+    cog = make_cog()
+    day = "Research Day"
+    blocks = slot_blocks(cog.day_slots())
+    for index, slot in enumerate(blocks[0]):
+        cog.users_conn.execute("INSERT INTO users VALUES (?, ?, ?)", (100 + index, "abcdefghijklmnop", "5"))
+        _book(cog, 100 + index, day, slot, 5, tag="A" * 80)
+    cog.users_conn.commit()
+    _book(cog, 1, day, "06:15", 5)
+    before = _appointment_rows(cog, day)
+    embed = cog.build_day_embed(day)
+    booked = cog.booked_slots(day)
+    names = [field.name for field in embed.fields]
+    assert _block_text(embed, BLOCK_TITLES[0]) == block_lines(blocks[0], booked)
+    assert names.count(BLOCK_TITLES[0]) == 1
+    assert names.count(f"{BLOCK_TITLES[0]} (continued)") >= 1
+    assert [name for name in names if name.startswith(BLOCK_TITLES[1])] == [BLOCK_TITLES[1]]
+    assert _block_text(embed, BLOCK_TITLES[1]) == block_lines(blocks[1], booked)
+    assert f"{BLOCK_TITLES[2]} (continued)" not in names and f"{BLOCK_TITLES[3]} (continued)" not in names
+    assert all(len(field.value) <= mp.FIELD_LIMIT for field in embed.fields)
+    assert _appointment_rows(cog, day) == before
+
+
+def test_full_offset_day_keeps_every_slot_in_one_embed(make_cog):
+    cog = make_cog()
+    day = "Research Day"
+    slots = cog.day_slots()
+    for index, slot in enumerate(slots):
+        cog.users_conn.execute(
+            "INSERT INTO users VALUES (?, ?, ?)", (300 + index, "Name Longer Than Sixteen", "6"))
+        _book(cog, 300 + index, day, slot, 6)
+    cog.users_conn.commit()
+    before = _appointment_rows(cog, day)
+    embed = cog.build_day_embed(day)
+    booked = cog.booked_slots(day)
+    text = _field_text(embed)
+    assert isinstance(embed, discord.Embed)
+    for title, block in zip(BLOCK_TITLES, slot_blocks(slots)):
+        assert _block_text(embed, title) == block_lines(block, booked)
+    assert all(f"`{slot}`" in text for slot in slots)
+    assert "Name Longer Than…" in text and "Sixteen" not in text
+    assert len(embed.fields) <= 25 and _embed_chars(embed) <= 6000
+    assert all(len(field.value) <= mp.FIELD_LIMIT for field in embed.fields)
+    assert _appointment_rows(cog, day) == before

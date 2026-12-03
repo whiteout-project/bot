@@ -8,7 +8,8 @@ suites, a Python 3.11 f-string compatibility scan, and the upgrade-test harness
 in [`upgrade/`](upgrade/README.md).
 
 Requires `pytest` (a dev-only tool, intentionally not in `requirements.txt`):
-`python -m pip install pytest`. Run everything with `python -m pytest tests -q`.
+`python -m pip install pytest`. Run the everyday suite with `python -m pytest tests -q`.
+Screenshot OCR stays out of that command unless `--ocr` is set. The Running section names when.
 
 This directory lives in the repo but is `export-ignore`d in `.gitattributes`,
 so it ships to **no** user via release archives or the in-bot updater — yet
@@ -23,9 +24,9 @@ tests/
 ├── harness.py                          # imports cogs/bear_track.py — bear-hunt parser pipeline
 ├── harness_attendance.py               # imports cogs/attendance_ocr_parsers.py — attendance OCR pipeline
 ├── test_layer1_parser.py               # pure-text bear-track tests
-├── test_layer2_ocr.py                  # end-to-end bear-track OCR tests (slow)
+├── test_layer2_ocr.py                  # end-to-end bear-track OCR tests (slow, --ocr)
 ├── test_attendance_ocr_layer1.py       # pure-text attendance-OCR tests
-├── test_attendance_ocr_layer2.py       # end-to-end attendance-OCR tests (slow)
+├── test_attendance_ocr_layer2.py       # end-to-end attendance-OCR tests (slow, --ocr)
 ├── test_python311_compat.py            # scans this bot's cogs (+ sibling Kingshot if present) for 3.12-only f-strings
 │   # ── pure-logic + guardrail suites (fast, no Discord/DB) ──
 ├── test_event_schedule.py              # event date/cycle math, time-slot + timezone parsing
@@ -43,16 +44,20 @@ tests/
 From the repo root, with the bot venv active:
 
 ```
-python -m pytest tests/test_layer1_parser.py -v          # bear-track layer 1
-python -m pytest tests/test_layer2_ocr.py -v             # bear-track layer 2 (slow)
-python -m pytest tests/test_attendance_ocr_layer1.py -v  # attendance OCR layer 1
-python -m pytest tests/test_attendance_ocr_layer2.py -v  # attendance OCR layer 2 (slow)
-python -m pytest tests/test_python311_compat.py -v       # 3.11 syntax compat scan
-python -m pytest tests -v                                # all unit tests
+python -m pytest tests/test_layer1_parser.py -v                 # bear-track layer 1
+python -m pytest tests/test_layer2_ocr.py -v --ocr              # bear-track layer 2 (slow)
+python -m pytest tests/test_attendance_ocr_layer1.py -v         # attendance OCR layer 1
+python -m pytest tests/test_attendance_ocr_layer2.py -v --ocr   # attendance OCR layer 2 (slow)
+python -m pytest tests/test_python311_compat.py -v              # 3.11 syntax compat scan
+python -m pytest tests -v                                       # unit tests; screenshot OCR stays out
+python -m pytest tests -v --ocr                                 # unit tests plus screenshot OCR
 ```
 
-Layer 1 tests + the 3.11 compat scan are what get run after every code change;
-layer 2 is the once-a-session reality check (~5-30s per fixture).
+Layer 1 tests and the 3.11 compat scan are what get run after every code change. `python -m pytest tests` skips `test_layer2_ocr.py` and `test_attendance_ocr_layer2.py`. Layer 2 is the once-a-session check (~5-30s per fixture) and runs only with `--ocr`.
+
+Naming either screenshot file without `--ocr` fails the run and does not read an image.
+
+Run the attendance screenshots when a change touches `cogs/attendance_ocr_parsers.py`, the OCR entry in `cogs/bear_track.py`, or `tests/fixtures/attendance/`. Run the bear screenshots when a change touches `cogs/bear_track.py`, or the bear screenshot fixtures under `tests/fixtures/`.
 
 ## SimCord UI suite (`tests/sim/`)
 
@@ -103,7 +108,7 @@ Both bots must pass before shipping a release.
    Multiple screenshots from the same hunt should share a roster.
 3. Create `fixtures/expected/<screenshot-name>.json` listing what should be
    extracted (damages, names after match, trap, rallies, total).
-4. Re-run layer 2.
+4. Re-run layer 2 with `--ocr`.
 
 ## Adding a new attendance-OCR fixture
 
@@ -120,7 +125,7 @@ Both bots must pass before shipping a release.
 3. Optionally create `fixtures/attendance/expected/<screenshot-name>.json`
    with assertions. Without it, layer 2 only verifies the parser doesn't
    crash on that fixture.
-4. Re-run `test_attendance_ocr_layer2.py`.
+4. Re-run `test_attendance_ocr_layer2.py` with `--ocr`.
 
 ### Attendance expected-JSON schema
 

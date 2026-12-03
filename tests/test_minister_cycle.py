@@ -118,6 +118,7 @@ def test_first_run_on_saturday_afternoon_anchors_that_saturday(conn):
 
 
 def test_day_closes_at_start_minus_offset(conn):
+    signup.set_day_number(conn, "Research Day", 2)
     set_setting(conn, "close_offset_hours", "2")
     assert is_day_closed(conn, "Research Day", dt("2026-11-16 22:00"), date(2026, 11, 21))
     assert not is_day_closed(conn, "Research Day", dt("2026-11-16 21:59"), date(2026, 11, 21))
@@ -239,12 +240,14 @@ def fill_cycle(cog):
 
 
 def test_new_cycle_clears_bookings_applications_flags_and_closed_days(cog):
+    signup.set_day_number(cog.svs_conn, "Research Day", 2)
     conn = cog.svs_conn
     fill_cycle(cog)
     assert signup.new_cycle(conn, cog.users_conn, None, NEXT_CYCLE, dt("2026-11-08 00:05")) == (None, 2)
     for table in ("appointments", "minister_applications", "minister_sheet_problems"):
         assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
     assert closed_days(conn) == [] and get_setting(conn, "mode") == "fcfs"
+    assert signup.day_number(conn, "Research Day") is None
 
 
 def cycle_state(cog):
@@ -372,6 +375,7 @@ def test_two_concurrent_new_cycles_make_one_archive(cog):
 
 def test_posts_keep_the_cycle_date_after_saturday_noon(cog, upcoming, monkeypatch):
     book(cog, 7, "Research Day", "12:15", alliance=5)
+    signup.set_day_number(cog.svs_conn, "Research Day", 2)
     assert cog.day_state("Research Day").battle_saturday == CYCLE
     upcoming["date"] = NEXT_CYCLE
     monkeypatch.setattr(mp, "utc_now", lambda: dt("2026-11-07 13:00"))
@@ -389,7 +393,9 @@ def test_sunday_automatic_archive_then_posts_show_the_next_cycle(cog):
     state = cog.day_state("Research Day", dt("2026-11-08 00:15"))
     assert state.battle_saturday == NEXT_CYCLE and not state.closed
     assert get_setting(cog.svs_conn, "cycle_saturday") == "2026-12-05"
-    assert "Tue 1 Dec" in cog.post().day_title("Research Day", state.battle_saturday)
+    assert "·" not in cog.post().day_title("Research Day", state.battle_saturday)
+    signup.set_day_number(cog.svs_conn, "Research Day", 5)
+    assert "Fri 4 Dec" in cog.post().day_title("Research Day", state.battle_saturday)
     assert archive_due(cog.svs_conn, dt("2026-11-20 09:00"), None) is None
     book(cog, 8, "Research Day", "13:15", alliance=5)
     assert archive_due(cog.svs_conn, dt("2026-12-06 00:05"), None) == NEXT_CYCLE
@@ -406,6 +412,7 @@ def test_manual_mode_never_auto_archives(cog):
 
 def test_loop_refreshes_a_post_when_its_closed_state_flips(cog):
     anchor(cog)
+    signup.set_day_number(cog.svs_conn, "Research Day", 2)
     run(cog.cycle_tick(dt("2026-11-02 23:55")))
     assert cog.refreshed == []
     run(cog.cycle_tick(dt("2026-11-03 00:00")))

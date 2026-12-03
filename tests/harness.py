@@ -105,9 +105,12 @@ def discover_fixtures() -> list[FixtureCase]:
 
 def _ocr_bytes_sync(image_bytes: bytes, lang: str) -> str:
     """bear_track.ocr_bytes is async in the current bot; run it to completion
-    so the synchronous pipeline below can consume the text."""
-    import asyncio
-    return asyncio.run(bt.ocr_bytes(image_bytes, lang=lang))
+    so the synchronous pipeline below can consume the text.
+
+    The shared holder keeps one language loaded across fixtures.
+    """
+    from ocr_hold import ocr_text
+    return ocr_text(image_bytes, lang)
 
 
 def run_ocr_pipeline(image_bytes: bytes, primary_lang: str = "ch",

@@ -43,11 +43,18 @@ SKIP_DIR_NAMES = {
 }
 
 
+def _is_bot_code_dir(path: Path) -> bool:
+    """Skips dot folders (tool data, old code snapshots) and virtual environments of any name."""
+    if path.name in SKIP_DIR_NAMES or path.name.startswith("."):
+        return False
+    return not (path / "pyvenv.cfg").exists()
+
+
 def _iter_python_files(root: Path):
     if not root.exists():
         return
     for dirpath, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIR_NAMES]
+        dirs[:] = [d for d in dirs if _is_bot_code_dir(Path(dirpath) / d)]
         for fn in files:
             if fn.endswith(".py"):
                 yield Path(dirpath) / fn
@@ -119,6 +126,15 @@ def _outer_quote_of(fstring_src: str) -> str | None:
         if rest.startswith(q):
             return q[0]
     return None
+
+
+def test_scan_skips_virtual_environments_and_dot_folders(tmp_path):
+    for folder in ("cogs", "my-env", ".superpowers/snapshot"):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "module.py").write_text("", encoding="utf-8")
+    (tmp_path / "my-env" / "pyvenv.cfg").write_text("", encoding="utf-8")
+
+    assert list(_iter_python_files(tmp_path)) == [tmp_path / "cogs" / "module.py"]
 
 
 @pytest.mark.parametrize("root", ROOTS_TO_SCAN, ids=lambda p: p.name)

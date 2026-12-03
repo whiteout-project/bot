@@ -14,12 +14,18 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from contextlib import closing
 from unittest.mock import AsyncMock, MagicMock
 
+from cogs.attendance import Attendance
 from harness import bt
 
 
 def test_bear_submit_no_write_lock_deadlock(tmp_path, monkeypatch):
+    # Submitting also mirrors the hunt into db/attendance.sqlite, relative to the cwd.
+    monkeypatch.chdir(tmp_path)
+    Attendance.__new__(Attendance).setup_database()
+
     bear_db = tmp_path / "bear_data.sqlite"
     alliance_db = tmp_path / "alliance.sqlite"
     monkeypatch.setattr(bt, "BEAR_DB_PATH", str(bear_db))
@@ -65,5 +71,10 @@ def test_bear_submit_no_write_lock_deadlock(tmp_path, monkeypatch):
     assert bear_conn.execute("SELECT COUNT(*) FROM bear_hunts").fetchone()[0] == 1
     learned = bear_conn.execute("SELECT COUNT(*) FROM bear_name_alias").fetchone()[0]
     assert learned == 3
+
+    with closing(sqlite3.connect(tmp_path / "db" / "attendance.sqlite")) as conn:
+        mirrored = conn.execute("SELECT player_id FROM attendance_records "
+                                "WHERE session_id = 'bear-1' ORDER BY player_id").fetchall()
+    assert mirrored == [("1000",), ("1001",), ("1002",)]
     bear_conn.close()
     alliance_conn.close()

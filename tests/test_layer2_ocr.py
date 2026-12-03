@@ -10,7 +10,12 @@ loose: damage values and trap numbers are exact, but a row whose name
 isn't extractable in this language can be marked `allow_unmatched: true`
 to permit a missing match without failing.
 
-Run:  python -m pytest test_layer2_ocr.py -v
+`python -m pytest tests` skips this file. Run it with `--ocr`:
+
+    python -m pytest tests/test_layer2_ocr.py -v --ocr
+
+Naming this file without `--ocr` fails the run. The path list for when to
+run it is in tests/README.md.
 """
 from __future__ import annotations
 

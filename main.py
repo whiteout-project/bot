@@ -9,7 +9,7 @@ import contextlib
 # arena and never frees it, so OCR across many to_thread workers grows RSS until
 # a 512MB container OOM-kills the bot. Must be set before glibc inits, so re-exec
 # once if unset (same PID). Pre-set it to override.
-if sys.platform.startswith("linux") and "MALLOC_ARENA_MAX" not in os.environ:
+if sys.platform.startswith("linux") and "MALLOC_ARENA_MAX" not in os.environ and __name__ == "__main__":
     os.environ["MALLOC_ARENA_MAX"] = "2"
     os.environ.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
     try:

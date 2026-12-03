@@ -20,6 +20,7 @@ from .minister_signup import (
     EVENT_NAME,
     FIELD_PRESETS,
     MAX_FIELDS,
+    PREP_DAY_NUMBERS,
     RESOURCE_PRESETS,
     SIGNUP_MODE_LABELS,
     _table_columns,
@@ -31,6 +32,9 @@ from .minister_signup import (
     booked_time,
     closed_days,
     cut_name,
+    date_text,
+    day_date,
+    day_number,
     following_cycle,
     get_application,
     get_fields,
@@ -43,7 +47,9 @@ from .minister_signup import (
     player_for_discord,
     player_label,
     player_name,
+    prep_date,
     preset_hint,
+    set_day_number,
     set_fields,
     set_setting,
     slot_blocks,
@@ -132,6 +138,16 @@ def is_bot_admin(member) -> bool:
 def set_day_closed(conn: sqlite3.Connection, appointment_type: str, closing: bool) -> None:
     days = [day for day in closed_days(conn) if day != appointment_type]
     set_setting(conn, "closed_days", json.dumps([*days, appointment_type] if closing else days))
+
+
+def day_options(chosen: int | None, battle_saturday: date | None) -> list[discord.SelectOption]:
+    options = [discord.SelectOption(label="Not set", value="0", default=chosen is None)]
+    for number in PREP_DAY_NUMBERS:
+        label = f"Day {number}"
+        if battle_saturday:
+            label += f" · {date_text(prep_date(battle_saturday, number))}"
+        options.append(discord.SelectOption(label=label, value=str(number), default=number == chosen))
+    return options
 
 
 def flagged_players(conn: sqlite3.Connection, appointment_type: str) -> list[tuple[int, str]]:
@@ -391,9 +407,21 @@ class LeaderDayView(LeaderView):
         self.closed_by_leader = appointment_type in closed_days(cog.svs_conn)
         self.closed_by_time = cog.post().closed_by_time(appointment_type, self.state)
         self.keys = balanced_rows([key for key in DAY_LAYOUTS[self.state.mode] if key != "back" or back is not None])
-        for row, keys in enumerate(self.keys):
+        self.add_day_select()
+        for row, keys in enumerate(self.keys, start=1):
             for key in keys:
                 self.add_day_button(self.button_key(key), row)
+
+    def add_day_select(self):
+        chosen = day_number(self.cog.svs_conn, self.appointment_type)
+        self.day_select = discord.ui.Select(options=day_options(chosen, self.state.battle_saturday), row=0)
+        self.day_select.callback = self.day_picked
+        self.add_item(self.day_select)
+
+    async def day_picked(self, interaction: discord.Interaction):
+        set_day_number(self.cog.svs_conn, self.appointment_type, int(self.day_select.values[0]))
+        await self.reopen(interaction)
+        await self.cog.post().refresh_days([self.appointment_type])
 
     def button_key(self, key: str) -> str:
         if key == "toggle":
@@ -413,9 +441,17 @@ class LeaderDayView(LeaderView):
             return "closed by a leader"
         return "open"
 
+    def date_status(self) -> str:
+        day = day_date(self.cog.svs_conn, self.appointment_type, self.state.battle_saturday)
+        number = day_number(self.cog.svs_conn, self.appointment_type)
+        if day:
+            return date_text(day)
+        return f"Day {number}" if number else "not set, pick it from the list below"
+
     def header(self) -> str:
         applied, assigned, drafts = day_counts(self.cog.svs_conn, self.appointment_type)
-        lines = [f"**Mode:** {SIGNUP_MODE_LABELS[self.state.mode]} · **Sign-ups:** {self.status_text()}"]
+        lines = [f"**Date:** {self.date_status()}",
+                 f"**Mode:** {SIGNUP_MODE_LABELS[self.state.mode]} · **Sign-ups:** {self.status_text()}"]
         if self.state.mode == "apply":
             lines.append(f"**Applied:** {applied} · **Assigned:** {assigned} · **In the draft:** {drafts}")
         else:
