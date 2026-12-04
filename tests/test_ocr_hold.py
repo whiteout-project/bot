@@ -61,6 +61,28 @@ def test_holder_reuses_one_language_and_releases_on_change(monkeypatch):
     ]
 
 
+def test_released_holder_leaves_no_engine_in_use(monkeypatch):
+    import cogs.bear_track as bear_track
+    import cogs.onnx_lifecycle as onnx_lifecycle
+    monkeypatch.setattr(onnx_lifecycle, "_REGISTRY", {})
+    model = onnx_lifecycle.LazyOnnxModel("fake", "Fake", object)
+    monkeypatch.setattr(bear_track, "get_ocr_model", lambda lang: model)
+
+    from ocr_hold import OcrHold
+    hold = OcrHold()
+
+    async def calls():
+        await hold._ensure_engine("en")
+        held = onnx_lifecycle.models_in_use()
+        await hold.release()
+        await hold.release()
+        released = onnx_lifecycle.models_in_use()
+        await hold._ensure_engine("en")
+        return held, released, onnx_lifecycle.models_in_use()
+
+    assert asyncio.run(calls()) == (1, 0, 1)
+
+
 def test_screenshot_helpers_pass_the_shared_holder(monkeypatch):
     seen = []
 

@@ -60,6 +60,15 @@ def _iter_python_files(root: Path):
                 yield Path(dirpath) / fn
 
 
+def _segment(lines, node):
+    """Same result as ast.get_source_segment, without splitting the whole file again for every node."""
+    first, last = node.lineno - 1, node.end_lineno - 1
+    if first == last:
+        return lines[first][node.col_offset:node.end_col_offset].decode()
+    return b"\n".join([lines[first][node.col_offset:], *lines[first + 1:last],
+                       lines[last][:node.end_col_offset]]).decode()
+
+
 def _scan_fstrings(path: Path):
     """Yield (lineno, kind, snippet) for each 3.11-incompatible f-string."""
     try:
@@ -72,7 +81,7 @@ def _scan_fstrings(path: Path):
         yield (e.lineno or 1, "syntax_error", f"{e.msg}")
         return
 
-    src_lines = src.splitlines(keepends=True)
+    lines = [line.encode() for line in src.split("\n")]
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.JoinedStr):
@@ -80,7 +89,7 @@ def _scan_fstrings(path: Path):
         # Determine outer quote of this f-string by inspecting the original source.
         # ast doesn't expose the prefix/quote directly; pull it from the source span.
         try:
-            fstring_src = ast.get_source_segment(src, node) or ""
+            fstring_src = _segment(lines, node)
         except Exception:
             fstring_src = ""
         outer_quote = _outer_quote_of(fstring_src)
@@ -90,7 +99,7 @@ def _scan_fstrings(path: Path):
                 continue
             # Get the source text of the {expression} including the braces.
             try:
-                expr_src = ast.get_source_segment(src, value) or ""
+                expr_src = _segment(lines, value)
             except Exception:
                 expr_src = ""
             if not expr_src:

@@ -966,6 +966,7 @@ def test_move_discord_link_modal_accepts_a_19_digit_id(cog):
     text = submit_link(cog, "7", str(NEW_ACCOUNT))
     assert player_for_discord(cog.svs_conn, NEW_ACCOUNT) == 7 and "now linked" in text
     assert cog.logged[-1][0] == "discord_link"
+    assert cog.users_conn.execute("SELECT discord_id FROM users WHERE fid = 7").fetchone()[0] == NEW_ACCOUNT
 
 
 def test_move_discord_link_refuses_an_id_without_a_discord_account(cog):

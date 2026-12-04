@@ -119,6 +119,14 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
+@pytest.fixture(scope="module")
+def release_ocr_engine():
+    """A held engine makes Bot Health report OCR work to every later test."""
+    yield
+    from ocr_hold import holder
+    holder.run(holder.release())
+
+
 @pytest.fixture
 def dbs(tmp_path, monkeypatch):
     """Empty Player Sync-shaped databases, with tmp_path as the working directory."""

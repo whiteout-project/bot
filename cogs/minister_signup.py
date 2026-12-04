@@ -4,6 +4,7 @@ import logging
 import re
 import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
+from typing import NamedTuple
 
 from discord.utils import escape_markdown
 
@@ -13,6 +14,18 @@ from .notification_event_types import calculate_next_occurrence
 logger = logging.getLogger('bot')
 
 SIGNUP_MODE_LABELS = {"off": "Off", "fcfs": "First come, first served", "apply": "Apply"}
+LIST_SHOW_ALLIANCE = "list_show_alliance"
+LIST_CODE_ALLIANCE = "list_code_alliance"
+LIST_CODE_NAME = "list_code_name"
+
+
+class ListStyle(NamedTuple):
+    show_alliance: bool
+    code_alliance: bool
+    code_name: bool
+
+
+DEFAULT_LIST_STYLE = ListStyle(True, False, False)
 
 DAYS = ("Construction Day", "Research Day", "Troops Training Day")
 DAY_CHANNEL_CONTEXTS = tuple(f"{day} channel" for day in DAYS)
@@ -96,6 +109,15 @@ def ensure_signup_schema(conn: sqlite3.Connection) -> None:
 def get_setting(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
     row = conn.execute("SELECT value FROM minister_settings WHERE key = ?", (key,)).fetchone()
     return default if row is None else row[0]
+
+
+def list_style(conn: sqlite3.Connection) -> ListStyle:
+    # A missing key is the default. This read does not insert a row.
+    return ListStyle(
+        get_setting(conn, LIST_SHOW_ALLIANCE) != "0",
+        get_setting(conn, LIST_CODE_ALLIANCE) == "1",
+        get_setting(conn, LIST_CODE_NAME) == "1",
+    )
 
 
 def _put_setting(conn: sqlite3.Connection, key: str, value: str | None) -> None:
@@ -244,9 +266,15 @@ def member_alliance(users_conn: sqlite3.Connection, fid: int) -> int:
         return 0
 
 
+def booking_text(conn: sqlite3.Connection, alliance_conn: sqlite3.Connection, fid: int, alliance_id,
+                 alliance_tag: str | None = None) -> str | None:
+    return (alliance_tag or player_tag(conn, fid)) or alliance_name(alliance_conn, alliance_id) or None
+
+
 def booking_label(conn: sqlite3.Connection, alliance_conn: sqlite3.Connection, fid: int, alliance_id,
                   alliance_tag: str | None = None) -> str:
-    return slot_label(alliance_name(alliance_conn, alliance_id), alliance_tag or player_tag(conn, fid))
+    text = booking_text(conn, alliance_conn, fid, alliance_id, alliance_tag)
+    return f"[{text}]" if text else ""
 
 
 def log_player(conn: sqlite3.Connection, users_conn: sqlite3.Connection, alliance_conn: sqlite3.Connection, fid: int,
@@ -488,15 +516,64 @@ def slot_blocks(slots: list[str]) -> list[list[str]]:
     return blocks
 
 
-def _slot_line(slot: str, booking: tuple[str | None, str] | None) -> str:
+def _flat_text(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
+
+
+def _code_span(text: str) -> str:
+    longest = run = 0
+    for char in text:
+        if char == "`":
+            run += 1
+            if run > longest:
+                longest = run
+        else:
+            run = 0
+    fence = "`" * (longest + 1)
+    if text.startswith("`") or text.endswith("`"):
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
+
+
+def _present(text: str, as_code: bool, limit: int | None) -> str:
+    flat = _flat_text(text)
+    if limit is not None:
+        flat = cut_name(flat, limit)
+    return _code_span(flat) if as_code else escape_markdown(flat)
+
+
+def _alliance_prefix(label: str | None, style: ListStyle) -> str:
+    if not style.show_alliance or not label:
+        return ""
+    return f"[{_present(label, style.code_alliance, None)}] "
+
+
+def _styled_body(label: str | None, name: str, style: ListStyle, name_limit: int | None) -> str:
+    # LTR marks keep a right-to-left name from reversing the line.
+    return f"{_alliance_prefix(label, style)}{LTR_OPEN}{_present(name, style.code_name, name_limit)}{LTR_CLOSE}"
+
+
+def day_list_text(label: str | None, name: str, style: ListStyle) -> str:
+    return _styled_body(label, name, style, 16)
+
+
+def list_booked_line(slot: str, label: str | None, name: str, fid, style: ListStyle) -> str:
+    return f"`{slot}` - {_styled_body(label, name, style, None)} - {fid}"
+
+
+def _slot_line(slot: str, booking: tuple[str | None, str] | None, style: ListStyle | None = None,
+               clock: str | None = None) -> str:
+    shown = clock or f"`{slot}`"
     if booking is None:
-        return f"`{slot}` open"
+        return f"{shown} open"
     label, nickname = booking
-    return f"`{slot}` " + player_label(label, nickname)
+    return f"{shown} " + day_list_text(label, nickname, style or DEFAULT_LIST_STYLE)
 
 
-def block_lines(block: list[str], booked: dict[str, tuple[str | None, str]]) -> str:
-    return "\n".join(_slot_line(slot, booked.get(slot)) for slot in block)
+def block_lines(block: list[str], booked: dict[str, tuple[str | None, str]], style: ListStyle | None = None,
+                *, clock_for=None) -> str:
+    return "\n".join(
+        _slot_line(slot, booked.get(slot), style, clock_for(slot) if clock_for else None) for slot in block)
 
 
 def usual_slot(conn: sqlite3.Connection, fid: int, appointment_type: str, last_n: int = 3) -> str | None:

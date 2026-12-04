@@ -28,6 +28,8 @@ from harness_attendance import (
     parsers, discover_fixtures, ocr_image, load_roster, FIXTURES,
 )
 
+pytestmark = pytest.mark.usefixtures("release_ocr_engine")
+
 
 _STATUS_RANK = {"no_match": 0, "no_name": 0, "review": 1, "likely": 2, "auto": 3}
 

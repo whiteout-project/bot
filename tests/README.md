@@ -7,8 +7,9 @@ dependency resolution, missing-`f`-prefix lint), the OCR / attendance parser
 suites, a Python 3.11 f-string compatibility scan, and the upgrade-test harness
 in [`upgrade/`](upgrade/README.md).
 
-Requires `pytest` (a dev-only tool, intentionally not in `requirements.txt`):
-`python -m pip install pytest`. Run the everyday suite with `python -m pytest tests -q`.
+Requires `pytest` and `pytest-xdist` (dev-only tools, intentionally not in `requirements.txt`):
+`python -m pip install pytest pytest-xdist`. Run the everyday suite with `python -m pytest tests -q -n 4`.
+`-n 4` splits the tests into 4 groups that run side by side. Without `pytest-xdist`, leave it out.
 Screenshot OCR stays out of that command unless `--ocr` is set. The Running section names when.
 
 This directory lives in the repo but is `export-ignore`d in `.gitattributes`,

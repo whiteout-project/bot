@@ -27,11 +27,7 @@ class OcrHold:
             return self._engine
         # One language for the whole pytest process. Keeping every bear
         # language would pin each engine until pytest exits.
-        if self._handle is not None:
-            await self._handle.release()
-            self._handle = None
-            self._engine = None
-            self._lang = None
+        await self.release()
         import cogs.bear_track as bear_track
         model = bear_track.get_ocr_model(lang)
         if model is None:
@@ -41,6 +37,14 @@ class OcrHold:
         self._engine = engine
         self._lang = lang
         return engine
+
+    async def release(self) -> None:
+        if self._handle is None:
+            return
+        await self._handle.release()
+        self._handle = None
+        self._engine = None
+        self._lang = None
 
     def run(self, coro):
         """Run on one loop so a later language can release the engine already held."""

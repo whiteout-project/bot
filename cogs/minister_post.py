@@ -34,6 +34,7 @@ from .minister_signup import (
     get_reference,
     get_setting,
     is_day_closed,
+    list_style,
     known_players,
     log_player,
     may_sign_up,
@@ -53,6 +54,7 @@ from .minister_signup import (
     usual_slot,
     withdraw_application,
 )
+from .minister_timestamps import fit_slot_field, read_style, slot_clock
 from .pimp_my_bot import menu_timeout, theme
 
 logger = logging.getLogger('bot')
@@ -83,6 +85,7 @@ HOW_TO = {
 }
 UNKNOWN_NAME = "Unknown"
 FIELD_LIMIT = 1024
+QUIET_MENTIONS = discord.AllowedMentions.none()
 PRESIDENT_TITLE = "President"
 LOOKUP_WAIT_SECONDS = 1.5
 EXPIRED_INTERACTION = 10062
@@ -705,13 +708,21 @@ class MinisterPost(commands.Cog):
         slots = self.day_slots()
         booked = self.booked_slots(appointment_type)
         taken = sum(1 for slot in slots if slot in booked)
+        style = list_style(self.svs_conn)
         embed = discord.Embed(
             title=self.day_title(appointment_type, state.battle_saturday),
             description=self.day_description(appointment_type, state, taken, len(slots)),
             color=theme.emColor1,
         )
+        day = day_date(self.svs_conn, appointment_type, state.battle_saturday)
+        letter = read_style(self.svs_conn)
+
+        def clock_for(slot: str) -> str:
+            return slot_clock(slot, letter, day)
+
         for title, block in zip(BLOCK_TITLES, slot_blocks(slots)):
-            for name, value in pack_block_fields(title, block_lines(block, booked)):
+            text = fit_slot_field(block_lines(block, booked, style, clock_for=clock_for), FIELD_LIMIT)
+            for name, value in pack_block_fields(title, text):
                 embed.add_field(name=name, value=value, inline=False)
         return embed
 
@@ -743,11 +754,12 @@ class MinisterPost(commands.Cog):
         message_id = self.reference(appointment_type)
         if message_id is not None:
             try:
-                await channel.get_partial_message(message_id).edit(content=None, embed=embed, view=view)
+                await channel.get_partial_message(message_id).edit(
+                    content=None, embed=embed, view=view, allowed_mentions=QUIET_MENTIONS)
                 return
             except discord.NotFound:
                 logger.info(f"Minister post: the {appointment_type} post was deleted, posting it again")
-        message = await channel.send(embed=embed, view=view)
+        message = await channel.send(embed=embed, view=view, allowed_mentions=QUIET_MENTIONS)
         self.store_reference(appointment_type, message.id)
 
     async def refresh_day_post(self, appointment_type: str) -> bool:

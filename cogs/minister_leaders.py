@@ -55,8 +55,9 @@ from .minister_signup import (
     slot_blocks,
     upsert_player,
 )
+from .discord_link import ALREADY, set_discord_user
 from .minister_slots import (
-    SlotEntry, SlotTaken, application_rows, apply_fill, apply_publish, board, leader_book, move_entry, move_link,
+    SlotEntry, SlotTaken, application_rows, apply_fill, apply_publish, board, leader_book, move_entry,
     plan_fill, publish_plan, remove_entry, suggest_draft, swap_entries, toggle_lock,
 )
 from .permission_handler import TIER_SERVER, PermissionManager
@@ -1098,7 +1099,16 @@ class MoveLinkModal(discord.ui.Modal):
             await parent.show(interaction, parent.block, parent.time, notice)
             return
         previous = player_for_discord(parent.cog.svs_conn, discord_id)
-        move_link(parent.cog.svs_conn, fid, discord_id)
+        guild = getattr(interaction, "guild", None)
+        server_id = getattr(guild, "id", None) if guild is not None else getattr(interaction, "guild_id", None)
+        result = set_discord_user(
+            parent.cog.users_conn, fid, discord_id, server_id,
+            replace=True, svs_conn=parent.cog.svs_conn, create_signup=True,
+        )
+        if result == ALREADY:
+            notice = f"{theme.verifiedIcon} Player {fid} is already linked to <@{discord_id}>."
+            await parent.show(interaction, parent.block, parent.time, notice)
+            return
         notice = f"{theme.verifiedIcon} Player {fid} is now linked to <@{discord_id}>."
         if previous is not None and previous != fid:
             notice += f" That account was linked to player {previous} before, and that link is removed."

@@ -4,16 +4,15 @@ Minister rotation logic. Handles scheduling, swaps, and automatic role assignmen
 import discord
 from discord import app_commands
 from discord.ext import commands
-from discord.utils import escape_markdown
 import asyncio
 import sqlite3
 import logging
 from datetime import datetime
 from .pimp_my_bot import theme, menu_timeout
 from .minister_signup import (
-    DAY_CHANNEL_CONTEXTS, DAYS, alliance_name, apply_new_setup_defaults, book_slot, booking_label, ensure_signup_schema,
-    free_day, free_slot, get_reference, member_alliance, normalise_tag, player_name, player_tag, set_reference,
-    upsert_player,
+    DAY_CHANNEL_CONTEXTS, DAYS, alliance_name, apply_new_setup_defaults, book_slot, booking_text, ensure_signup_schema,
+    free_day, free_slot, get_reference, list_booked_line, list_style, member_alliance, normalise_tag, player_name,
+    player_tag, set_reference, upsert_player,
 )
 from .permission_handler import PermissionManager
 
@@ -40,12 +39,6 @@ def time_slots(slot_mode: int) -> list[str]:
 
 def day_slots(conn: sqlite3.Connection) -> list[str]:
     return time_slots(get_reference(conn, "slot_mode") or 0)
-
-
-def list_slot_text(text: str) -> str:
-    """A line break becomes a space, and markdown stays inside that slot."""
-    flat = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
-    return escape_markdown(flat)
 
 
 class ChannelSelectView(discord.ui.View):
@@ -451,16 +444,14 @@ class MinisterSchedule(commands.Cog):
         """
         time_list = []
         booked_fids = {}
+        style = list_style(self.svs_conn)
 
         for time_slot in day_slots(self.svs_conn):
             booked_fid, booked_alliance, booked_tag = booked_times.get(time_slot, ("", "", None))
             if booked_fid:
                 booked_nickname = player_name(self.svs_conn, self.users_conn, booked_fid) or f"ID: {booked_fid}"
-                label = booking_label(self.svs_conn, self.alliance_conn, booked_fid, booked_alliance, booked_tag)
-                label = f"{list_slot_text(label)} " if label else ""
-                booked_nickname = list_slot_text(booked_nickname)
-                # LTR embedding keeps right-to-left names from reversing the line
-                time_list.append(f"`{time_slot}` - {label}\u202a{booked_nickname}\u202c - {booked_fid}")
+                label = booking_text(self.svs_conn, self.alliance_conn, booked_fid, booked_alliance, booked_tag)
+                time_list.append(list_booked_line(time_slot, label, booked_nickname, booked_fid, style))
             else:
                 time_list.append(f"`{time_slot}` - ")
             booked_fids[time_slot] = booked_fid

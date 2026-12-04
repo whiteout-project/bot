@@ -316,7 +316,7 @@ def test_member_list_hints_mention_player_sync_only_when_ready(ready):
     view.sort_idx = view.current_page = 0
     view.cog = SimpleNamespace(level_mapping={})
     view.pending_selections = set()
-    view.filter_name = view.filter_id = view.filter_state = ""
+    view.filter_name = view.filter_id = view.filter_state = view.filter_discord = ""
     view.filter_unnamed = False
     view.alliance_name = "A"
     view.alliance_id = 1

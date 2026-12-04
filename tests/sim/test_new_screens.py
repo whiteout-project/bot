@@ -19,12 +19,14 @@ def _description(message):
 
 async def test_member_states_hub_and_submenus(sim):
     hub = await sim.walk("Alliances", "Member States")
-    assert labels(hub) == ["Members to Fix (0)", "Alliance States", "State Scan: Off", "Back"]
+    assert labels(hub) == ["Members to Fix (0)", "Alliance States", "State Scan: Off", "Transfer Cap: Off", "Back"]
     for submenu in ("Members to Fix (0)", "Alliance States", "State Scan: Off"):
         click = await sim.click(sim.current(hub), submenu)
         assert not click.problems(), (submenu, click.problems())
         back = await sim.click(click.screen[0], "Back")
         assert not back.problems() and title(back.screen[0]).endswith("Member States")
+    cap = await sim.click(sim.current(hub), "Transfer Cap: Off")
+    assert cap.result.modal is not None and not cap.problems()
 
 
 async def test_state_scan_toggle_and_range(sim):

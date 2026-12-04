@@ -26,6 +26,8 @@ import pytest
 
 from harness import bt, run_ocr_pipeline, load_roster, FIXTURES, discover_fixtures
 
+pytestmark = pytest.mark.usefixtures("release_ocr_engine")
+
 
 # Map a fixture's UI language → RapidOCR primary engine code.
 #
