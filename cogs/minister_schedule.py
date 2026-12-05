@@ -9,6 +9,7 @@ import sqlite3
 import logging
 from datetime import datetime
 from .pimp_my_bot import theme, menu_timeout
+from . import minister_reminders
 from .minister_signup import (
     DAY_CHANNEL_CONTEXTS, DAYS, alliance_name, apply_new_setup_defaults, book_slot, booking_text, ensure_signup_schema,
     free_day, free_slot, get_reference, list_booked_line, list_style, member_alliance, normalise_tag, player_name,
@@ -221,10 +222,15 @@ class MinisterSchedule(commands.Cog):
         """)
 
         ensure_signup_schema(self.svs_conn)
+        minister_reminders.ensure_schema(self.svs_conn)
         self.svs_conn.commit()
+
+    async def cog_load(self):
+        minister_reminders.start(self.bot)
 
     async def cog_unload(self):
         """Close database connections when cog is unloaded."""
+        minister_reminders.stop()
         try:
             self.users_conn.close()
             self.settings_conn.close()

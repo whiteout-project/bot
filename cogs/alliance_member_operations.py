@@ -28,6 +28,7 @@ from .alliance_member_edit import (
 )
 from . import alliance_power_changes
 from . import discord_link
+from . import minister_reminders
 
 logger = logging.getLogger('alliance')
 
@@ -682,6 +683,7 @@ class MemberListView(discord.ui.View):
         if not page_items:
             body = f"\n{theme.deniedIcon} No members match the current filter."
         else:
+            off_fids = minister_reminders.stopped_member_fids(m["fid"] for m in page_items)
             rows = []
             for offset, m in enumerate(page_items, start=start + 1):
                 level = self.cog.level_mapping.get(m['furnace_lv'], str(m['furnace_lv']))
@@ -699,6 +701,8 @@ class MemberListView(discord.ui.View):
                     row_lines.append("     " + " · ".join(pwr))
                 if m.get('discord_id'):
                     row_lines.append(f"     {theme.linkIcon} <@{int(m['discord_id'])}>")
+                if int(m["fid"]) in off_fids:
+                    row_lines.append(f"     {theme.muteIcon} {minister_reminders.MEMBER_OFF}")
                 rows.append("\n".join(row_lines))
             body = "\n".join(rows)
 

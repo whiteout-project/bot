@@ -9,6 +9,7 @@ from typing import NamedTuple
 from discord.utils import escape_markdown
 
 from .alliance_member_edit import is_placeholder_name
+from .minister_reminders import LINE_OFF
 from .notification_event_types import calculate_next_occurrence
 
 logger = logging.getLogger('bot')
@@ -562,18 +563,21 @@ def list_booked_line(slot: str, label: str | None, name: str, fid, style: ListSt
 
 
 def _slot_line(slot: str, booking: tuple[str | None, str] | None, style: ListStyle | None = None,
-               clock: str | None = None) -> str:
+               clock: str | None = None, reminders_off: bool = False) -> str:
     shown = clock or f"`{slot}`"
     if booking is None:
         return f"{shown} open"
     label, nickname = booking
-    return f"{shown} " + day_list_text(label, nickname, style or DEFAULT_LIST_STYLE)
+    line = f"{shown} " + day_list_text(label, nickname, style or DEFAULT_LIST_STYLE)
+    return f"{line} {LINE_OFF}" if reminders_off else line
 
 
 def block_lines(block: list[str], booked: dict[str, tuple[str | None, str]], style: ListStyle | None = None,
-                *, clock_for=None) -> str:
+                *, clock_for=None, off_slots=None) -> str:
+    off = {str(slot) for slot in (off_slots or ())}
     return "\n".join(
-        _slot_line(slot, booked.get(slot), style, clock_for(slot) if clock_for else None) for slot in block)
+        _slot_line(slot, booked.get(slot), style, clock_for(slot) if clock_for else None, slot in off)
+        for slot in block)
 
 
 def usual_slot(conn: sqlite3.Connection, fid: int, appointment_type: str, last_n: int = 3) -> str | None:

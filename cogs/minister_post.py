@@ -10,6 +10,7 @@ from discord.utils import escape_markdown
 
 from .alliance_api_sync import lookup_via_bot
 from .alliance_member_edit import log_avatar_url, placeholder_name
+from . import minister_reminders
 from .minister_schedule import day_slots
 from .minister_signup import (
     DAYS,
@@ -720,8 +721,10 @@ class MinisterPost(commands.Cog):
         def clock_for(slot: str) -> str:
             return slot_clock(slot, letter, day)
 
+        off = minister_reminders.off_times(self.svs_conn, self.users_conn, appointment_type)
         for title, block in zip(BLOCK_TITLES, slot_blocks(slots)):
-            text = fit_slot_field(block_lines(block, booked, style, clock_for=clock_for), FIELD_LIMIT)
+            text = fit_slot_field(
+                block_lines(block, booked, style, clock_for=clock_for, off_slots=off), FIELD_LIMIT)
             for name, value in pack_block_fields(title, text):
                 embed.add_field(name=name, value=value, inline=False)
         return embed
