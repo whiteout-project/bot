@@ -94,7 +94,7 @@ class WCommand(commands.Cog):
             row = users_db.execute(
                 "SELECT nickname, kid, alliance, power, power_updated_at, combat_power, "
                 "combat_power_updated_at, discord_id, discord_id_updated_at, furnace_lv, "
-                "avatar_url, api_synced_at FROM users WHERE fid=?",
+                f"avatar_url, api_synced_at, {', '.join(alliance_api_sync.TROOP_COLUMNS)} FROM users WHERE fid=?",
                 (fid,),
             ).fetchone()
         if not row:
@@ -139,11 +139,18 @@ def power_text(power, age="") -> str | None:
     return f"`{_format_big_int(power)}`" + (f" · updated {age}" if age else "")
 
 
-def api_entries(furnace_lv, power, power_age="") -> list:
+def troops_text(troops: dict) -> str | None:
+    parts = [f"{troop.title()} `T{troops[f'{troop}_tier']}`" for troop in alliance_api_sync.TROOPS
+             if troops.get(f"{troop}_tier") is not None]
+    return " · ".join(parts) or None
+
+
+def api_entries(furnace_lv, power, power_age="", troops=None) -> list:
     """The fields Player Sync can fill, in display order. Add new API fields here."""
     return [
         (f"{theme.levelIcon} Furnace", f"`{format_furnace_level(furnace_lv)}`" if furnace_lv else None),
         (f"{theme.boltIcon} Power", power_text(power, power_age)),
+        (f"{theme.trainingIcon} Troops", troops_text(troops or {})),
     ]
 
 
@@ -166,7 +173,7 @@ def profile_embed(title: str, fid, state, entries, footer: str, avatar_url=None)
 
 
 def live_profile_embed(fid, found: dict) -> discord.Embed:
-    entries = api_entries(found.get("furnace_lv"), found.get("power"))
+    entries = api_entries(found.get("furnace_lv"), found.get("power"), troops=found)
     return profile_embed(
         f"{theme.userIcon} {new_member_name(found.get('nickname'), fid)}", fid, found.get("kid"),
         entries, f"Live lookup {theme.verifiedIcon}", found.get("avatar_url"),
@@ -175,13 +182,13 @@ def live_profile_embed(fid, found: dict) -> discord.Embed:
 
 def stored_profile_embed(fid, row, alliance_name) -> discord.Embed:
     (nickname, kid, _alliance, power_val, power_ts, combat_power_val, combat_power_ts,
-     discord_id_val, discord_id_ts, furnace_lv, avatar_url, synced_at) = row
+     discord_id_val, discord_id_ts, furnace_lv, avatar_url, synced_at, *troop_values) = row
     power_age = _relative_age(power_ts)
     combat_age = _relative_age(combat_power_ts)
     linked_age = _relative_age(discord_id_ts)
     synced = _relative_age(synced_at)
     entries = [(f"{theme.allianceIcon} Alliance", f"`{alliance_name}`" if alliance_name else None)]
-    entries += api_entries(furnace_lv, power_val, power_age)
+    entries += api_entries(furnace_lv, power_val, power_age, dict(zip(alliance_api_sync.TROOP_COLUMNS, troop_values)))
     entries += [
         (f"{theme.shieldIcon} Combat Power", power_text(combat_power_val, combat_age)),
         (f"{theme.chatIcon} Discord",

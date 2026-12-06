@@ -62,11 +62,22 @@ def test_w_shows_everything_for_a_synced_member(dbs):
     assert embed.thumbnail.url == "https://i.example.com/7.png"
 
 
+def test_w_shows_troop_tiers(dbs):
+    _user(7, nickname="Ana", kid=245, infantry_tier=12, lancer_tier=10)
+    text = _run_w("7").description
+    assert "Troops:** Infantry `T12` · Lancer `T10`\n" in text
+
+
+def test_w_live_lookup_shows_troops(dbs, monkeypatch):
+    fake_player_api(monkeypatch, {**API_PLAYER, "infantry_tier": 11})
+    assert "Infantry `T11`" in _run_w("9").description
+
+
 def test_w_leaves_out_what_a_member_has_no_data_for(dbs):
     _user(8, nickname="Ben", furnace_lv=0, kid=245)
     embed = _run_w("8")
     assert "Last synced" not in embed.description and "Power" not in embed.description
-    assert not embed.thumbnail
+    assert "Troops" not in embed.description and not embed.thumbnail
 
 
 def test_w_looks_up_an_unknown_id_live_when_the_api_is_on(dbs, monkeypatch):

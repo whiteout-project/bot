@@ -174,7 +174,8 @@ def make_player_sync_dbs(tmp_path):
             stove_lv_content TEXT, alliance TEXT, power INTEGER, power_updated_at TEXT,
             combat_power INTEGER, combat_power_updated_at TEXT, state_mismatch_at TEXT,
             kingdom_scan_next INTEGER, kingdom_scan_done_at TEXT,
-            avatar_url TEXT, api_synced_at TEXT)""")
+            avatar_url TEXT, api_synced_at TEXT, infantry_tier INTEGER, lancer_tier INTEGER,
+            marksman_tier INTEGER)""")
         conn.commit()
     with closing(sqlite3.connect(tmp_path / "db" / "changes.sqlite")) as conn:
         conn.execute("CREATE TABLE nickname_changes (fid, old_nickname, new_nickname, change_date)")

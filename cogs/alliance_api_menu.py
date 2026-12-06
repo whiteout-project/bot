@@ -17,9 +17,13 @@ from .pimp_my_bot import (GlobalAdminView, check_interaction_user, count_text, r
 logger = logging.getLogger('alliance')
 
 FIELD_LABELS = {"name": "Name", "level": "Furnace level", "kingdom": "State", "power": "Power",
-                "avatar": "Avatar picture"}
+                "avatar": "Avatar picture",
+                "infantry_tier": "Infantry tier", "lancer_tier": "Lancer tier", "marksman_tier": "Marksman tier"}
 FIELD_EXAMPLES = {"name": "player.nick_name", "level": "player.furnace_level",
-                  "kingdom": "player.state", "power": "player.power", "avatar": "player.avatar_url"}
+                  "kingdom": "player.state", "power": "player.power", "avatar": "player.avatar_url",
+                  **{f"{troop}_tier": f"troops.type={troop}.tier" for troop in sync.TROOPS}}
+ROSTER_EXAMPLES = {"name": "nick_name", "level": "level", "kingdom": "kid", "power": "power",
+                   "avatar": "avatar_url"}
 QUEUE_TEXT = {
     'queued': "The sync is queued and starts shortly. You can follow it in Bot Health → Running Now.",
     'busy': "A sync is already running or waiting to start.",
@@ -59,6 +63,8 @@ def _clip(value) -> str:
 def test_report(answer, profile) -> str:
     if answer.status == 0:
         return "The API didn't answer. Check the base URL, or try again in a bit."
+    if answer.status == 202:
+        return "The API is still looking up this player for the first time. Test again in a minute."
     if answer.status != 200:
         return f"The API answered with error {answer.status}. {STATUS_HINTS.get(answer.status, '')}".strip()
     if answer.payload is None:
@@ -142,7 +148,7 @@ class _SyncView(GlobalAdminView):
 
 
 def _hub_state():
-    state = sync.load_settings("profile", "enabled", "interval", "key", "last_run", "budget")
+    state = sync.load_settings("profile", "enabled", "interval", "key", "last_run", "budget", "tags")
     return {
         **state,
         "missing": sync.missing_for_sync(state["profile"]),
@@ -180,8 +186,17 @@ def _turned_on_text(last_queued, interval_hours) -> str:
     return f"Automatic sync is on. The next sync runs <t:{int(due.timestamp())}:R>."
 
 
+def _roster_status(profile, tags) -> str:
+    if not sync.roster_ready(profile):
+        return "Off"
+    return f"On for {count_text(len(tags), 'alliance')}" if tags else "Ready, add an alliance tag to use it"
+
+
 def _fields_text(profile) -> str:
-    chosen = [label for field, label in FIELD_LABELS.items() if profile["fields"][field]]
+    chosen = [label for field, label in FIELD_LABELS.items()
+              if profile["fields"][field] and field not in sync.TROOP_COLUMNS]
+    if any(profile["fields"][column] for column in sync.TROOP_COLUMNS):
+        chosen.append("Troops")
     return sync.and_list(chosen) if chosen else "None yet, so a sync has nothing to read. Press **Fields** to add one."
 
 
@@ -200,11 +215,12 @@ class PlayerSyncView(_SyncView):
         self._add_button("Sync Now", theme.retryIcon, primary, 0, self._on_sync_now, not ready)
         self._add_button("Sync Alliance", theme.allianceIcon, primary, 0, self._on_sync_alliance, not ready)
         self._add_button("Interval", theme.timeIcon, primary, 0, self._on_interval)
+        self._add_button("Channels", theme.announceIcon, primary, 0, self._on_channels)
         self._add_button("Connection", theme.globeIcon, primary, 1, self._on_connection)
         self._add_button("API Key", theme.shieldIcon, primary, 1, self._on_key)
         self._add_button("Fields", theme.editListIcon, primary, 1, self._on_fields)
+        self._add_button("Roster", theme.membersIcon, primary, 1, self._on_roster)
         self._add_button("Limits", theme.chartIcon, primary, 1, self._on_limits)
-        self._add_button("Channels", theme.announceIcon, primary, 1, self._on_channels)
         self._add_button("Test", theme.magnifyingIcon, primary, 2, self._on_test, not ready)
         self._add_button("Import", theme.importIcon, secondary, 2, self._on_import)
         self._add_button("Export", theme.exportIcon, secondary, 2, self._on_export)
@@ -215,11 +231,12 @@ class PlayerSyncView(_SyncView):
         auto = f"On, {_every(state['interval'])}" if on else "Off"
         key = state['key'] if state['key'] != "not set" else "Not added yet"
         lines = [
-            "Syncs member names, furnace levels, states, power and pictures from a player-data API. "
+            "Syncs member names, furnace levels, states, power, pictures and troop tiers from a player-data API. "
             "Set the connection, API key and fields, then turn on Auto Sync.\n",
             f"{theme.upperDivider}",
             f"{theme.settingsIcon} **Setup:** {setup}",
             f"{theme.editListIcon} **Fields:** {_fields_text(profile)}",
+            f"{theme.membersIcon} **Roster:** {_roster_status(profile, state['tags'])}",
             f"{theme.retryIcon} **Automatic sync:** {auto}",
             f"{theme.shieldIcon} **API key:** {key}",
             f"{theme.chartIcon} **Requests today:** `{state['used']}` of `{profile['per_day']}`",
@@ -235,16 +252,18 @@ class PlayerSyncView(_SyncView):
             "└ Sync on a schedule, or now for all alliances or one.",
             f"{theme.timeIcon} **Interval**",
             "└ Set how often Auto Sync runs.",
+            f"{theme.announceIcon} **Channels**",
+            "└ Where and how sync results are posted.",
             f"{theme.globeIcon} **Connection**",
             "└ Set the API's base URL and player path.",
             f"{theme.shieldIcon} **API Key**",
             "└ Set your API key and the header it's sent in.",
             f"{theme.editListIcon} **Fields**",
             "└ Map each value to its path in the API's response.",
+            f"{theme.membersIcon} **Roster**",
+            "└ Read a whole alliance in one request, if your API offers it.",
             f"{theme.chartIcon} **Limits**",
             "└ Configure API limits to avoid exceeding them.",
-            f"{theme.announceIcon} **Channels**",
-            "└ Where and how sync results are posted.",
             f"{theme.magnifyingIcon} **Test**",
             "└ Fetch one player to check the setup.",
             f"{theme.importIcon} **Import** / {theme.exportIcon} **Export**",
@@ -288,6 +307,9 @@ class PlayerSyncView(_SyncView):
 
     async def _on_fields(self, interaction):
         await FieldPickView(self.cog, self.original_user_id).show(interaction)
+
+    async def _on_roster(self, interaction):
+        await RosterView(self.cog, self.original_user_id).show(interaction)
 
     async def _on_limits(self, interaction):
         profile = await asyncio.to_thread(sync.load_setting, "profile")
@@ -470,7 +492,8 @@ class FieldPickView(_SyncView):
         self._add_button("Back", theme.backIcon, discord.ButtonStyle.secondary, 1, self._to_hub)
         lines = ["Map each value to its path in the API's response, with dots between the steps. "
                  "In `{\"player\": {\"nick_name\": \"Ann\"}}` the name is at `player.nick_name`. "
-                 "Use a number to pick from a list, like `heroes.0.name`. Leave a path empty to skip that value. "
+                 "Use a number to pick from a list, like `heroes.0.name`, or `key=value` to pick the entry that matches, "
+                 "like `troops.type=infantry.tier`. Leave a path empty to skip that value. "
                  "To check your paths, go **Back** and press **Test**.\n"]
         lines += [f"**{label}:** `{profile['fields'][field]}`" if profile["fields"][field]
                   else f"**{label}:** skipped" for field, label in FIELD_LABELS.items()]
@@ -483,6 +506,80 @@ class FieldPickView(_SyncView):
         profile = await asyncio.to_thread(sync.load_setting, "profile")
         await interaction.response.send_modal(
             FieldPathModal(self.cog, self.original_user_id, field, profile["fields"][field]))
+
+
+def _roster_state():
+    return {**sync.load_settings("profile", "tags"), "alliances": PermissionManager.list_alliances()[:25],
+            "kingdoms": sync.alliance_kingdoms()}
+
+
+def _tag_line(name, tag, kingdom) -> str:
+    if not tag:
+        return f"**{name}:** no tag, members are looked up one by one"
+    if kingdom is None:
+        return f"**{name}:** `{tag}`, but needs its state set under Member States, then Alliance States"
+    return f"**{name}:** `{tag}` in State {kingdom}"
+
+
+ROSTER_HELP = ("Some APIs return a whole alliance in one request. Player Sync then reads each alliance's roster "
+               "first and looks up only the members it misses. That saves most of your daily requests. "
+               "Set the roster path, then where each value sits inside one member, then each alliance's tag.\n")
+TROOPS_NOTE = ("Rosters don't include troop tiers, so while troop tier paths are set, "
+               "one sync a week looks everyone up one by one.")
+
+
+class RosterView(_SyncView):
+    async def build_embed(self):
+        state = await asyncio.to_thread(_roster_state)
+        profile, tags = state["profile"], state["tags"]
+        self.clear_items()
+        fields = discord.ui.Select(placeholder="Choose a member field to edit", row=0, options=[
+            discord.SelectOption(label=FIELD_LABELS[field], value=field,
+                                 description=(profile["roster_fields"][field] or "Skipped")[:100])
+            for field in sync.ROSTER_FIELDS])
+        fields.callback = self._on_field
+        self.add_item(fields)
+        self.names = {str(aid): name for aid, name in state["alliances"]}
+        if state["alliances"]:
+            alliances = discord.ui.Select(placeholder="Choose an alliance to set its tag", row=1, options=[
+                discord.SelectOption(label=name[:100], value=str(aid), description=f"Tag: {tags.get(str(aid), 'none')}"[:100])
+                for aid, name in state["alliances"]])
+            alliances.callback = self._on_alliance
+            self.add_item(alliances)
+        self._add_button("Roster Paths", theme.editListIcon, discord.ButtonStyle.primary, 2, self._on_paths)
+        self._add_button("Back", theme.backIcon, discord.ButtonStyle.secondary, 2, self._to_hub)
+
+        missing = sync.missing_for_roster(profile)
+        lines = [ROSTER_HELP, f"{theme.upperDivider}",
+                 f"{theme.settingsIcon} **Setup:** {'Ready' if not missing else f'Still needs {sync.and_list(missing)}'}",
+                 f"{theme.globeIcon} **Roster path:** `{profile['roster_path'] or 'not set'}`",
+                 f"{theme.membersIcon} **Member list:** `{profile['roster_list'] or 'not set'}`, "
+                 f"player ID `{profile['roster_id'] or 'not set'}`"]
+        lines += [f"**{FIELD_LABELS[field]}:** `{profile['roster_fields'][field]}`" if profile["roster_fields"][field]
+                  else f"**{FIELD_LABELS[field]}:** skipped" for field in sync.ROSTER_FIELDS]
+        lines.append(f"{theme.lowerDivider}")
+        lines += [_tag_line(name, tags.get(str(aid)), state["kingdoms"].get(str(aid))) for aid, name in state["alliances"]]
+        if sync.tracks_troops(profile):
+            lines += ["", f"{theme.infoIcon} {TROOPS_NOTE}"]
+        lines += ["", f"{theme.editListIcon} **Roster Paths**", "└ Where the roster is and how to find members in it."]
+        self._result_line(lines)
+        return discord.Embed(title=f"{theme.membersIcon} Roster", description="\n".join(lines), color=theme.emColor1)
+
+    async def _on_field(self, interaction):
+        field = interaction.data["values"][0]
+        profile = await asyncio.to_thread(sync.load_setting, "profile")
+        await interaction.response.send_modal(FieldPathModal(self.cog, self.original_user_id, field,
+                                                             profile["roster_fields"][field], "roster_fields"))
+
+    async def _on_alliance(self, interaction):
+        alliance_id = interaction.data["values"][0]
+        tags = await asyncio.to_thread(sync.load_setting, "tags")
+        await interaction.response.send_modal(TagModal(self.cog, self.original_user_id, alliance_id,
+                                                       self.names.get(alliance_id, alliance_id), tags.get(alliance_id)))
+
+    async def _on_paths(self, interaction):
+        profile = await asyncio.to_thread(sync.load_setting, "profile")
+        await interaction.response.send_modal(RosterPathModal(self.cog, self.original_user_id, profile))
 
 
 class _SyncModal(discord.ui.Modal):
@@ -619,21 +716,58 @@ class DeleteAfterModal(_NumberModal):
 
 
 class FieldPathModal(_SyncModal):
-    def __init__(self, cog, user_id, field, current):
+    def __init__(self, cog, user_id, field, current, group="fields"):
         super().__init__(cog, user_id, f"{FIELD_LABELS[field]} Path")
-        self.field = field
-        self.path = _text_input(f"{FIELD_LABELS[field]} path (leave empty to skip)", current,
-                                FIELD_EXAMPLES[field])
+        self.field, self.group = field, group
+        examples = ROSTER_EXAMPLES if group == "roster_fields" else FIELD_EXAMPLES
+        self.path = _text_input(f"{FIELD_LABELS[field]} path (leave empty to skip)", current, examples[field])
         self.add_item(self.path)
 
     async def apply(self):
         path = self.path.value.strip()
         done = (f"{FIELD_LABELS[self.field]} path saved." if path
                 else f"{FIELD_LABELS[self.field]} will be skipped.")
-        return _outcome(await _save_profile(lambda p: p["fields"].update({self.field: path})), done)
+        return _outcome(await _save_profile(lambda p: p[self.group].update({self.field: path})), done)
 
     async def show_saved(self, interaction, done):
-        await FieldPickView(self.cog, self.user_id, done).show(interaction)
+        view = RosterView if self.group == "roster_fields" else FieldPickView
+        await view(self.cog, self.user_id, done).show(interaction)
+
+
+class RosterPathModal(_SyncModal):
+    def __init__(self, cog, user_id, profile):
+        super().__init__(cog, user_id, "Roster")
+        self.roster_path = _text_input("Roster path ({kingdom} and {tag})", profile["roster_path"],
+                                       "/v1/alliances/{kingdom}/{tag}")
+        self.roster_list = _text_input("Member list path", profile["roster_list"], "members")
+        self.roster_id = _text_input("Player ID path (inside each member)", profile["roster_id"], "id")
+        for item in (self.roster_path, self.roster_list, self.roster_id):
+            self.add_item(item)
+
+    async def apply(self):
+        values = {"roster_path": self.roster_path.value.strip(), "roster_list": self.roster_list.value.strip(),
+                  "roster_id": self.roster_id.value.strip()}
+        return _outcome(await _save_profile(lambda p: p.update(values)), "Roster paths saved.")
+
+    async def show_saved(self, interaction, done):
+        await RosterView(self.cog, self.user_id, done).show(interaction)
+
+
+class TagModal(_SyncModal):
+    def __init__(self, cog, user_id, alliance_id, name, current):
+        super().__init__(cog, user_id, f"Tag for {name}"[:45])
+        self.alliance_id, self.name = alliance_id, name
+        self.tag = _text_input("Alliance tag, as shown in the game", current,
+                               "Leave empty to look members up one by one", 20)
+        self.add_item(self.tag)
+
+    async def apply(self):
+        tag = self.tag.value.strip()
+        await asyncio.to_thread(sync.save_tag, self.alliance_id, tag)
+        return None, _done(f"Tag for {self.name} saved." if tag else f"{self.name} has no tag now.")
+
+    async def show_saved(self, interaction, done):
+        await RosterView(self.cog, self.user_id, done).show(interaction)
 
 
 class ImportModal(_SyncModal):
@@ -674,4 +808,6 @@ class TestModal(_SyncModal):
         await asyncio.to_thread(sync.take_request, sync.utc_today())
         answer = await sync.fetch_player(self.cog.session(), profile, key, fid)
         icon = theme.verifiedIcon if answer.status == 200 and answer.payload is not None else theme.deniedIcon
+        if answer.status == 202:
+            icon = theme.infoIcon
         await show_player_sync(self.cog, interaction, (icon, f"Test with player `{fid}`:\n{test_report(answer, profile)}"))

@@ -238,6 +238,7 @@ async def test_attendance_upload_panel_follows_editors_setting(sim):
 
 API_KEY = "Bearer test-key"
 SYNC_SETUP_BUTTONS = {"Auto Sync: Off", "Sync Now", "Sync Alliance", "Test"}
+ROSTER_HITS = []
 
 
 @pytest_asyncio.fixture
@@ -255,7 +256,16 @@ async def fake_api():
         return web.json_response({"player": {"nick_name": f"Synced{fid[-3:]}", "furnace_level": 30,
                                              "power": 12345678, "kid": 456 if fid.endswith("3") else 1}})
 
+    async def roster(request):
+        ROSTER_HITS.append(request.path)
+        if request.headers.get("Authorization") != API_KEY:
+            return web.json_response({"ok": False}, status=401)
+        return web.json_response({"members": [{"id": 10001, "nick_name": "Roster001"},
+                                              {"id": "10002", "nick_name": "Roster002"}]})
+
+    ROSTER_HITS.clear()
     app = web.Application()
+    app.router.add_get("/v1/alliances/{kingdom}/{tag}", roster)
     app.router.add_get("/v1/players/{fid}", player)
     server = TestServer(app, host="127.0.0.1")
     await server.start_server()
@@ -662,12 +672,17 @@ async def test_minister_day_post_shows_blocks_and_buttons(sim):
     import simcord
     from cogs.minister_post import BLOCK_TITLES
     with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
-        db.execute("REPLACE INTO reference VALUES ('Research Day channel', ?)", (sim.channel.id,))
-        db.execute("REPLACE INTO reference VALUES ('minister guild id', ?)", (sim.guild.id,))
-        db.execute("REPLACE INTO minister_settings VALUES ('mode', 'fcfs')")
+        db.execute(
+            "REPLACE INTO reference (guild_id, context, context_id) VALUES (?, 'Research Day channel', ?)",
+            (sim.guild.id, sim.channel.id),
+        )
+        db.execute(
+            "REPLACE INTO minister_settings (guild_id, key, value) VALUES (?, 'mode', 'fcfs')",
+            (sim.guild.id,),
+        )
     post_cog = sim.bot.get_cog("MinisterPost")
-    await post_cog.refresh_day_post("Research Day")
-    stored = sim.env.backend.get_message(sim.channel.id, post_cog.reference("Research Day"))
+    await post_cog.refresh_day_post(sim.guild.id, "Research Day")
+    stored = sim.env.backend.get_message(sim.channel.id, post_cog.reference(sim.guild.id, "Research Day"))
     post = simcord.results.to_discord_message(sim.env, stored)
     assert not post.content
     assert [f.name for f in post.embeds[0].fields] == list(BLOCK_TITLES)
@@ -726,19 +741,24 @@ async def _identity_post(sim, monkeypatch):
         await interaction.response.send_message("Registered.", ephemeral=True)
 
     async def signup_clicked(view, interaction):
-        await mp.IdentityFlow(view.cog.bot, view.cog.svs_conn, view.cog.users_conn, next_step).start(interaction)
+        await mp.IdentityFlow(view.cog.bot, view.cog.svs_conn, view.cog.users_conn, sim.guild.id, next_step).start(interaction)
 
     monkeypatch.setattr(mp.DayPostView, "signup_clicked", signup_clicked)
     with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
-        db.execute("REPLACE INTO reference VALUES ('Research Day channel', ?)", (sim.channel.id,))
-        db.execute("REPLACE INTO reference VALUES ('minister guild id', ?)", (sim.guild.id,))
-        db.execute("REPLACE INTO minister_settings VALUES ('mode', 'fcfs')")
+        db.execute(
+            "REPLACE INTO reference (guild_id, context, context_id) VALUES (?, 'Research Day channel', ?)",
+            (sim.guild.id, sim.channel.id),
+        )
+        db.execute(
+            "REPLACE INTO minister_settings (guild_id, key, value) VALUES (?, 'mode', 'fcfs')",
+            (sim.guild.id,),
+        )
     with closing(sqlite3.connect("db/users.sqlite")) as db, db:
         db.execute("INSERT INTO users (fid, nickname, furnace_lv, kid, alliance) VALUES (10004, 'Player 10004', 0, 1, '1')")
     post_cog = sim.bot.get_cog("MinisterPost")
-    await post_cog.refresh_day_post("Research Day")
+    await post_cog.refresh_day_post(sim.guild.id, "Research Day")
     sim.bot.add_view(mp.DayPostView(post_cog, "Research Day", "fcfs", False))
-    stored = sim.env.backend.get_message(sim.channel.id, post_cog.reference("Research Day"))
+    stored = sim.env.backend.get_message(sim.channel.id, post_cog.reference(sim.guild.id, "Research Day"))
     return simcord.results.to_discord_message(sim.env, stored), reached
 
 
@@ -789,7 +809,7 @@ async def test_minister_fields_view_renders_and_opens_pickers(sim):
     async def back(interaction):
         await interaction.response.edit_message(content=None, embed=None, view=None)
 
-    view = FieldsView(cog, "Research Day", back)
+    view = FieldsView(cog, sim.guild.id, "Research Day", back)
     message = await sim.bot.get_channel(sim.channel.id).send(embed=view.build_embed(), view=view)
     await sim.env.settle()
     shown = sim.current(message)
@@ -815,18 +835,26 @@ async def _leaders_panel(sim):
     role = sim.guild.create_role("Leaders")
     sim.users["leader"] = sim.guild.add_member(sim.env.create_user("leader"), roles=[role])
     with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
-        db.execute("REPLACE INTO reference VALUES ('minister guild id', ?)", (sim.guild.id,))
-        db.execute("REPLACE INTO minister_settings VALUES ('mode', 'apply')")
-        db.execute("REPLACE INTO minister_settings VALUES ('cycle_started_at', '2026-01-01T00:00:00+00:00')")
-        db.execute("REPLACE INTO minister_settings VALUES ('leaders_channel', ?)", (str(sim.channel.id),))
-        db.execute("REPLACE INTO minister_settings VALUES ('leader_role', ?)", (str(role.id),))
-        db.execute("""INSERT INTO minister_applications (fid, appointment_type, window_from, window_until, field_values,
-                      submitted_at, source, draft_time) VALUES (10001, 'Research Day', 13, 20,
-                      '{"Research speedups": 1500}', '2026-11-15T12:00:00', 'button', '14:15')""")
+        db.execute("REPLACE INTO minister_settings (guild_id, key, value) VALUES (?, 'mode', 'apply')", (sim.guild.id,))
+        db.execute(
+            "REPLACE INTO minister_settings (guild_id, key, value) VALUES (?, 'cycle_started_at', '2026-01-01T00:00:00+00:00')",
+            (sim.guild.id,),
+        )
+        db.execute(
+            "REPLACE INTO minister_settings (guild_id, key, value) VALUES (?, 'leaders_channel', ?)",
+            (sim.guild.id, str(sim.channel.id)),
+        )
+        db.execute(
+            "REPLACE INTO minister_settings (guild_id, key, value) VALUES (?, 'leader_role', ?)",
+            (sim.guild.id, str(role.id)),
+        )
+        db.execute("""INSERT INTO minister_applications (guild_id, fid, appointment_type, window_from, window_until,
+                      field_values, submitted_at, source, draft_time) VALUES (?, 10001, 'Research Day', 13, 20,
+                      '{"Research speedups": 1500}', '2026-11-15T12:00:00', 'button', '14:15')""", (sim.guild.id,))
         db.execute("INSERT INTO minister_players (fid, alliance_tag) VALUES (10001, 'SiR')")
     leaders = sim.bot.get_cog("MinisterLeaders")
-    assert await leaders.refresh_panel()
-    stored = sim.env.backend.get_message(sim.channel.id, sim.bot.get_cog("MinisterPost").reference("leaders panel"))
+    assert await leaders.refresh_panel(sim.guild.id)
+    stored = sim.env.backend.get_message(sim.channel.id, sim.bot.get_cog("MinisterPost").reference(sim.guild.id, "leaders panel"))
     return simcord.results.to_discord_message(sim.env, stored)
 
 
@@ -916,9 +944,12 @@ async def test_minister_leaders_edit_slots_adds_a_player_by_id(sim):
 async def test_minister_leaders_start_new_cycle_archives_and_clears(sim):
     panel = await _leaders_panel(sim)
     with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
-        db.execute("REPLACE INTO reference VALUES ('minister log channel', ?)", (sim.channel.id,))
-        db.execute("INSERT INTO appointments (fid, appointment_type, time, alliance, alliance_tag, source) "
-                   "VALUES (10001, 'Research Day', '14:15', 0, 'SiR', 'apply')")
+        db.execute(
+            "REPLACE INTO reference (guild_id, context, context_id) VALUES (?, 'minister log channel', ?)",
+            (sim.guild.id, sim.channel.id),
+        )
+        db.execute("INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance, alliance_tag, source) "
+                   "VALUES (?, 10001, 'Research Day', '14:15', 0, 'SiR', 'apply')", (sim.guild.id,))
     refused = await sim.click(panel, "Start New Cycle", user="leader")
     assert _sim_click_ok(refused) and "Global Admins and Server Admins" in _description(refused.screen[0])
     asked = await sim.click(panel, "Start New Cycle", user="owner")
@@ -1007,11 +1038,15 @@ async def test_minister_sheet_buttons_on_the_public_panel(sim):
     import json
     from cogs.minister_sheet import SHEET_REMOVED
     with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
-        db.execute("REPLACE INTO minister_settings VALUES ('sheet_url', ?)",
-                   ("https://docs.google.com/spreadsheets/d/AbC/edit",))
-        db.execute("REPLACE INTO minister_settings VALUES ('sheet_mapping', ?)",
-                   (json.dumps({"id": "Player ID", "day": "Day", "from": "From", "until": "Until",
-                                "timestamp": "Timestamp"}),))
+        db.execute(
+            "REPLACE INTO minister_settings (guild_id, key, value) VALUES (?, 'sheet_url', ?)",
+            (sim.guild.id, "https://docs.google.com/spreadsheets/d/AbC/edit"),
+        )
+        db.execute(
+            "REPLACE INTO minister_settings (guild_id, key, value) VALUES (?, 'sheet_mapping', ?)",
+            (sim.guild.id, json.dumps({"id": "Player ID", "day": "Day", "from": "From", "until": "Until",
+                                       "timestamp": "Timestamp"})),
+        )
     panel = await _leaders_panel(sim)
     sim.bot.get_cog("MinisterSheet").session_factory = _SheetSession
     assert labels(panel)[-3:] == ["Sheet Settings", "Import Now", "Sheet Problems"]
@@ -1042,9 +1077,12 @@ async def test_minister_sheet_buttons_on_the_public_panel(sim):
 
 async def test_minister_event_archive_saves_then_clears(sim):
     with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
-        db.execute("REPLACE INTO reference VALUES ('minister log channel', ?)", (sim.channel.id,))
-        db.execute("INSERT INTO appointments (fid, appointment_type, time, alliance, alliance_tag, source) "
-                   "VALUES (10001, 'Research Day', '14:15', 0, 'SiR', 'button')")
+        db.execute(
+            "REPLACE INTO reference (guild_id, context, context_id) VALUES (?, 'minister log channel', ?)",
+            (sim.guild.id, sim.channel.id),
+        )
+        db.execute("INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance, alliance_tag, source) "
+                   "VALUES (?, 10001, 'Research Day', '14:15', 0, 'SiR', 'button')", (sim.guild.id,))
     archive = await sim.walk("Minister Scheduling", "Event Archive")
     shown = await sim.click(archive, "Save Current Schedule")
     saved = await sim.submit_modal(shown, {"Archive Name": "SvS Sim"})
@@ -1056,3 +1094,38 @@ async def test_minister_event_archive_saves_then_clears(sim):
     assert not cleared.raised and not cleared.logged, (cleared.raised, cleared.logged)
     with closing(sqlite3.connect("db/svs.sqlite")) as db:
         assert db.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
+
+
+async def test_roster_sync_reads_the_alliance_in_one_request(sim, fake_api):
+    hub = await _set_up(sim, await _player_sync(sim), fake_api)
+    with closing(sqlite3.connect("db/alliance.sqlite")) as db, db:
+        db.execute("UPDATE alliance_list SET kid = 1 WHERE alliance_id = ?", (ALLIANCE_ID,))
+    roster = await sim.click(sim.current(hub), "Roster")
+    assert not roster.problems() and title(roster.screen[0]).endswith("Roster")
+    screen = roster.screen[0]
+    shown = await sim.click(sim.current(screen), "Roster Paths")
+    saved = await sim.submit_modal(shown, {"Roster path ({kingdom} and {tag})": "/v1/alliances/{kingdom}/{tag}",
+                                           "Member list path": "members", "Player ID path (inside each member)": "id"})
+    assert not saved.problems(), saved.problems()
+    shown = await sim.select(sim.current(screen), "Choose a member field to edit", "Name")
+    saved = await sim.submit_modal(shown, {"Name path (leave empty to skip)": "nick_name"})
+    assert not saved.problems(), saved.problems()
+    shown = await sim.select(sim.current(screen), "Choose an alliance to set its tag", "Test Alliance")
+    saved = await sim.submit_modal(shown, {"Alliance tag, as shown in the game": "TA"})
+    assert not saved.problems(), saved.problems()
+    text = _description(sim.current(screen))
+    assert "**Setup:** Ready" in text and "**Test Alliance:** `TA` in State 1" in text
+    back = await sim.click(sim.current(screen), "Back")
+    assert "**Roster:** On for 1 alliance" in _description(back.screen[0])
+
+    from cogs import alliance_api_sync as sync
+    sync.set_sync_channel(ALLIANCE_ID, sim.channel.id)
+    picker = await sim.click(sim.current(hub), "Sync Alliance")
+    await sim.select(picker.screen[0], "Pick an alliance to sync now", "Test Alliance")
+    post = await _wait_for_sync_results(sim, "Player Sync: Test Alliance")
+    assert post is not None, "the sync didn't finish within 30 seconds"
+    assert _description(post).startswith("Checked `3` of 3 members.")
+    assert ROSTER_HITS == ["/v1/alliances/1/TA"]
+    with closing(sqlite3.connect("db/users.sqlite")) as db:
+        names = dict(db.execute("SELECT fid, nickname FROM users").fetchall())
+    assert names[10001] == "Roster001" and names[10002] == "Roster002" and names[10003] == "Synced003"

@@ -127,6 +127,13 @@ def test_extract(path, expected):
     assert sync.extract(PAYLOAD, path) == expected
 
 
+def test_extract_picks_the_matching_list_entry():
+    payload = {"troops": [{"type": "infantry", "tier": 11}, {"type": "lancer", "tier": 10}, "junk", {"id": 7, "tier": 3}]}
+    assert sync.extract(payload, "troops.type=lancer.tier") == 10
+    assert sync.extract(payload, "troops.id=7.tier") == 3
+    assert sync.extract(payload, "troops.type=marksman.tier") is None
+
+
 def test_extract_from_top_level_list():
     assert sync.extract([{"name": "A"}], "0.name") == "A"
 
@@ -232,6 +239,14 @@ def test_fetch_429_carries_retry_after():
 
     result = _serve(handler, lambda session, profile: sync.fetch_player(session, profile, "k", 1))
     assert result.status == 429 and result.retry_after == 7.0 and result.payload is None
+
+
+def test_fetch_202_carries_retry_after():
+    async def handler(request):
+        return web.json_response({"pending": True}, status=202, headers={"Retry-After": "5"})
+
+    result = _serve(handler, lambda session, profile: sync.fetch_player(session, profile, "k", 1))
+    assert result.status == 202 and result.retry_after == 5.0 and result.payload is None
 
 
 def test_fetch_404_has_no_payload():
@@ -487,6 +502,30 @@ def test_writes_changes_and_history(run_dbs):
     assert sync.Change("level", 1, "Alpha", 40, 45) in result.changes["10"]
 
 
+TROOP_PROFILE = normalise({**PROFILE, "fields": {**PROFILE["fields"],
+                                                 "infantry_tier": "troops.infantry.tier",
+                                                 "marksman_tier": "troops.marksman.tier"}})
+
+
+def _troops(fid):
+    with closing(sqlite3.connect("db/users.sqlite")) as conn:
+        return conn.execute(f"SELECT {', '.join(sync.TROOP_COLUMNS)} FROM users WHERE fid = ?", (fid,)).fetchone()
+
+
+def test_troop_tiers_are_stored(run_dbs):
+    troops = {"infantry": {"tier": 12, "truegold_level": 4}, "marksman": {"tier": "10"}}
+    fetch, _ = _fetcher({1: _ok(troops=troops), 2: _ok(), 3: _ok()})
+    result = _run(fetch, profile=TROOP_PROFILE)
+    assert _troops(1) == (12, None, 10) and _troops(2) == (None,) * 3
+    assert result.changes == {}
+
+
+@pytest.mark.parametrize("raw, expected", [(11, 11), ("4", 4), (0, 0), (4.0, 4), (4.5, None), (-1, None),
+                                           (100, None), ("T11", None), (True, None), (None, None)])
+def test_troop_numbers_are_small_whole_numbers(raw, expected):
+    assert sync.convert("infantry_tier", raw) == expected
+
+
 def test_unmapped_and_missing_fields_are_left_alone(run_dbs):
     profile = normalise({**PROFILE, "fields": {"name": "name"}})
     fetch, _ = _fetcher({1: _ok(level=99), 2: _ok(), 3: _ok()})
@@ -504,6 +543,38 @@ def test_one_alliance_only(run_dbs):
     fetch, calls = _fetcher({3: _ok(name="C")})
     _run(fetch, alliance_id=20)
     assert calls == [3]
+
+
+def test_player_still_being_looked_up_is_asked_again_at_the_end(run_dbs):
+    fetch, calls = _fetcher({1: [FetchResult(202, retry_after=5.0), _ok(name="Alpha2")], 2: _ok(), 3: _ok()})
+    clock = Clock()
+    result = _run(fetch, clock)
+    assert calls == [1, 2, 3, 1] and 5.0 in clock.slept
+    assert result.checked == 3 and result.pending == [] and result.no_data == {}
+    assert _user(1)["nickname"] == "Alpha2"
+
+
+def test_player_still_pending_after_the_retry_stays_unsynced(run_dbs):
+    fetch, calls = _fetcher({1: FetchResult(202), 2: _ok(), 3: _ok()})
+    result = _run(fetch)
+    assert calls == [1, 2, 3, 1] and result.checked == 2 and result.no_data == {}
+    assert result.pending == [(1, "10")]
+    with closing(sqlite3.connect("db/users.sqlite")) as conn:
+        assert conn.execute("SELECT api_synced_at FROM users WHERE fid = 1").fetchone()[0] is None
+
+
+def test_pending_wait_is_capped(run_dbs):
+    fetch, _ = _fetcher({1: [FetchResult(202, retry_after=900.0), _ok()], 2: _ok(), 3: _ok()})
+    clock = Clock()
+    _run(fetch, clock)
+    assert max(clock.slept) == sync.PENDING_MAX_WAIT
+
+
+def test_stopped_run_does_not_retry_pending_players(run_dbs):
+    sync.save_setting("budget", {"date": "2026-10-10", "used": PROFILE["per_day"] - 1})
+    fetch, calls = _fetcher({1: FetchResult(202), 2: _ok(), 3: _ok()})
+    result = _run(fetch)
+    assert calls == [1] and result.stopped == sync.BUDGET_USED
 
 
 def test_404_marks_member_checked_without_changes(run_dbs):
@@ -1322,6 +1393,20 @@ def test_rapid_lookups_are_spaced_by_the_per_minute_limit(lookup_dbs, monkeypatc
     assert len(calls) == 3 and clock.slept == [60 / PROFILE["per_minute"]] * 2
 
 
+def test_lookup_of_a_player_still_being_looked_up_is_pending_not_failed(lookup_dbs, monkeypatch, caplog):
+    _answering(monkeypatch, FetchResult(202, retry_after=5.0))
+    with caplog.at_level("WARNING", logger="alliance"):
+        lookup = asyncio.run(sync.lookup_player(None, 1))
+    assert lookup == sync.Lookup(reason=sync.PENDING) and not lookup.failed and not caplog.records
+
+
+def test_new_member_still_being_looked_up_falls_back_without_failing_the_batch(lookup_dbs, monkeypatch):
+    bot, calls = _lookup_bot(monkeypatch, FetchResult(202))
+    batch = sync.LookupBatch("failed")
+    member = asyncio.run(sync.look_up_new_member(bot, 9, 10, level=30, probe=False, batch=batch))
+    assert (member.nickname, member.from_api) == ("Player 9", False) and not batch.failed
+
+
 def test_lookup_failures_count_errors_but_not_404s(lookup_dbs, monkeypatch):
     _answering(monkeypatch, FetchResult(404))
     assert not asyncio.run(sync.lookup_player(None, 1)).failed
@@ -1334,6 +1419,15 @@ def _insert_new(fid, member):
         conn.execute("INSERT INTO users (fid, nickname, furnace_lv, kid, alliance) VALUES (?, ?, ?, ?, '10')",
                      (fid, member.nickname, member.furnace_lv, member.kid))
         conn.commit()
+
+
+def test_store_new_member_writes_troops(lookup_dbs, monkeypatch):
+    sync.save_setting("profile", TROOP_PROFILE)
+    bot, _ = _lookup_bot(monkeypatch, _ok(name="Delta", troops={"infantry": {"tier": 11}}))
+    member = asyncio.run(sync.look_up_new_member(bot, 9, 10, probe=False))
+    _insert_new(9, member)
+    asyncio.run(sync.store_new_member(member, 9))
+    assert _troops(9) == (11, None, None)
 
 
 def test_store_new_member_writes_power_picture_and_sync_time_without_history(lookup_dbs, monkeypatch):
@@ -1544,3 +1638,147 @@ def test_first_value_reads_set_to_and_changed_value_keeps_arrow():
     assert entry("power", None, 12345678) == "**Frosty** `10001`  set to 12,345,678"
     assert entry("state", None, 172) == "**Frosty** `10001`  set to 172"
     assert entry("power", 5, 12345678) == f"**Frosty** `10001`  5 {sync.theme.forwardIcon} 12,345,678"
+
+
+# --- Rosters: one request per alliance, members it misses looked up one by one ------------
+
+ROSTER_PROFILE = normalise({**PROFILE, "roster_path": "/a/{kingdom}/{tag}?include=roster", "roster_list": "members",
+                            "roster_id": "id", "roster_fields": {"name": "name", "level": "level", "kingdom": "kid",
+                                                                 "power": "power"}})
+
+
+def _roster(*members):
+    return FetchResult(200, {"members": list(members)})
+
+
+def _roster_fetcher(answers):
+    calls = []
+
+    async def fetch(kid, tag):
+        calls.append((kid, tag))
+        return answers[tag]
+    return fetch, calls
+
+
+def _tagged(alliance_id, tag, kid=172):
+    _alliance(alliance_id, kid=kid)
+    sync.save_tag(alliance_id, tag)
+
+
+def test_roster_covers_members_and_the_rest_are_looked_up_one_by_one(run_dbs):
+    _tagged(10, "WLF")
+    fetch, calls = _fetcher({2: _ok(name="Bravo2"), 3: _ok()})
+    roster, roster_calls = _roster_fetcher({"WLF": _roster({"id": 1, "name": "Alpha2", "level": 45, "kid": 172,
+                                                            "power": 1500}, {"id": "99", "name": "Stranger"})})
+    result = _run(fetch, profile=ROSTER_PROFILE, fetch_roster=roster)
+    assert roster_calls == [(172, "WLF")] and calls == [2, 3]
+    assert result.requests == 3 and result.checked == 3 and result.roster_missed == []
+    assert _user(1)["nickname"] == "Alpha2" and _user(1)["power"] == 1500 and _user(2)["nickname"] == "Bravo2"
+    with closing(sqlite3.connect("db/users.sqlite")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM users WHERE api_synced_at IS NULL").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("answer", [FetchResult(404), FetchResult(202), _roster({"id": 77})])
+def test_roster_that_lists_nobody_falls_back_to_one_by_one(run_dbs, answer):
+    _tagged(10, "WLF")
+    fetch, calls = _fetcher({1: _ok(), 2: _ok(), 3: _ok()})
+    roster, _ = _roster_fetcher({"WLF": answer})
+    result = _run(fetch, profile=ROSTER_PROFILE, fetch_roster=roster)
+    assert calls == [1, 2, 3] and result.roster_missed == ["10"]
+
+
+def test_alliance_without_a_tag_or_kingdom_skips_the_roster(run_dbs):
+    _alliance(10, kid=None)
+    sync.save_tag(10, "WLF")
+    fetch, calls = _fetcher({1: _ok(), 2: _ok(), 3: _ok()})
+    roster, roster_calls = _roster_fetcher({})
+    _run(fetch, profile=ROSTER_PROFILE, fetch_roster=roster)
+    assert roster_calls == [] and calls == [1, 2, 3]
+
+
+def test_roster_key_problem_stops_the_run(run_dbs):
+    _tagged(10, "WLF")
+    fetch, calls = _fetcher({})
+    roster, _ = _roster_fetcher({"WLF": FetchResult(401)})
+    result = _run(fetch, profile=ROSTER_PROFILE, fetch_roster=roster)
+    assert calls == [] and result.error == sync.KEY_REJECTED
+
+
+def test_spent_budget_stops_before_the_roster(run_dbs):
+    _tagged(10, "WLF")
+    sync.save_setting("budget", {"date": "2026-10-10", "used": PROFILE["per_day"]})
+    fetch, calls = _fetcher({})
+    roster, roster_calls = _roster_fetcher({"WLF": _roster({"id": 1})})
+    result = _run(fetch, profile=ROSTER_PROFILE, fetch_roster=roster)
+    assert roster_calls == [] and calls == [] and result.stopped == sync.BUDGET_USED
+
+
+def test_roster_kingdom_change_is_a_transfer(run_dbs):
+    _tagged(10, "WLF")
+    fetch, _ = _fetcher({2: _ok(), 3: _ok()})
+    roster, _ = _roster_fetcher({"WLF": _roster({"id": 1, "kid": 456})})
+    result = _run(fetch, profile=ROSTER_PROFILE, fetch_roster=roster)
+    assert result.transfers == [sync.Transfer("10", 1, "Alpha", 456, old_kid=172)]
+
+
+def test_read_roster_skips_members_without_a_usable_id():
+    payload = {"members": [{"id": 5, "name": "A"}, {"id": " 6 ", "name": "B"}, {"id": True}, {"id": "x"}, {}]}
+    assert sync.read_roster(payload, ROSTER_PROFILE) == {5: {"nickname": "A"}, 6: {"nickname": "B"}}
+    assert sync.read_roster({"members": "nope"}, ROSTER_PROFILE) == {}
+
+
+def test_roster_url_fills_kingdom_and_tag():
+    assert sync.roster_url(ROSTER_PROFILE, 259, " S&R ") == "https://api.example.com/a/259/S%26R?include=roster"
+
+
+def test_roster_path_needs_a_tag_placeholder():
+    assert "Put {tag} in the roster path" in " ".join(sync.problems(normalise({**ROSTER_PROFILE, "roster_path": "/a"})))
+    assert sync.problems(ROSTER_PROFILE) == []
+
+
+def test_roster_is_ready_only_with_every_path():
+    assert sync.roster_ready(ROSTER_PROFILE)
+    assert sync.missing_for_roster(normalise({**ROSTER_PROFILE, "roster_id": ""})) == ["the player ID path"]
+    assert not sync.roster_ready(PROFILE)
+
+
+WEEK_NOW = datetime(2026, 12, 6, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("troops, full_pass, expected", [
+    (False, None, True),
+    (True, None, False),
+    (True, WEEK_NOW - timedelta(days=6), True),
+    (True, WEEK_NOW - timedelta(days=7), False),
+])
+def test_troop_tiers_get_a_weekly_one_by_one_sync(troops, full_pass, expected):
+    profile = normalise({**ROSTER_PROFILE, "fields": {**ROSTER_PROFILE["fields"],
+                                                      "infantry_tier": "troops.infantry.tier" if troops else ""}})
+    assert sync.reads_rosters(profile, full_pass, WEEK_NOW) is expected
+    assert sync.reads_rosters(PROFILE, None, WEEK_NOW) is False
+
+
+def test_tags_are_saved_trimmed_and_cleared_when_empty(dbs):
+    sync.save_tag(10, " WLF ")
+    sync.save_tag(20, "BRS")
+    sync.save_tag(20, "")
+    assert sync.load_setting("tags") == {"10": "WLF"}
+
+
+def test_sync_log_explains_a_missed_roster():
+    reporter, found = _reporter({"10": 555})
+    asyncio.run(reporter.start({"10": 2}))
+    asyncio.run(reporter.finish(sync.RunResult(checked=2, roster_missed=["10"])))
+    assert sync.ROSTER_MISSED in found[555].sent[0].text
+
+
+def test_handler_reads_rosters_and_runs_a_weekly_one_by_one_sync_for_troop_tiers(dbs, monkeypatch):
+    seen = _capture_run(monkeypatch)
+    sync.save_setting("profile", ROSTER_PROFILE)
+    asyncio.run(_cog(FakeQueue()).handle_api_sync({"id": 7, "details": {"alliance_id": None}}))
+    assert seen["fetch_roster"] is not None and sync.load_setting("full_pass") is None
+    sync.save_setting("profile", {**ROSTER_PROFILE, "fields": {**ROSTER_PROFILE["fields"], "infantry_tier": "t"}})
+    asyncio.run(_cog(FakeQueue()).handle_api_sync({"id": 8, "details": {"alliance_id": None}}))
+    assert seen["fetch_roster"] is None and sync.load_setting("full_pass") is not None
+    asyncio.run(_cog(FakeQueue()).handle_api_sync({"id": 9, "details": {"alliance_id": None}}))
+    assert seen["fetch_roster"] is not None

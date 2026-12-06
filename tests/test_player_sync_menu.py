@@ -36,8 +36,8 @@ def _rows(view):
 def test_hub_rows_are_even(dbs):
     view, _ = _build()
     assert _rows(view) == [
-        ["Auto Sync: Off", "Sync Now", "Sync Alliance", "Interval"],
-        ["Connection", "API Key", "Fields", "Limits", "Channels"],
+        ["Auto Sync: Off", "Sync Now", "Sync Alliance", "Interval", "Channels"],
+        ["Connection", "API Key", "Fields", "Roster", "Limits"],
         ["Test", "Import", "Export", "Back"],
     ]
 
@@ -98,6 +98,26 @@ def test_test_report_groups_power_digits():
     assert "Power: `9695312` → 9,695,312" in menu.test_report(answer, PROFILE)
 
 
+def test_test_report_reads_troops():
+    profile = {**PROFILE, "fields": {**PROFILE["fields"], "infantry_tier": "troops.infantry.tier"}}
+    answer = FetchResult(200, {"player": {"name": "Alpha"}, "troops": {"infantry": {"tier": 11}}})
+    text = menu.test_report(answer, profile)
+    assert "Infantry tier: `11` → 11" in text and "Marksman tier: skipped" in text
+
+
+@pytest.mark.parametrize("field", list(menu.FIELD_LABELS))
+def test_every_field_path_modal_fits_discord_limits(field):
+    async def build():
+        return menu.FieldPathModal(_cog(), 1, field, "").path.to_component_dict()
+    component = asyncio.run(build())
+    assert len(component["label"]) <= 45 and len(component["placeholder"]) <= 100
+
+
+def test_hub_names_troop_fields_once():
+    profile = normalise({**PROFILE, "fields": {"name": "n", "infantry_tier": "a", "marksman_tier": "b"}})
+    assert menu._fields_text(profile) == "Name and Troops"
+
+
 def test_connection_modal_names_the_id_placeholder():
     async def build():
         return menu.ConnectionModal(_cog(), 1, PROFILE).player_path.to_component_dict()
@@ -107,6 +127,7 @@ def test_connection_modal_names_the_id_placeholder():
 
 @pytest.mark.parametrize("answer, fragment", [
     (FetchResult(0), "didn't answer"),
+    (FetchResult(202), "still looking up this player"),
     (FetchResult(401), "key"),
     (FetchResult(404), "doesn't know this player"),
     (FetchResult(200), "not with player data"),
@@ -337,7 +358,8 @@ def test_export_reply_has_a_title_and_no_key(dbs):
 def test_hub_guide_lines_follow_the_button_order(dbs):
     _, embed = _build()
     text = embed.description[embed.description.rindex(theme.lowerDivider):]
-    order = ["**Interval**", "**Connection**", "**API Key**", "**Fields**", "**Limits**", "**Channels**", "**Test**"]
+    order = ["**Interval**", "**Channels**", "**Connection**", "**API Key**", "**Fields**", "**Roster**",
+             "**Limits**", "**Test**"]
     assert [text.index(name) for name in order] == sorted(text.index(name) for name in order)
 
 
@@ -501,3 +523,72 @@ def test_hub_edit_name_renames_off_the_event_loop(dbs, monkeypatch):
         await modal.on_submit(types.SimpleNamespace(response=types.SimpleNamespace(edit_message=edit_message)))
     asyncio.run(run())
     assert renamed == [(10, "New", False)]
+
+
+# --- Roster: one request per alliance -------------------------------------------------------
+
+ROSTER = normalise({**PROFILE, "roster_path": "/a/{kingdom}/{tag}", "roster_list": "members", "roster_id": "id",
+                    "roster_fields": {"name": "nick_name"}})
+
+
+def _roster_view(alliances_list=()):
+    async def build():
+        view = menu.RosterView(_cog(), 1)
+        return view, await view.build_embed()
+    return asyncio.run(build())
+
+
+def test_hub_roster_status(dbs):
+    assert "**Roster:** Off" in _build()[1].description
+    sync.save_setting("profile", ROSTER)
+    assert "**Roster:** Ready, add an alliance tag to use it" in _build()[1].description
+    sync.save_tag(10, "WLF")
+    assert "**Roster:** On for 1 alliance" in _build()[1].description
+
+
+def test_roster_view_lists_paths_and_tags(alliances):
+    sync.save_setting("profile", ROSTER)
+    sync.save_tag(10, "WLF")
+    view, embed = _roster_view()
+    assert [item.label for item in view.children if item.row == 2] == ["Roster Paths", "Back"]
+    assert "**Setup:** Ready" in embed.description and "**Name:** `nick_name`" in embed.description
+    assert "**Wolves:** `WLF`, but needs its state set" in embed.description
+    assert "**Bears:** no tag" in embed.description and "troop tiers" not in embed.description
+
+
+def test_roster_view_explains_the_weekly_troop_sync(alliances):
+    sync.save_setting("profile", {**ROSTER, "fields": {**ROSTER["fields"], "infantry_tier": "t"}})
+    assert menu.TROOPS_NOTE in _roster_view()[1].description
+
+
+def test_roster_path_modal_saves_and_checks_the_tag_placeholder(dbs):
+    make = lambda: menu.RosterPathModal(_cog(), 1, sync.load_setting("profile"))
+    error, _ = _apply(make, roster_path="/a/{kingdom}", roster_list="members", roster_id="id")
+    assert "Put {tag} in the roster path" in error
+    error, done = _apply(make, roster_path="/a/{kingdom}/{tag}", roster_list="members", roster_id="id")
+    assert error is None and sync.load_setting("profile")["roster_list"] == "members"
+
+
+def test_tag_modal_saves_and_clears(dbs):
+    make = lambda: menu.TagModal(_cog(), 1, "10", "Wolves", None)
+    assert _apply(make, tag=" WLF ")[1][1] == "Tag for Wolves saved."
+    assert sync.load_setting("tags") == {"10": "WLF"}
+    assert _apply(make, tag="")[1][1] == "Wolves has no tag now."
+    assert sync.load_setting("tags") == {}
+
+
+def test_roster_field_modal_saves_into_the_roster_paths(dbs):
+    make = lambda: menu.FieldPathModal(_cog(), 1, "power", "", "roster_fields")
+    _apply(make, path="power")
+    profile = sync.load_setting("profile")
+    assert profile["roster_fields"]["power"] == "power" and profile["fields"]["power"] == ""
+
+
+def test_roster_modals_fit_discord_limits(dbs):
+    async def build():
+        modals = [menu.RosterPathModal(_cog(), 1, ROSTER), menu.TagModal(_cog(), 1, "10", "W" * 80, None)]
+        modals += [menu.FieldPathModal(_cog(), 1, field, "", "roster_fields") for field in sync.ROSTER_FIELDS]
+        return [(m.title, [c.to_component_dict() for c in m.children]) for m in modals]
+    for title, components in asyncio.run(build()):
+        assert len(title) <= 45
+        assert all(len(c["label"]) <= 45 and len(c.get("placeholder") or "") <= 100 for c in components)
