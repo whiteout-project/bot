@@ -9,7 +9,9 @@ import pytest
 
 import cogs.minister_post as mp
 from cogs.minister_schedule import time_slots
-from cogs.minister_signup import book_slot, ensure_signup_schema, free_slot, member_alliance, set_setting, upsert_player
+from cogs.minister_signup import scope_minister_tables, book_slot, ensure_signup_schema, free_slot, member_alliance, set_setting, upsert_player
+
+GUILD = 1
 
 DAY = "Research Day"
 
@@ -17,11 +19,15 @@ DAY = "Research Day"
 def _create_svs(db):
     db.execute("""CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT,
         alliance INTEGER, PRIMARY KEY (fid, appointment_type))""")
-    db.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS reference (context TEXT PRIMARY KEY, context_id INTEGER)")
     db.execute("""CREATE TABLE minister_archive_appointments (archive_id INTEGER, fid INTEGER,
         appointment_type TEXT, time TEXT)""")
+    db.execute("INSERT INTO reference VALUES ('minister guild id', ?)", (GUILD,))
     db.execute("INSERT INTO reference VALUES ('slot_mode', 1)")
+    scope_minister_tables(db)
     ensure_signup_schema(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS minister_archives (archive_id INTEGER PRIMARY KEY,
+        guild_id INTEGER NOT NULL, archive_name TEXT)""")
 
 
 @pytest.fixture
@@ -43,32 +49,32 @@ def alliance_of(conn, fid):
 
 
 def test_second_booking_of_same_time_is_refused(conn):
-    assert book_slot(conn, 1, DAY, "14:15", "LOL", 0, "button")
-    assert not book_slot(conn, 2, DAY, "14:15", "SIR", 0, "button")
+    assert book_slot(conn, GUILD, 1, DAY, "14:15", "LOL", 0, "button")
+    assert not book_slot(conn, GUILD, 2, DAY, "14:15", "SIR", 0, "button")
     assert slot_owner(conn, DAY, "14:15") == 1
 
 
 def test_rebook_moves_slot(conn):
-    book_slot(conn, 1, DAY, "14:15", "LOL", 0, "button")
-    assert book_slot(conn, 1, DAY, "15:45", "LOL", 0, "button")
+    book_slot(conn, GUILD, 1, DAY, "14:15", "LOL", 0, "button")
+    assert book_slot(conn, GUILD, 1, DAY, "15:45", "LOL", 0, "button")
     assert slot_owner(conn, DAY, "14:15") is None
     assert slot_owner(conn, DAY, "15:45") == 1
 
 
 def test_cancel(conn):
-    book_slot(conn, 1, DAY, "14:15", "LOL", 0, "button")
-    assert free_slot(conn, 1, DAY)
+    book_slot(conn, GUILD, 1, DAY, "14:15", "LOL", 0, "button")
+    assert free_slot(conn, GUILD, 1, DAY)
     assert slot_owner(conn, DAY, "14:15") is None
-    assert not free_slot(conn, 1, DAY)
+    assert not free_slot(conn, GUILD, 1, DAY)
 
 
 def test_signup_list_player_stores_alliance_zero(conn):
-    book_slot(conn, 9, DAY, "01:15", "RAW", 0, "button")
+    book_slot(conn, GUILD, 9, DAY, "01:15", "RAW", 0, "button")
     assert alliance_of(conn, 9) == 0
 
 
 def test_booking_keeps_tag_and_source(conn):
-    book_slot(conn, 1, DAY, "14:15", "LOL", 5, "button")
+    book_slot(conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
     assert conn.execute("SELECT alliance, alliance_tag, source FROM appointments").fetchone() == (5, "LOL", "button")
 
 
@@ -101,8 +107,8 @@ class FakeResponse:
 
 def fake_interaction(user_id=3, private=True):
     message = SimpleNamespace(flags=SimpleNamespace(ephemeral=private))
-    return SimpleNamespace(user=SimpleNamespace(id=user_id, display_name="Tester"), message=message,
-                           response=FakeResponse())
+    return SimpleNamespace(user=SimpleNamespace(id=user_id, display_name="Tester"), guild=SimpleNamespace(id=GUILD),
+                           message=message, response=FakeResponse())
 
 
 def _make_dbs(tmp_path):
@@ -127,14 +133,14 @@ def cog(tmp_path, monkeypatch):
     monkeypatch.setattr(mp, "utc_now", lambda: datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc))
     logged = []
 
-    async def log_change(action_type, user, **details):
+    async def log_change(guild_id, action_type, user, **details):
         logged.append((action_type, details))
     schedule = SimpleNamespace(log_change=log_change)
     post = mp.MinisterPost(SimpleNamespace(get_cog=lambda name: schedule if name == "MinisterSchedule" else None))
-    set_setting(post.svs_conn, "mode", "fcfs")
+    set_setting(post.svs_conn, GUILD, "mode", "fcfs")
     post.refreshed, post.logged = [], logged
 
-    async def refresh(appointment_type):
+    async def refresh(guild_id, appointment_type):
         post.refreshed.append(appointment_type)
         return True
     post.refresh_day_post = refresh
@@ -156,7 +162,7 @@ def shown_labels(interaction):
 
 
 def close_research_day(cog):
-    set_setting(cog.svs_conn, "closed_days", f'["{DAY}"]')
+    set_setting(cog.svs_conn, GUILD, "closed_days", f'["{DAY}"]')
 
 
 def test_take_confirms_logs_and_refreshes(cog):
@@ -190,7 +196,7 @@ def test_change_logs_reschedule(cog):
 
 
 def test_race_loser_sees_taken_and_fresh_list(cog):
-    book_slot(cog.svs_conn, 2, DAY, "14:15", "SIR", 0, "button")
+    book_slot(cog.svs_conn, GUILD, 2, DAY, "14:15", "SIR", 0, "button")
     interaction = fake_interaction()
     run(cog.take_slot(interaction, DAY, 1, "14:15"))
     assert mp.SLOT_TAKEN in shown_text(interaction)
@@ -209,7 +215,7 @@ def test_take_after_closing_is_refused(cog):
 
 
 def test_cancel_after_closing_is_refused(cog):
-    book_slot(cog.svs_conn, 1, DAY, "14:15", "LOL", 5, "button")
+    book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
     close_research_day(cog)
     interaction = fake_interaction()
     run(cog.cancel_booking(interaction, DAY, 1))
@@ -235,6 +241,9 @@ def test_cancel_frees_the_slot_and_logs_remove(cog):
 
 
 def test_pick_time_preselects_usual_free_slot(cog):
+    cog.svs_conn.execute("CREATE TABLE IF NOT EXISTS minister_archives (archive_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, archive_name TEXT)")
+    cog.svs_conn.executemany("INSERT INTO minister_archives (archive_id, guild_id, archive_name) VALUES (?, ?, 'SvS')",
+                             [(1, GUILD), (2, GUILD), (3, GUILD)])
     cog.svs_conn.executemany("INSERT INTO minister_archive_appointments (archive_id, fid, appointment_type, time) VALUES (?, 1, ?, ?)",
                              [(1, DAY, "14:15"), (2, DAY, "14:15"), (3, DAY, "03:15")])
     interaction = fake_interaction()
@@ -245,8 +254,10 @@ def test_pick_time_preselects_usual_free_slot(cog):
 
 
 def test_pick_time_skips_usual_slot_when_taken(cog):
+    cog.svs_conn.execute("CREATE TABLE IF NOT EXISTS minister_archives (archive_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, archive_name TEXT)")
+    cog.svs_conn.execute("INSERT INTO minister_archives (archive_id, guild_id, archive_name) VALUES (1, ?, 'SvS')", (GUILD,))
     cog.svs_conn.execute("INSERT INTO minister_archive_appointments (archive_id, fid, appointment_type, time) VALUES (1, 1, ?, '14:15')", (DAY,))
-    book_slot(cog.svs_conn, 2, DAY, "14:15", "SIR", 0, "button")
+    book_slot(cog.svs_conn, GUILD, 2, DAY, "14:15", "SIR", 0, "button")
     interaction = fake_interaction()
     run(cog.show_pick_time(interaction, DAY, 1))
     view = interaction.response.shown["view"]
@@ -256,7 +267,7 @@ def test_pick_time_skips_usual_slot_when_taken(cog):
 def test_pick_time_with_every_slot_taken(cog):
     slots = time_slots(1)
     for fid, time in enumerate(slots, start=100):
-        book_slot(cog.svs_conn, fid, DAY, time, "SIR", 0, "button")
+        book_slot(cog.svs_conn, GUILD, fid, DAY, time, "SIR", 0, "button")
     interaction = fake_interaction()
     run(cog.show_pick_time(interaction, DAY, 1))
     assert shown_text(interaction) == mp.NO_FREE_SLOTS.format(day=DAY)
@@ -276,17 +287,17 @@ def test_my_slot_without_booking(cog):
 
 
 def test_my_slot_shows_change_buttons_while_open(cog):
-    book_slot(cog.svs_conn, 1, DAY, "14:15", "LOL", 5, "button")
+    book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
     interaction = fake_interaction(private=False)
     run(cog.show_my_slot(interaction, DAY))
     assert shown_text(interaction) == "You're registered for Research Day at 14:15 UTC"
     assert shown_labels(interaction) == ["Change Time", "Cancel My Slot", "Change Tag"]
 
 
-@pytest.mark.parametrize("make_read_only", [close_research_day, lambda cog: set_setting(cog.svs_conn, "mode", "off")])
+@pytest.mark.parametrize("make_read_only", [close_research_day, lambda cog: set_setting(cog.svs_conn, GUILD, "mode", "off")])
 def test_my_slot_is_read_only_when_closed_or_off(cog, make_read_only):
     upsert_player(cog.svs_conn, 9, discord_id=3)
-    book_slot(cog.svs_conn, 9, DAY, "14:15", "LOL", 0, "button")
+    book_slot(cog.svs_conn, GUILD, 9, DAY, "14:15", "LOL", 0, "button")
     make_read_only(cog)
     interaction = fake_interaction(private=False)
     run(cog.show_my_slot(interaction, DAY))
@@ -295,7 +306,7 @@ def test_my_slot_is_read_only_when_closed_or_off(cog, make_read_only):
 
 
 def test_sign_up_with_a_booking_names_it(cog):
-    book_slot(cog.svs_conn, 1, DAY, "14:15", "LOL", 5, "button")
+    book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
     interaction = fake_interaction()
     run(cog.show_pick_time(interaction, DAY, 1))
     assert shown_text(interaction).startswith(
@@ -304,7 +315,7 @@ def test_sign_up_with_a_booking_names_it(cog):
 
 
 def test_change_time_goes_back_to_my_slot(cog):
-    book_slot(cog.svs_conn, 1, DAY, "14:15", "LOL", 5, "button")
+    book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
     interaction = fake_interaction()
     run(mp.MySlotView(cog, DAY, 1).change_clicked(interaction))
     picker = interaction.response.shown["view"]
@@ -324,7 +335,7 @@ def log_channel(cog, monkeypatch):
 
     async def avatar(fid):
         return "https://example.invalid/avatar.png"
-    cog.svs_conn.execute("INSERT INTO reference VALUES ('minister log channel', 55)")
+    cog.svs_conn.execute("INSERT INTO reference (guild_id, context, context_id) VALUES (?, 'minister log channel', 55)", (GUILD,))
     cog.svs_conn.commit()
     channel = SimpleNamespace(send=send)
     cog.bot.get_channel = lambda channel_id: channel if channel_id == 55 else None
@@ -360,7 +371,7 @@ def tag_button(view):
 
 def test_change_tag_updates_the_booking_and_returns_with_a_notice(cog):
     upsert_player(cog.svs_conn, 1, alliance_tag="LOL")
-    book_slot(cog.svs_conn, 1, DAY, "14:15", "LOL", 5, "button")
+    book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
     opened = fake_interaction()
     run(tag_button(mp.MySlotView(cog, DAY, 1)).callback(opened))
     modal = opened.response.modal

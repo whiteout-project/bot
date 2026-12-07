@@ -16,6 +16,7 @@ import cogs.minister_signup as signup
 from tests.test_minister_post import _book, _fake_bot, _field_text, _ltr, _make_dbs
 
 DAY = "Research Day"
+GUILD = 1
 STYLE_KEYS = (signup.LIST_SHOW_ALLIANCE, signup.LIST_CODE_ALLIANCE, signup.LIST_CODE_NAME)
 
 
@@ -37,15 +38,15 @@ class FakeInteraction:
     def __init__(self):
         self.response = FakeResponse()
         self.user = SimpleNamespace(id=1)
-        self.guild = None
+        self.guild = SimpleNamespace(id=GUILD)
 
 
 class RefreshSpy:
     def __init__(self):
         self.calls = []
 
-    async def refresh_days(self, days):
-        self.calls.append(tuple(days))
+    async def refresh_days(self, guild_id, days):
+        self.calls.append((guild_id, tuple(days)))
         return True
 
 
@@ -71,8 +72,8 @@ def _appointments(conn):
 def _style_rows(conn):
     marks = ",".join("?" * len(STYLE_KEYS))
     return conn.execute(
-        f"SELECT key, value FROM minister_settings WHERE key IN ({marks}) ORDER BY key",
-        STYLE_KEYS,
+        f"SELECT key, value FROM minister_settings WHERE guild_id = ? AND key IN ({marks}) ORDER BY key",
+        (GUILD, *STYLE_KEYS),
     ).fetchall()
 
 
@@ -85,7 +86,7 @@ def _menu(cog, spy):
 
 def _click(menu, label):
     interaction = FakeInteraction()
-    _run(_button(mm.ListSettingsView(menu), label).callback(interaction))
+    _run(_button(mm.ListSettingsView(menu, GUILD), label).callback(interaction))
     return interaction
 
 
@@ -94,7 +95,7 @@ def _list_line(cog, slot):
     schedule.svs_conn = cog.svs_conn
     schedule.users_conn = cog.users_conn
     schedule.alliance_conn = cog.alliance_conn
-    lines, _ = schedule.generate_time_list(schedule.booked_times(DAY))
+    lines, _ = schedule.generate_time_list(GUILD, schedule.booked_times(GUILD, DAY))
     return _slot("\n".join(lines), slot)
 
 
@@ -123,7 +124,7 @@ def test_defaults_show_the_alliance_in_brackets_and_a_plain_name(cog):
     _book(cog, 1, DAY, "06:15", 5)
     before = _appointments(cog.svs_conn)
 
-    text = _field_text(cog.build_day_embed(DAY))
+    text = _field_text(cog.build_day_embed(GUILD, DAY))
 
     assert _slot(text, "06:15") == f"`06:15` [TestAlli] {_ltr('Alice')}"
     assert _list_line(cog, "06:15") == f"`06:15` - [TestAlli] {_ltr('Alice')} - 1"
@@ -158,10 +159,10 @@ def test_global_admin_hides_the_alliance_codes_the_name_and_refreshes(cog):
         (signup.LIST_CODE_NAME, "1"),
         (signup.LIST_SHOW_ALLIANCE, "0"),
     ]
-    assert spy.calls == [signup.DAYS, signup.DAYS, signup.DAYS]
+    assert spy.calls == [(GUILD, signup.DAYS), (GUILD, signup.DAYS), (GUILD, signup.DAYS)]
     assert _appointments(cog.svs_conn) == before
 
-    text = _field_text(cog.build_day_embed(DAY))
+    text = _field_text(cog.build_day_embed(GUILD, DAY))
     assert _slot(text, "06:15") == f"`06:15` {_ltr('`Alice`')}"
     assert _list_line(cog, "06:15") == f"`06:15` - {_ltr('`Alice`')} - 1"
     assert _appointments(cog.svs_conn) == before
@@ -172,9 +173,9 @@ def test_backtick_name_in_code_stays_on_one_line(cog):
     _book(cog, 2, DAY, "06:45", 5)
     _rename(cog, 1, "Ann`e")
     before = _appointments(cog.svs_conn)
-    signup.set_setting(cog.svs_conn, signup.LIST_CODE_NAME, "1")
+    signup.set_setting(cog.svs_conn, GUILD, signup.LIST_CODE_NAME, "1")
 
-    lines = _field_text(cog.build_day_embed(DAY)).splitlines()
+    lines = _field_text(cog.build_day_embed(GUILD, DAY)).splitlines()
 
     assert [line for line in lines if "Ann`e" in line] == [
         f"`06:15` [TestAlli] {_ltr('``Ann`e``')}"
@@ -193,12 +194,12 @@ def test_line_break_becomes_a_space(cog):
     _rename(cog, 1, "Ann\ne")
     before = _appointments(cog.svs_conn)
 
-    plain = _field_text(cog.build_day_embed(DAY))
+    plain = _field_text(cog.build_day_embed(GUILD, DAY))
     assert _slot(plain, "06:15") == f"`06:15` [TestAlli] {_ltr('Ann e')}"
     assert _style_rows(cog.svs_conn) == []
 
-    signup.set_setting(cog.svs_conn, signup.LIST_CODE_NAME, "1")
-    coded = _field_text(cog.build_day_embed(DAY))
+    signup.set_setting(cog.svs_conn, GUILD, signup.LIST_CODE_NAME, "1")
+    coded = _field_text(cog.build_day_embed(GUILD, DAY))
     assert _slot(coded, "06:15") == f"`06:15` [TestAlli] {_ltr('`Ann e`')}"
     assert _slot(coded, "06:45") == f"`06:45` [TestAlli] {_ltr('`Bob`')}"
     assert _appointments(cog.svs_conn) == before
@@ -207,9 +208,9 @@ def test_line_break_becomes_a_space(cog):
 def test_alliance_in_code_wraps_the_label(cog):
     _book(cog, 1, DAY, "06:15", 5)
     before = _appointments(cog.svs_conn)
-    signup.set_setting(cog.svs_conn, signup.LIST_CODE_ALLIANCE, "1")
+    signup.set_setting(cog.svs_conn, GUILD, signup.LIST_CODE_ALLIANCE, "1")
 
-    text = _field_text(cog.build_day_embed(DAY))
+    text = _field_text(cog.build_day_embed(GUILD, DAY))
 
     assert _slot(text, "06:15") == f"`06:15` [`TestAlli`] {_ltr('Alice')}"
     assert _list_line(cog, "06:15") == f"`06:15` - [`TestAlli`] {_ltr('Alice')} - 1"
@@ -230,7 +231,7 @@ def test_user_who_is_not_a_global_admin_cannot_open_or_use_list(cog, monkeypatch
     _run(_button(denied, "List Display").callback(opened))
     assert opened.response.edited == [] and "permission" in opened.response.sent[0]["content"]
 
-    screen = mm.ListSettingsView(menu)
+    screen = mm.ListSettingsView(menu, GUILD)
     checked = FakeInteraction()
     assert _run(screen.interaction_check(checked)) is False
     assert "permission" in checked.response.sent[0]["content"]

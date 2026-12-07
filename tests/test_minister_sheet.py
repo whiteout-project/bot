@@ -15,6 +15,7 @@ from cogs.minister_schedule import time_slots
 from cogs.minister_sheet import ImportRun, export_url, import_rows, missing_columns, parse_rows
 from cogs.minister_slots import SlotEntry, remove_entry
 from cogs.minister_signup import (
+    scope_minister_tables,
     book_slot,
     ensure_signup_schema,
     free_slot,
@@ -25,6 +26,8 @@ from cogs.minister_signup import (
     upsert_player,
     withdraw_application,
 )
+
+GUILD = 1
 
 SLOTS = time_slots(1)
 MAP = {"id": "ID", "name": "Name", "tag": "Tag", "day": "Day", "from": "From", "until": "Until",
@@ -57,10 +60,12 @@ def row(fid, day="Research Day", time=None, window=(13, 18), tag="SIR", name=Non
 def _create_svs(db):
     db.execute("""CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT,
         alliance INTEGER, PRIMARY KEY (fid, appointment_type))""")
-    db.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS reference (context TEXT PRIMARY KEY, context_id INTEGER)")
     db.execute("""CREATE TABLE minister_archive_appointments (archive_id INTEGER, fid INTEGER,
         appointment_type TEXT, time TEXT)""")
+    db.execute("INSERT INTO reference VALUES ('minister guild id', ?)", (GUILD,))
     db.execute("INSERT INTO reference VALUES ('slot_mode', 1)")
+    scope_minister_tables(db)
     ensure_signup_schema(db)
 
 
@@ -288,18 +293,18 @@ def fcfs_run(users=None, **kwargs):
     if users is None:
         users = sqlite3.connect(":memory:")
         _create_users(users)
-    return ImportRun(users_conn=users, slots=SLOTS, **kwargs)
+    return ImportRun(users_conn=users, guild_id=GUILD, slots=SLOTS, **kwargs)
 
 
 def test_import_never_bumps_button_booking(conn):
-    book_slot(conn, 1, "Research Day", "14:15", "LOL", 0, "button")
+    book_slot(conn, GUILD, 1, "Research Day", "14:15", "LOL", 0, "button")
     count = import_rows(conn, [row(2, time="14:15", window=None)], "fcfs", True, fcfs_run())
     assert slot_owner(conn, "Research Day", "14:15") == 1 and count == 0
     assert problems(conn) == [("2|Research Day", "slot taken")]
 
 
 def test_fcfs_takes_the_time_then_the_first_free_slot_in_the_window(conn):
-    book_slot(conn, 1, "Research Day", "14:15", "LOL", 0, "button")
+    book_slot(conn, GUILD, 1, "Research Day", "14:15", "LOL", 0, "button")
     run = fcfs_run()
     count = import_rows(conn, [row(2, time="14:15", window=(14, 16)), row(3, time="15:15", window=None)],
                         "fcfs", True, run)
@@ -309,7 +314,7 @@ def test_fcfs_takes_the_time_then_the_first_free_slot_in_the_window(conn):
 
 
 def test_fcfs_player_already_booked_is_not_moved(conn):
-    book_slot(conn, 2, "Research Day", "10:15", None, 0, "button")
+    book_slot(conn, GUILD, 2, "Research Day", "10:15", None, 0, "button")
     assert import_rows(conn, [row(2, time="14:15")], "fcfs", True, fcfs_run()) == 0
     assert slot_owner(conn, "Research Day", "10:15") == 2 and problems(conn) == []
 
@@ -342,7 +347,7 @@ def test_latest_answer_wins(conn):
     late = datetime(2026, 11, 16, 11, tzinfo=timezone.utc)
     rows = [row(2, window=(18, 22), stamp=late, order=0), row(2, window=(13, 18), stamp=early, order=1)]
     assert import_rows(conn, rows, "apply", True, fcfs_run()) == 1
-    application = get_application(conn, 2, "Research Day")
+    application = get_application(conn, GUILD, 2, "Research Day")
     assert (application["window_from"], application["window_until"], application["source"]) == (18, 22, "sheet")
 
 
@@ -356,15 +361,15 @@ def test_apply_saves_values_for_the_day_fields_only(conn):
     values = {"research speedups": 1500, "Fire Crystals": 3}
     import_rows(conn, [row(2, values=values, stamp=datetime(2026, 11, 16, tzinfo=timezone.utc))], "apply", True,
                 fcfs_run())
-    application = get_application(conn, 2, "Research Day")
+    application = get_application(conn, GUILD, 2, "Research Day")
     assert application["values"] == {"Research speedups": 1500}
     assert application["submitted_at"] == "2026-11-16T00:00:00+00:00"
 
 
 def test_apply_never_overwrites_a_button_application(conn):
-    save_application(conn, 2, "Research Day", 10, 12, {}, "button", "2026-11-15T12:00:00+00:00")
+    save_application(conn, GUILD, 2, "Research Day", 10, 12, {}, "button", "2026-11-15T12:00:00+00:00")
     assert import_rows(conn, [row(2, window=(18, 22))], "apply", True, fcfs_run()) == 0
-    assert get_application(conn, 2, "Research Day")["window_from"] == 10
+    assert get_application(conn, GUILD, 2, "Research Day")["window_from"] == 10
 
 
 def test_apply_unchanged_sheet_row_is_not_counted_again(conn):
@@ -432,22 +437,22 @@ LATER_STAMP = datetime(2026, 11, 16, 10, tzinfo=timezone.utc)
 
 def test_cancelled_fcfs_row_is_not_imported_again(conn):
     assert import_rows(conn, [row(2, time="14:15")], "fcfs", True, fcfs_run()) == 1
-    free_slot(conn, 2, "Research Day")
+    free_slot(conn, GUILD, 2, "Research Day")
     assert import_rows(conn, [row(2, time="14:15")], "fcfs", True, fcfs_run()) == 0
     assert slot_owner(conn, "Research Day", "14:15") is None
 
 
 def test_withdrawn_application_is_not_imported_again(conn):
     assert import_rows(conn, [row(5)], "apply", True, fcfs_run()) == 1
-    withdraw_application(conn, 5, "Research Day")
+    withdraw_application(conn, GUILD, 5, "Research Day")
     conn.commit()
     assert import_rows(conn, [row(5)], "apply", True, fcfs_run()) == 0
-    assert get_application(conn, 5, "Research Day") is None
+    assert get_application(conn, GUILD, 5, "Research Day") is None
 
 
 def test_leader_removal_is_not_undone_by_the_next_import(conn):
     import_rows(conn, [row(2, time="14:15")], "fcfs", True, fcfs_run())
-    remove_entry(conn, "Research Day", SlotEntry(2, "14:15", False, False))
+    remove_entry(conn, GUILD, "Research Day", SlotEntry(2, "14:15", False, False))
     assert import_rows(conn, [row(2, time="14:15")], "fcfs", True, fcfs_run()) == 0
     assert slot_owner(conn, "Research Day", "14:15") is None
 
@@ -463,7 +468,7 @@ def test_new_cycle_clear_keeps_the_ledger(conn):
 
 def test_a_newer_form_answer_still_applies(conn):
     import_rows(conn, [row(2, time="14:15")], "fcfs", True, fcfs_run())
-    free_slot(conn, 2, "Research Day")
+    free_slot(conn, GUILD, 2, "Research Day")
     assert import_rows(conn, [row(2, time="15:15", stamp=LATER_STAMP)], "fcfs", True, fcfs_run()) == 1
     assert slot_owner(conn, "Research Day", "15:15") == 2
 
@@ -472,11 +477,11 @@ def test_deleting_the_newest_row_does_not_bring_back_an_older_answer(conn):
     rows = [row(2, window=(13, 18)), row(2, window=(18, 22), stamp=LATER_STAMP, order=1)]
     import_rows(conn, rows, "apply", True, fcfs_run())
     assert import_rows(conn, rows[:1], "apply", True, fcfs_run()) == 0
-    assert get_application(conn, 2, "Research Day")["window_from"] == 18
+    assert get_application(conn, GUILD, 2, "Research Day")["window_from"] == 18
 
 
 def test_problem_rows_stay_listed_while_the_answer_is_unchanged(conn):
-    book_slot(conn, 1, "Research Day", "14:15", None, 0, "button")
+    book_slot(conn, GUILD, 1, "Research Day", "14:15", None, 0, "button")
     import_rows(conn, [row(2, time="14:15", window=None)], "fcfs", True, fcfs_run())
     assert problems(conn) == [("2|Research Day", "slot taken")]
     assert import_rows(conn, [row(2, time="14:15", window=None)], "fcfs", True, fcfs_run()) == 0
@@ -551,7 +556,7 @@ def cog(tmp_path, monkeypatch):
     monkeypatch.setattr(ml.PermissionManager, "is_admin", staticmethod(lambda uid: (uid == ADMIN_ID, uid == ADMIN_ID)))
     logged = []
 
-    async def log_change(action_type, user, **details):
+    async def log_change(guild_id, action_type, user, **details):
         logged.append((action_type, user.display_name, details))
     cogs = {"MinisterSchedule": SimpleNamespace(log_change=log_change)}
     bot = SimpleNamespace(get_cog=cogs.get)
@@ -559,17 +564,17 @@ def cog(tmp_path, monkeypatch):
     leaders = ml.MinisterLeaders(bot)
     sheet_cog = ms.MinisterSheet(bot)
     cogs.update(MinisterPost=post, MinisterLeaders=leaders, MinisterSheet=sheet_cog)
-    set_setting(sheet_cog.svs_conn, "mode", "fcfs")
-    set_setting(sheet_cog.svs_conn, "sheet_url", "https://docs.google.com/spreadsheets/d/AbC/edit#gid=3")
-    set_setting(sheet_cog.svs_conn, "sheet_mapping", json.dumps({**MAP, "time": None}))
-    set_setting(sheet_cog.svs_conn, "cycle_started_at", "2026-01-01T00:00:00+00:00")
+    set_setting(sheet_cog.svs_conn, GUILD, "mode", "fcfs")
+    set_setting(sheet_cog.svs_conn, GUILD, "sheet_url", "https://docs.google.com/spreadsheets/d/AbC/edit#gid=3")
+    set_setting(sheet_cog.svs_conn, GUILD, "sheet_mapping", json.dumps({**MAP, "time": None}))
+    set_setting(sheet_cog.svs_conn, GUILD, "cycle_started_at", "2026-01-01T00:00:00+00:00")
     sheet_cog.refreshed, sheet_cog.logged, sheet_cog.panels = [], logged, []
 
-    async def refresh(appointment_type):
+    async def refresh(guild_id, appointment_type):
         sheet_cog.refreshed.append(appointment_type)
         return True
 
-    async def refresh_panel():
+    async def refresh_panel(guild_id):
         sheet_cog.panels.append(True)
         return True
     post.refresh_day_post = refresh
@@ -581,7 +586,7 @@ def cog(tmp_path, monkeypatch):
 def test_fetch_uses_export_url_timeout_and_redirects(cog):
     session = FakeSession(FakeResponse(200, one_row(), "text/csv"))
     cog.session_factory = session
-    assert run(cog.fetch_sheet()) == one_row()
+    assert run(cog.fetch_sheet(GUILD)) == one_row()
     url, kwargs = session.requested[0]
     assert url == "https://docs.google.com/spreadsheets/d/AbC/export?format=csv&gid=3"
     assert kwargs["allow_redirects"] and session.kwargs["timeout"].total == 15
@@ -595,12 +600,12 @@ def test_fetch_uses_export_url_timeout_and_redirects(cog):
     FakeSession(error=aiohttp.ClientConnectionError("down")),
 ])
 def test_fetch_failure_keeps_previous_data(cog, session, caplog):
-    book_slot(cog.svs_conn, 5, "Research Day", "10:15", None, 0, "sheet")
-    cog.svs_conn.execute("INSERT INTO minister_sheet_problems VALUES ('1|Research Day', 'bad tag', '', '')")
+    book_slot(cog.svs_conn, GUILD, 5, "Research Day", "10:15", None, 0, "sheet")
+    cog.svs_conn.execute(f"INSERT INTO minister_sheet_problems VALUES ({GUILD}, '1|Research Day', 'bad tag', '', '')")
     cog.svs_conn.commit()
     cog.session_factory = session
     with caplog.at_level("WARNING", logger="bot"):
-        report = run(cog.run_import())
+        report = run(cog.run_import(GUILD))
     assert report.failed and ms.SHARE_HINT in report.text()
     assert problems(cog.svs_conn) == [("1|Research Day", "bad tag")]
     assert slot_owner(cog.svs_conn, "Research Day", "10:15") == 5
@@ -610,7 +615,7 @@ def test_fetch_failure_keeps_previous_data(cog, session, caplog):
 def test_run_import_books_logs_and_refreshes(cog):
     text = one_row() + "11/16/2026 13:06:00,777,Zed,BAD TAG,Research,13,18,\n"
     cog.session_factory = FakeSession(FakeResponse(200, text, "text/csv; charset=utf-8"))
-    report = run(cog.run_import())
+    report = run(cog.run_import(GUILD))
     assert not report.failed and report.text() == "Imported 1, 1 problem."
     assert slot_owner(cog.svs_conn, "Research Day", "13:15") == 123
     assert cog.refreshed == ["Research Day"]
@@ -622,23 +627,23 @@ def test_run_import_books_logs_and_refreshes(cog):
 def test_unshared_sheet_warns_once_until_it_can_be_read_again(cog, caplog):
     cog.session_factory = FakeSession(FakeResponse(403, "no", "text/plain"))
     with caplog.at_level("INFO", logger="bot"):
-        run(cog.run_import())
-        run(cog.run_import())
+        run(cog.run_import(GUILD))
+        run(cog.run_import(GUILD))
         cog.session_factory = FakeSession(FakeResponse(200, one_row(), "text/csv"))
-        run(cog.run_import())
+        run(cog.run_import(GUILD))
     sheet_logs = [record for record in caplog.records if "Google Sheet import" in record.getMessage()]
     assert [record.levelname for record in sheet_logs] == ["WARNING", "INFO"]
 
 
 def test_sheet_window_change_after_publish_logs_the_freed_slot(cog):
-    set_setting(cog.svs_conn, "mode", "apply")
+    set_setting(cog.svs_conn, GUILD, "mode", "apply")
     cog.session_factory = FakeSession(FakeResponse(200, one_row(), "text/csv"))
-    run(cog.run_import())
-    book_slot(cog.svs_conn, 123, "Research Day", "14:15", "SIR", 5, "apply")
+    run(cog.run_import(GUILD))
+    book_slot(cog.svs_conn, GUILD, 123, "Research Day", "14:15", "SIR", 5, "apply")
     cog.logged.clear()
     changed = one_row(Timestamp="11/16/2026 14:00:00", From="19", Until="22")
     cog.session_factory = FakeSession(FakeResponse(200, changed, "text/csv"))
-    run(cog.run_import())
+    run(cog.run_import(GUILD))
     assert slot_owner(cog.svs_conn, "Research Day", "14:15") is None
     assert [(action, details["old_time"], details["new_time"]) for action, _, details in cog.logged] == \
         [("remove", "14:15", None)]
@@ -648,7 +653,7 @@ def test_body_over_five_megabytes_is_refused(cog, caplog):
     body = one_row().encode("utf-8") + b"x" * (5 * 1024 * 1024)
     cog.session_factory = FakeSession(FakeResponse(200, body, "text/csv"))
     with caplog.at_level("WARNING", logger="bot"):
-        report = run(cog.run_import())
+        report = run(cog.run_import(GUILD))
     assert report.failed and report.text() == ms.SHEET_TOO_BIG and problems(cog.svs_conn) == []
     assert any("5 MB" in record.getMessage() for record in caplog.records)
 
@@ -661,6 +666,7 @@ class FakeDeferResponse:
 class FakeInteraction:
     def __init__(self):
         self.message = SimpleNamespace(flags=SimpleNamespace(ephemeral=True))
+        self.guild = SimpleNamespace(id=GUILD)
         self.response, self.edited = FakeDeferResponse(), None
 
     async def edit_original_response(self, **kwargs):
@@ -681,9 +687,9 @@ def test_failed_import_shows_the_warning_icon(cog):
 
 
 def test_run_import_with_incomplete_mapping_says_what_is_missing(cog):
-    set_setting(cog.svs_conn, "sheet_mapping", json.dumps({"id": "ID"}))
+    set_setting(cog.svs_conn, GUILD, "sheet_mapping", json.dumps({"id": "ID"}))
     cog.session_factory = FakeSession(FakeResponse(200, one_row(), "text/csv"))
-    report = run(cog.run_import())
+    report = run(cog.run_import(GUILD))
     assert report.failed and "Still to map: Day" in report.text()
 
 
@@ -693,10 +699,10 @@ def test_loop_runs_only_with_a_link_and_an_open_day(cog):
     now = datetime(2026, 11, 15, 12, tzinfo=timezone.utc)
     run(cog.sheet_tick(now))
     assert len(session.requested) == 1
-    set_setting(cog.svs_conn, "closed_days", json.dumps(list(mp.DAY_CODES)))
+    set_setting(cog.svs_conn, GUILD, "closed_days", json.dumps(list(mp.DAY_CODES)))
     run(cog.sheet_tick(now))
-    set_setting(cog.svs_conn, "closed_days", None)
-    set_setting(cog.svs_conn, "sheet_url", None)
+    set_setting(cog.svs_conn, GUILD, "closed_days", None)
+    set_setting(cog.svs_conn, GUILD, "sheet_url", None)
     run(cog.sheet_tick(now))
     assert len(session.requested) == 1
 
@@ -724,7 +730,7 @@ def test_panel_rows_with_and_without_sheet(cog):
 
     async def back(interaction):
         pass
-    days = build(lambda: ml.LeaderDaysView(leaders, back))
+    days = build(lambda: ml.LeaderDaysView(leaders, GUILD, back))
     assert labels_of(days)[3:] == ["Start New Cycle", "Sheet Settings", "Import Now", "Sheet Problems", "Back"]
     assert [item.row for item in days.children] == [0, 0, 0, 1, 1, 1, 2, 2]
     text = ml.panel_embed(True).description
@@ -732,8 +738,8 @@ def test_panel_rows_with_and_without_sheet(cog):
 
 
 def test_mapping_view_pages_selects_and_previews(cog):
-    cog.sheet_text = one_row() + "11/16/2026 13:06:00,124,Bob,LOL,Construction,1 PM,6 PM,\n"
-    view = build(lambda: ms.SheetSettingsView(cog, None))
+    cog.sheet_text[GUILD] = one_row() + "11/16/2026 13:06:00,124,Bob,LOL,Construction,1 PM,6 PM,\n"
+    view = build(lambda: ms.SheetSettingsView(cog, GUILD, None))
     selects = [item for item in view.children if hasattr(item, "options")]
     assert len(selects) == 3 and all(len(item.options) <= 25 for item in selects)
     assert selects[0].options[-1].label == "Player ID: Not in the sheet"
@@ -761,9 +767,9 @@ def test_settings_button_rows_stay_even_and_fit(cog, with_back, linked, counts):
     async def back(interaction):
         pass
     if not linked:
-        set_setting(cog.svs_conn, "sheet_url", None)
-    cog.sheet_text = one_row()
-    view = build(lambda: ms.SheetSettingsView(cog, back if with_back else None))
+        set_setting(cog.svs_conn, GUILD, "sheet_url", None)
+    cog.sheet_text[GUILD] = one_row()
+    view = build(lambda: ms.SheetSettingsView(cog, GUILD, back if with_back else None))
     rows = button_rows(view)
     assert [len(labels) for labels in rows] == counts
     assert all(sum(map(len, labels)) + BUTTON_CHROME * len(labels) <= ROW_WIDTH_LIMIT for labels in rows)
@@ -773,27 +779,27 @@ def test_settings_button_rows_stay_even_and_fit(cog, with_back, linked, counts):
 
 
 def test_select_default_marks_only_the_first_match(cog):
-    cog.sheet_text = "ID,ID,Day\n123,124,Research\n"
-    view = build(lambda: ms.SheetSettingsView(cog, None))
+    cog.sheet_text[GUILD] = "ID,ID,Day\n123,124,Research\n"
+    view = build(lambda: ms.SheetSettingsView(cog, GUILD, None))
     first = next(item for item in view.children if hasattr(item, "options"))
     assert [option.label for option in first.options if option.default] == ["Player ID: ID"]
 
 
 def test_problems_screen_lists_rows_plainly_and_explains(cog):
-    cog.svs_conn.execute("INSERT INTO minister_sheet_problems VALUES ('12345|Research Day', 'not in the member list', "
+    cog.svs_conn.execute(f"INSERT INTO minister_sheet_problems VALUES ({GUILD}, '12345|Research Day', 'not in the member list', "
                          "'Phatty', '')")
-    cog.svs_conn.execute("INSERT INTO minister_sheet_problems VALUES ('77|Construction Day', 'slot taken', '', '')")
+    cog.svs_conn.execute(f"INSERT INTO minister_sheet_problems VALUES ({GUILD}, '77|Construction Day', 'slot taken', '', '')")
     cog.svs_conn.commit()
-    text = ms.problems_embed(cog.svs_conn).description
+    text = ms.problems_embed(cog.svs_conn, GUILD).description
     assert "Phatty (12345), Research Day: not in the member list" in text
     assert "77, Construction Day: slot taken" in text and "|" not in text and "Edit Slots" in text
     assert "turn on Open Registration in Sign-ups to allow them" in text
 
 
 def test_problems_screen_has_no_registration_hint_without_member_problems(cog):
-    cog.svs_conn.execute("INSERT INTO minister_sheet_problems VALUES ('77|Construction Day', 'slot taken', '', '')")
+    cog.svs_conn.execute(f"INSERT INTO minister_sheet_problems VALUES ({GUILD}, '77|Construction Day', 'slot taken', '', '')")
     cog.svs_conn.commit()
-    assert "Open Registration" not in ms.problems_embed(cog.svs_conn).description
+    assert "Open Registration" not in ms.problems_embed(cog.svs_conn, GUILD).description
 
 
 CYCLE_START = datetime(2026, 11, 16, 9, 30, tzinfo=timezone.utc)
@@ -822,9 +828,9 @@ def test_close_and_reopen_inside_a_cycle_still_imports_the_row(conn):
 
 
 def test_run_import_reads_the_cycle_start(cog):
-    set_setting(cog.svs_conn, "cycle_started_at", "2026-11-16T14:00:00+00:00")
+    set_setting(cog.svs_conn, GUILD, "cycle_started_at", "2026-11-16T14:00:00+00:00")
     cog.session_factory = FakeSession(FakeResponse(200, one_row(), "text/csv"))
-    report = run(cog.run_import())
+    report = run(cog.run_import(GUILD))
     assert report.text().startswith("Imported 0, 0 problems. 1 answer was sent before this cycle started")
     assert slot_owner(cog.svs_conn, "Research Day", "13:15") is None
 
@@ -902,10 +908,10 @@ def test_date_without_time_reads_as_midnight():
 
 
 def test_import_report_counts_answers_from_before_the_cycle(cog):
-    set_setting(cog.svs_conn, "cycle_started_at", "2026-11-16T14:00:00+00:00")
+    set_setting(cog.svs_conn, GUILD, "cycle_started_at", "2026-11-16T14:00:00+00:00")
     text = one_row() + "11/16/2026 13:06:00,124,Bob,LOL,Research,13,18,\n"
     cog.session_factory = FakeSession(FakeResponse(200, text, "text/csv"))
-    assert run(cog.run_import()).text() == ("Imported 0, 0 problems. 2 answers were sent before this cycle started, "
+    assert run(cog.run_import(GUILD)).text() == ("Imported 0, 0 problems. 2 answers were sent before this cycle started, "
                                            "so they were skipped.")
 
 
@@ -922,7 +928,7 @@ def test_problem_rows_remember_the_name_from_the_sheet(conn, users):
     assert conn.execute("SELECT row_key, reason, raw FROM minister_sheet_problems ORDER BY row_key").fetchall() == [
         ("99|Research Day", "not in the member list", "Zed"), ("abc|Research Day", "ID isn't a number", "Phatty")]
     import_rows(conn, [row(99, time="15:15", name="Zed")], "fcfs", False, fcfs_run(users))
-    assert ("99|Research Day", "not in the member list", "Zed") in ms.problem_rows(conn)
+    assert ("99|Research Day", "not in the member list", "Zed") in ms.problem_rows(conn, GUILD)
 
 
 def test_an_import_posts_one_summary_to_the_minister_log_channel(cog, monkeypatch):
@@ -930,13 +936,13 @@ def test_an_import_posts_one_summary_to_the_minister_log_channel(cog, monkeypatc
 
     async def send(embed):
         sent.append(embed)
-    cog.svs_conn.execute("INSERT OR REPLACE INTO reference VALUES ('minister log channel', 55)")
+    cog.svs_conn.execute("INSERT OR REPLACE INTO reference (guild_id, context, context_id) VALUES (?, 'minister log channel', 55)", (GUILD,))
     cog.svs_conn.commit()
     cog.bot.get_channel = lambda channel_id: SimpleNamespace(send=send)
-    set_setting(cog.svs_conn, "mode", "apply")
+    set_setting(cog.svs_conn, GUILD, "mode", "apply")
     cog.session_factory = FakeSession(FakeResponse(200, one_row(), "text/csv"))
-    run(cog.run_import())
-    run(cog.run_import())
+    run(cog.run_import(GUILD))
+    run(cog.run_import(GUILD))
     assert [embed.title for embed in sent] == ["Google Sheet import"]
     assert sent[0].description == "**Research Day:** [SIR] Alice (123) applied"
     assert sent[0].author.name == "From Google Sheet import"
@@ -945,12 +951,12 @@ def test_an_import_posts_one_summary_to_the_minister_log_channel(cog, monkeypatc
 def test_unchanged_problems_are_not_rewritten(conn, monkeypatch):
     key = "123|Research Day"
     monkeypatch.setattr(ms, "utc_now", lambda: datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc))
-    ms.replace_problems(conn, [(key, "Not a member")], {key: "Alice"})
+    ms.replace_problems(conn, GUILD, [(key, "Not a member")], {key: "Alice"})
     monkeypatch.setattr(ms, "utc_now", lambda: datetime(2026, 11, 15, 13, 0, tzinfo=timezone.utc))
-    ms.replace_problems(conn, [(key, "Not a member")], {key: "Alice"})
+    ms.replace_problems(conn, GUILD, [(key, "Not a member")], {key: "Alice"})
     assert conn.execute("SELECT seen_at FROM minister_sheet_problems").fetchall() == [("2026-11-15T12:00:00+00:00",)]
-    ms.replace_problems(conn, [(key, "Day closed")], {key: "Alice"})
+    ms.replace_problems(conn, GUILD, [(key, "Day closed")], {key: "Alice"})
     assert conn.execute("SELECT reason, seen_at FROM minister_sheet_problems").fetchall() == [
         ("Day closed", "2026-11-15T13:00:00+00:00")]
-    ms.replace_problems(conn, [], {})
+    ms.replace_problems(conn, GUILD, [], {})
     assert conn.execute("SELECT COUNT(*) FROM minister_sheet_problems").fetchone()[0] == 0

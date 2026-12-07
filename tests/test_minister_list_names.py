@@ -11,6 +11,8 @@ import pytest
 import cogs.minister_schedule as ms
 import cogs.minister_signup as signup
 
+GUILD = 1
+
 
 def _line(time_slot, label, name, fid):
     return f"`{time_slot}` - [{label}] \u202a{name}\u202c - {fid}"
@@ -21,7 +23,9 @@ def _cog(nickname="Alice", alliance_name="TestAlli", second_name="Bob"):
     svs.execute("""CREATE TABLE appointments (
         fid INTEGER, appointment_type TEXT, time TEXT, alliance INTEGER,
         PRIMARY KEY (fid, appointment_type))""")
-    svs.execute("CREATE TABLE reference (context TEXT, context_id INTEGER)")
+    svs.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
+    svs.execute("INSERT INTO reference VALUES ('minister guild id', ?)", (GUILD,))
+    signup.scope_minister_tables(svs)
     signup.ensure_signup_schema(svs)
 
     users = sqlite3.connect(":memory:")
@@ -49,7 +53,7 @@ def _booked():
 
 def test_backtick_in_the_name_stays_on_that_slot():
     cog = _cog(nickname="Ann`e")
-    lines, _ = cog.generate_time_list(_booked())
+    lines, _ = cog.generate_time_list(GUILD, _booked())
 
     assert lines[0] == _line("00:00", "TestAlli", "Ann\\`e", 1)
     assert "Ann`e" not in lines[0]
@@ -62,7 +66,7 @@ def test_backtick_in_the_name_stays_on_that_slot():
 ])
 def test_line_break_in_the_name_stays_on_that_slot(raw, shown):
     cog = _cog(nickname=raw)
-    lines, _ = cog.generate_time_list(_booked())
+    lines, _ = cog.generate_time_list(GUILD, _booked())
 
     assert lines[0] == _line("00:00", "TestAlli", shown, 1)
     assert "\n" not in lines[0]
@@ -72,7 +76,7 @@ def test_line_break_in_the_name_stays_on_that_slot(raw, shown):
 
 def test_plain_name_keeps_the_current_line():
     cog = _cog()
-    lines, _ = cog.generate_time_list({"00:00": (1, 5, None)})
+    lines, _ = cog.generate_time_list(GUILD, {"00:00": (1, 5, None)})
 
     assert lines[0] == "`00:00` - [TestAlli] \u202aAlice\u202c - 1"
     assert lines[1] == "`00:30` - "
@@ -80,7 +84,7 @@ def test_plain_name_keeps_the_current_line():
 
 def test_backtick_in_the_alliance_label_stays_on_that_slot():
     cog = _cog(alliance_name="Te`st")
-    lines, _ = cog.generate_time_list(_booked())
+    lines, _ = cog.generate_time_list(GUILD, _booked())
 
     assert lines[0] == _line("00:00", "Te\\`st", "Alice", 1)
     assert lines[1] == _line("00:30", "Te\\`st", "Bob", 2)
@@ -88,7 +92,7 @@ def test_backtick_in_the_alliance_label_stays_on_that_slot():
 
 def test_line_break_in_the_alliance_label_stays_on_that_slot():
     cog = _cog(alliance_name="Te\nst")
-    lines, _ = cog.generate_time_list({"00:00": (1, 5, None)})
+    lines, _ = cog.generate_time_list(GUILD, {"00:00": (1, 5, None)})
 
     assert lines[0] == _line("00:00", "Te st", "Alice", 1)
     assert "\n" not in lines[0]
@@ -99,19 +103,19 @@ def test_clear_log_uses_those_lines():
     cog = _cog(nickname="Ann`e", second_name="Bo\nb")
     day = "Construction Day"
     cog.svs_conn.executemany(
-        "INSERT INTO appointments (fid, appointment_type, time, alliance) VALUES (?, ?, ?, 5)",
-        [(1, day, "00:00"), (2, day, "00:30")],
+        "INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES (?, ?, ?, ?, 5)",
+        [(GUILD, 1, day, "00:00"), (GUILD, 2, day, "00:30")],
     )
     cog.svs_conn.commit()
-    lines, _ = cog.generate_time_list(cog.booked_times(day))
+    lines, _ = cog.generate_time_list(GUILD, cog.booked_times(GUILD, day))
     logged = []
 
-    async def post_log(embed, user=None, verb=None):
+    async def post_log(guild_id, embed):
         logged.append(embed)
 
     cog.bot = SimpleNamespace(get_cog=lambda name: SimpleNamespace(post_log=post_log) if name == "MinisterPost" else None)
 
-    cleared = asyncio.run(cog.log_and_clear_day(day))
+    cleared = asyncio.run(cog.log_and_clear_day(GUILD, day))
 
     header = f"**Previous {day} schedule** (before clearing):"
     assert cleared == 2

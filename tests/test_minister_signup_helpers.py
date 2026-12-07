@@ -14,6 +14,7 @@ from cogs.minister_signup import (
     day_date,
     day_number,
     ensure_signup_schema,
+    scope_minister_tables,
     is_day_closed,
     next_battle_saturday,
     normalise_tag,
@@ -23,8 +24,10 @@ from cogs.minister_signup import (
     usual_slot,
 )
 
+GUILD = 1
+
 ARCHIVE_TABLES = """
-CREATE TABLE minister_archives (archive_id INTEGER PRIMARY KEY AUTOINCREMENT, archive_name TEXT,
+CREATE TABLE minister_archives (archive_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, archive_name TEXT,
     created_at TIMESTAMP, created_by_id INTEGER, created_by_name TEXT);
 CREATE TABLE minister_archive_appointments (archive_id INTEGER NOT NULL, fid INTEGER NOT NULL,
     appointment_type TEXT NOT NULL, time TEXT NOT NULL, alliance INTEGER NOT NULL, nickname TEXT NOT NULL);
@@ -36,8 +39,8 @@ def _archive_db(rows_by_archive):
     conn.executescript(ARCHIVE_TABLES)
     for archive_id, rows in enumerate(rows_by_archive, start=1):
         conn.execute(
-            "INSERT INTO minister_archives (archive_name, created_at, created_by_id, created_by_name) VALUES (?, datetime('now'), 0, 'x')",
-            (f"SvS {archive_id}",),
+            "INSERT INTO minister_archives (guild_id, archive_name, created_at, created_by_id, created_by_name) VALUES (?, ?, datetime('now'), 0, 'x')",
+            (GUILD, f"SvS {archive_id}"),
         )
         for fid, kind, time in rows:
             conn.execute(
@@ -84,6 +87,7 @@ SATURDAY = date(2026, 11, 21)
 def settings():
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT, alliance INTEGER)")
+    scope_minister_tables(db)
     ensure_signup_schema(db)
     yield db
     db.close()
@@ -92,38 +96,38 @@ def settings():
 @pytest.mark.parametrize("day", signup.DAYS)
 @pytest.mark.parametrize("number,expected", [(1, 16), (2, 17), (3, 18), (4, 19), (5, 20)])
 def test_any_day_can_be_on_any_prep_day(settings, day, number, expected):
-    set_day_number(settings, day, number)
-    assert day_number(settings, day) == number
-    assert day_date(settings, day, SATURDAY) == date(2026, 11, expected)
+    set_day_number(settings, GUILD, day, number)
+    assert day_number(settings, GUILD, day) == number
+    assert day_date(settings, GUILD, day, SATURDAY) == date(2026, 11, expected)
 
 
 def test_no_day_has_a_date_until_one_is_chosen(settings):
-    assert [day_date(settings, day, SATURDAY) for day in signup.DAYS] == [None] * 3
-    assert day_closes_at(settings, "Research Day", SATURDAY) is None
+    assert [day_date(settings, GUILD, day, SATURDAY) for day in signup.DAYS] == [None] * 3
+    assert day_closes_at(settings, GUILD, "Research Day", SATURDAY) is None
 
 
 def test_a_chosen_day_has_no_date_without_a_battle_date(settings):
-    set_day_number(settings, "Research Day", 2)
-    assert day_date(settings, "Research Day", None) is None
+    set_day_number(settings, GUILD, "Research Day", 2)
+    assert day_date(settings, GUILD, "Research Day", None) is None
 
 
 def test_a_cleared_day_has_no_date(settings):
-    set_day_number(settings, "Research Day", 2)
-    set_day_number(settings, "Research Day", None)
-    assert day_number(settings, "Research Day") is None
+    set_day_number(settings, GUILD, "Research Day", 2)
+    set_day_number(settings, GUILD, "Research Day", None)
+    assert day_number(settings, GUILD, "Research Day") is None
 
 
 @pytest.mark.parametrize("stored", ["0", "6", "soon", ""])
 def test_an_unreadable_day_number_counts_as_not_set(settings, stored):
-    signup.set_setting(settings, signup.day_number_key("Research Day"), stored)
-    assert day_number(settings, "Research Day") is None
+    signup.set_setting(settings, GUILD, signup.day_number_key("Research Day"), stored)
+    assert day_number(settings, GUILD, "Research Day") is None
 
 
 def test_a_day_without_a_date_stays_open_until_the_battle_starts(settings):
     friday = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
     battle = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
-    assert not is_day_closed(settings, "Research Day", friday, SATURDAY)
-    assert is_day_closed(settings, "Research Day", battle, SATURDAY)
+    assert not is_day_closed(settings, GUILD, "Research Day", friday, SATURDAY)
+    assert is_day_closed(settings, GUILD, "Research Day", battle, SATURDAY)
 
 
 def test_next_battle_saturday_uses_event_date(monkeypatch):
@@ -183,16 +187,16 @@ def test_block_fits_field_limit_with_long_names():
 
 
 def test_usual_slot_prefers_most_frequent_then_recent(svs_with_archives):
-    assert usual_slot(svs_with_archives, 7, "Troops Training Day") == "14:15"
+    assert usual_slot(svs_with_archives, GUILD, 7, "Troops Training Day") == "14:15"
 
 
 def test_usual_slot_tie_goes_to_most_recent():
     conn = _archive_db([[(7, "Research Day", t)] for t in ("09:00", "10:00", "14:15")])
-    assert usual_slot(conn, 7, "Research Day") == "14:15"
+    assert usual_slot(conn, GUILD, 7, "Research Day") == "14:15"
 
 
 def test_usual_slot_none_without_history(svs_with_archives):
-    assert usual_slot(svs_with_archives, 99, "Troops Training Day") is None
+    assert usual_slot(svs_with_archives, GUILD, 99, "Troops Training Day") is None
 
 
 def test_known_players_match_the_single_player_lookups():

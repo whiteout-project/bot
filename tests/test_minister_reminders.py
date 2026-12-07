@@ -14,6 +14,7 @@ import cogs.alliance_member_operations as amo
 import cogs.minister_menu as mm
 import cogs.minister_post as mp
 import cogs.minister_reminders as mr
+from cogs.minister_signup import ensure_signup_schema, scope_minister_tables
 from cogs.pimp_my_bot import theme
 
 DAY = "Construction Day"
@@ -24,6 +25,8 @@ NEXT_UNIX = timegm((2026, 12, 6, 0, 0, 0))
 SLOT = "00:30"
 LOG_ID = 8
 LEAD = 15
+GUILD = 1
+OTHER_GUILD = 2
 
 
 def _forbidden():
@@ -53,9 +56,11 @@ class _User:
 class _LogCog:
     def __init__(self):
         self.sent = []
+        self.guilds = []
 
-    async def post_log(self, embed, user=None, verb=None):
+    async def post_log(self, guild_id, embed, user=None, verb=None):
         self.sent.append(embed)
+        self.guilds.append(guild_id)
 
 
 class _Bot:
@@ -70,6 +75,9 @@ class _Bot:
         self.fetches.append(int(user_id))
         return self.user
 
+    def get_guild(self, guild_id):
+        return None
+
     def get_cog(self, name):
         return self.log if name == "MinisterPost" and self._log else None
 
@@ -78,40 +86,20 @@ class _Bot:
 
 
 def _schema(svs, *, date=UNIX, log=True):
-    svs.execute(
-        """CREATE TABLE appointments (
-            fid INTEGER,
-            appointment_type TEXT,
-            time TEXT,
-            alliance INTEGER,
-            alliance_tag TEXT,
-            PRIMARY KEY (fid, appointment_type)
-        )"""
-    )
-    svs.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
-    svs.execute("CREATE TABLE minister_settings (key TEXT PRIMARY KEY, value TEXT)")
-    svs.execute(
-        """CREATE TABLE minister_players (
-            fid INTEGER PRIMARY KEY,
-            nickname TEXT,
-            alliance_tag TEXT,
-            discord_id INTEGER UNIQUE,
-            updated_at TEXT,
-            added_by_leader TEXT
-        )"""
-    )
+    assert scope_minister_tables(svs) is True
+    ensure_signup_schema(svs)
     if log:
         svs.execute(
-            "INSERT INTO reference (context, context_id) VALUES ('minister log channel', ?)",
-            (LOG_ID,),
+            "INSERT INTO reference (guild_id, context, context_id) VALUES (?, 'minister log channel', ?)",
+            (GUILD, LOG_ID),
         )
     if date is not None:
         svs.execute(
-            "INSERT INTO reference (context, context_id) VALUES (?, ?)",
-            (f"{DAY} date", date),
+            "INSERT INTO reference (guild_id, context, context_id) VALUES (?, ?, ?)",
+            (GUILD, f"{DAY} date", date),
         )
     mr.ensure_schema(svs)
-    mr.add_lead(svs, LEAD)
+    mr.add_lead(svs, GUILD, LEAD)
 
 
 def _users():
@@ -151,12 +139,12 @@ def _player(svs, fid, discord_id, nickname=None):
     svs.commit()
 
 
-def _book(svs, fid, time_slot, alliance=0, day=DAY):
+def _book(svs, fid, time_slot, alliance=0, day=DAY, guild_id=GUILD):
     svs.execute(
         """INSERT INTO appointments
-           (fid, appointment_type, time, alliance, alliance_tag)
-           VALUES (?, ?, ?, ?, NULL)""",
-        (fid, day, time_slot, alliance),
+           (guild_id, fid, appointment_type, time, alliance, alliance_tag)
+           VALUES (?, ?, ?, ?, ?, NULL)""",
+        (guild_id, fid, day, time_slot, alliance),
     )
     svs.commit()
 
@@ -214,9 +202,9 @@ def _sent_rows(svs):
 def _mark(svs, slot_unix, outcome=mr.SENT, fid=1, lead=None):
     svs.execute(
         """INSERT INTO minister_reminder_sent
-           (appointment_type, fid, slot_unix, lead_minutes, outcome)
-           VALUES (?, ?, ?, ?, ?)""",
-        (DAY, fid, slot_unix, LEAD if lead is None else lead, outcome),
+           (guild_id, appointment_type, fid, slot_unix, lead_minutes, outcome)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (GUILD, DAY, fid, slot_unix, LEAD if lead is None else lead, outcome),
     )
     svs.commit()
 
@@ -244,7 +232,7 @@ class _Response:
         self.done = True
 
 
-def _interaction(user_id=1, guild=None, message=None):
+def _interaction(user_id=1, guild=SimpleNamespace(id=GUILD), message=None):
     response = _Response()
     interaction = SimpleNamespace(
         user=SimpleNamespace(id=user_id),
@@ -416,7 +404,7 @@ def test_changing_the_date_or_the_slot_drops_the_old_marker():
 
 def test_a_closed_dm_is_logged_once_for_the_user_day_and_slot():
     svs, users, bot = _world(fail=True)
-    assert mr.add_lead(svs, 60) is None
+    assert mr.add_lead(svs, GUILD, 60) is None
     instant = _instant()
     asyncio.run(mr.run_once(bot, now=instant - 60, svs=svs, users=users))
     asyncio.run(mr.run_once(bot, now=instant - 30, svs=svs, users=users))
@@ -512,7 +500,7 @@ def test_opt_out_skips_every_player_with_no_log_line(tmp_path, monkeypatch):
     alliance.close()
     cog = mp.MinisterPost(SimpleNamespace())
     try:
-        embed = cog.build_day_embed(DAY, mp.DayState("off", None, False))
+        embed = cog.build_day_embed(GUILD, DAY, mp.DayState("off", None, False))
     finally:
         cog.close_connections()
     lines = [line for field in embed.fields for line in field.value.splitlines()]
@@ -528,10 +516,9 @@ def test_opt_out_skips_every_player_with_no_log_line(tmp_path, monkeypatch):
 
 def _leads_db(*leads):
     svs = sqlite3.connect(":memory:")
-    svs.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
     mr.ensure_schema(svs)
     for minutes in leads:
-        mr.add_lead(svs, minutes)
+        mr.add_lead(svs, GUILD, minutes)
     return svs
 
 
@@ -539,38 +526,38 @@ def test_reminders_start_off():
     svs = sqlite3.connect(":memory:")
     mr.ensure_schema(svs)
     mr.ensure_schema(svs)
-    assert mr.list_leads(svs) == []
-    assert "**Off.**" in mr.leads_embed(svs).description
+    assert mr.list_leads(svs, GUILD) == []
+    assert "**Off.**" in mr.leads_embed(svs, GUILD).description
 
 
 def test_bad_lead_edits_leave_the_list():
     svs = _leads_db(LEAD)
-    before = mr.list_leads(svs)
+    before = mr.list_leads(svs, GUILD)
     assert before == [LEAD]
 
-    assert mr.add_lead(svs, 0) == mr.range_message()
-    assert mr.add_lead(svs, mr.MAX_LEAD + 1) == mr.range_message()
-    assert mr.add_lead(svs, LEAD) == mr.DUPLICATE
-    assert mr.remove_lead(svs, 60) == mr.MISSING
-    assert mr.list_leads(svs) == before
+    assert mr.add_lead(svs, GUILD, 0) == mr.range_message()
+    assert mr.add_lead(svs, GUILD, mr.MAX_LEAD + 1) == mr.range_message()
+    assert mr.add_lead(svs, GUILD, LEAD) == mr.DUPLICATE
+    assert mr.remove_lead(svs, GUILD, 60) == mr.MISSING
+    assert mr.list_leads(svs, GUILD) == before
 
     cog = _Cog(svs, True)
     for text in ("0", "10081", "nope", "15"):
         response = _submit(mr.LeadModal(cog, True), text, cog)
         assert response.edited == []
-        assert mr.list_leads(svs) == before
+        assert mr.list_leads(svs, GUILD) == before
     refused = _submit(mr.LeadModal(cog, True), "15", cog)
     assert mr.DUPLICATE in refused.sent[0]["content"]
     missing = _submit(mr.LeadModal(cog, False), "60", cog)
     assert mr.MISSING in missing.sent[0]["content"]
     outside = _submit(mr.LeadModal(cog, True), "0", cog)
     assert mr.range_message() in outside.sent[0]["content"]
-    assert mr.list_leads(svs) == before
+    assert mr.list_leads(svs, GUILD) == before
 
     stranger = _Cog(svs, False)
     denied = _submit(mr.LeadModal(stranger, True), "30", stranger)
     assert mr.SET_DENIED in denied.sent[0]["content"]
-    assert mr.list_leads(svs) == before
+    assert mr.list_leads(svs, GUILD) == before
 
 
 def test_stop_and_resume_update_the_reminder_in_place(tmp_path, monkeypatch):
@@ -656,7 +643,7 @@ def test_slot_reminders_sits_beside_time_slot_mode(monkeypatch):
     positions = [edited["embed"].description.index(f"**{label}**") for label in labels[:2]]
     assert positions == sorted(positions)
     assert f"`{LEAD}`" in edited["embed"].description
-    assert mr.list_leads(svs) == [LEAD]
+    assert mr.list_leads(svs, GUILD) == [LEAD]
 
 
 def test_someone_who_is_not_a_global_admin_cannot_change_slot_reminders():
@@ -670,7 +657,7 @@ def test_someone_who_is_not_a_global_admin_cannot_change_slot_reminders():
     assert response.sent[0]["content"] == f"{theme.deniedIcon} {mr.SET_DENIED}"
     assert response.sent[0]["ephemeral"] is True
     assert response.edited == []
-    assert mr.list_leads(svs) == [LEAD]
+    assert mr.list_leads(svs, GUILD) == [LEAD]
 
 
 def test_startup_registers_the_stop_and_resume_views(tmp_path, monkeypatch):
@@ -709,8 +696,60 @@ def test_startup_registers_the_stop_and_resume_views(tmp_path, monkeypatch):
 
 def test_removing_the_last_lead_queues_nothing():
     svs, users, bot = _world()
-    assert mr.remove_lead(svs, LEAD) is None
-    assert mr.list_leads(svs) == []
+    assert mr.remove_lead(svs, GUILD, LEAD) is None
+    assert mr.list_leads(svs, GUILD) == []
     asyncio.run(mr.run_once(bot, now=_instant() - 60, svs=svs, users=users))
     assert bot.user.sent == []
     assert _sent_rows(svs) == []
+
+
+def test_each_server_keeps_its_own_times_and_its_own_reminders():
+    svs, users, bot = _world()
+    svs.execute(
+        "INSERT INTO reference (guild_id, context, context_id) VALUES (?, ?, ?)",
+        (OTHER_GUILD, f"{DAY} date", UNIX),
+    )
+    _book(svs, 1, "02:00", guild_id=OTHER_GUILD)
+    assert mr.list_leads(svs, OTHER_GUILD) == []
+    assert mr.add_lead(svs, OTHER_GUILD, 60) is None
+    assert mr.list_leads(svs, GUILD) == [LEAD]
+    assert mr.list_leads(svs, OTHER_GUILD) == [60]
+
+    here = _instant()
+    there = _instant(time_slot="02:00")
+    asyncio.run(mr.run_once(bot, now=here - LEAD * 60, svs=svs, users=users))
+    asyncio.run(mr.run_once(bot, now=there - 60 * 60, svs=svs, users=users))
+    assert _dms(bot) == [_sentence(here), _sentence(there, "02:00")]
+    assert sorted(row[:4] for row in _sent_rows(svs)) == [(DAY, 1, here, LEAD), (DAY, 1, there, 60)]
+
+
+def test_a_reminder_names_the_server_it_came_from():
+    assert mr.dm_text(DAY, SLOT, UNIX, "North") == (
+        f"Your **{DAY}** slot in **North** starts <t:{UNIX}:R>, at `{SLOT}` UTC (<t:{UNIX}:t> your time)."
+    )
+
+
+def test_the_closed_dm_line_goes_to_that_servers_log():
+    svs, users, bot = _world(fail=True)
+    asyncio.run(mr.run_once(bot, now=_instant() - 60, svs=svs, users=users))
+    assert bot.log.guilds == [GUILD]
+
+
+def test_existing_reminder_times_move_onto_the_pinned_server():
+    svs = sqlite3.connect(":memory:")
+    svs.executescript(
+        """CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT, alliance INTEGER,
+               PRIMARY KEY (fid, appointment_type));
+           CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER);
+           INSERT INTO reference VALUES ('minister guild id', 1);
+           CREATE TABLE minister_reminder_leads (minutes INTEGER PRIMARY KEY);
+           INSERT INTO minister_reminder_leads VALUES (15);
+           CREATE TABLE minister_reminder_sent (appointment_type TEXT NOT NULL, fid INTEGER NOT NULL,
+               slot_unix INTEGER NOT NULL, lead_minutes INTEGER NOT NULL, outcome TEXT NOT NULL,
+               PRIMARY KEY (appointment_type, fid, slot_unix, lead_minutes));
+           INSERT INTO minister_reminder_sent VALUES ('Construction Day', 1, 100, 15, 'sent');"""
+    )
+    assert scope_minister_tables(svs) is True
+    mr.ensure_schema(svs)
+    assert mr.list_leads(svs, GUILD) == [LEAD]
+    assert svs.execute("SELECT guild_id, fid FROM minister_reminder_sent").fetchall() == [(GUILD, 1)]

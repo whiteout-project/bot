@@ -8,6 +8,8 @@ import re
 import sqlite3
 from datetime import date, datetime, time, timezone
 
+from .minister_signup import get_reference, remove_reference, set_reference
+
 STYLE_KEY = "timestamp style"
 
 # Label, stored value, dropdown description. Off deletes the row. The other
@@ -34,33 +36,28 @@ def choice_name(letter) -> str:
     return _LETTERS[letter]
 
 
-def read_style(db) -> str | None:
+def read_style(db, guild_id: int) -> str | None:
     """The Discord style letter, or None for Off. A miss does not insert a row.
 
-    The letter is text in the integer ``context_id`` column. Do not coerce it
-    with ``int``. A stored ``d``, ``D``, or any other letter outside the
-    choices is Off.
+    The letter is text in the integer ``context_id`` column. A stored ``d``,
+    ``D``, or any other letter outside the choices is Off.
     """
-    row = db.execute("SELECT context_id FROM reference WHERE context=?", (STYLE_KEY,)).fetchone()
-    if row is None or row[0] is None:
-        return None
-    letter = row[0]
+    letter = get_reference(db, guild_id, STYLE_KEY)
     if isinstance(letter, str) and letter in _LETTERS:
         return letter
     return None
 
 
-def save_style(conn: sqlite3.Connection, value: str) -> str:
-    """Store one style. Off removes the row. Returns the choice's label."""
+def save_style(conn: sqlite3.Connection, guild_id: int, value: str) -> str:
+    """Store one style for this server. Off removes the row. Returns the choice's label."""
     if value == OFF_VALUE:
-        conn.execute("DELETE FROM reference WHERE context=?", (STYLE_KEY,))
+        remove_reference(conn, guild_id, STYLE_KEY)
         conn.commit()
         return CHOICES[0][0]
     label = _LETTERS.get(value)
     if label is None:
         raise ValueError(value)
-    conn.execute("REPLACE INTO reference (context, context_id) VALUES (?, ?)", (STYLE_KEY, value))
-    conn.commit()
+    set_reference(conn, guild_id, STYLE_KEY, value)
     return label
 
 

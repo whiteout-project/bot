@@ -10,6 +10,7 @@ import pytest
 
 import cogs.minister_post as mp
 from cogs.minister_signup import (
+    scope_minister_tables,
     application_count,
     book_slot,
     ensure_signup_schema,
@@ -23,6 +24,8 @@ from cogs.minister_signup import (
     withdraw_application,
 )
 
+GUILD = 1
+
 TRAINING = "Troops Training Day"
 DAY = "Research Day"
 NOW = "2026-11-15T12:00:00+00:00"
@@ -32,11 +35,15 @@ LATER = "2026-11-15T13:00:00+00:00"
 def _create_svs(db):
     db.execute("""CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT,
         alliance INTEGER, PRIMARY KEY (fid, appointment_type))""")
-    db.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS reference (context TEXT PRIMARY KEY, context_id INTEGER)")
     db.execute("""CREATE TABLE minister_archive_appointments (archive_id INTEGER, fid INTEGER,
         appointment_type TEXT, time TEXT)""")
+    db.execute("INSERT INTO reference VALUES ('minister guild id', ?)", (GUILD,))
     db.execute("INSERT INTO reference VALUES ('slot_mode', 1)")
+    scope_minister_tables(db)
     ensure_signup_schema(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS minister_archives (archive_id INTEGER PRIMARY KEY,
+        guild_id INTEGER NOT NULL, archive_name TEXT)""")
 
 
 def slot_owner(conn, appointment_type, time):
@@ -55,8 +62,8 @@ def conn():
 
 @pytest.fixture
 def conn_published_1415(conn):
-    save_application(conn, 7, TRAINING, 13, 20, {"Training speedups": 120}, "button", NOW)
-    book_slot(conn, 7, TRAINING, "14:15", "LOL", 0, "button")
+    save_application(conn, GUILD, 7, TRAINING, 13, 20, {"Training speedups": 120}, "button", NOW)
+    book_slot(conn, GUILD, 7, TRAINING, "14:15", "LOL", 0, "button")
     return conn
 
 
@@ -67,72 +74,72 @@ def test_in_window(t, f, u, ok):
 
 
 def test_window_edit_keeps_fitting_slot(conn_published_1415):
-    save_application(conn_published_1415, 7, TRAINING, 13, 16, {}, "button", LATER)
+    save_application(conn_published_1415, GUILD, 7, TRAINING, 13, 16, {}, "button", LATER)
     assert slot_owner(conn_published_1415, TRAINING, "14:15") == 7
-    assert get_application(conn_published_1415, 7, TRAINING)["flagged_time"] is None
+    assert get_application(conn_published_1415, GUILD, 7, TRAINING)["flagged_time"] is None
 
 
 def test_window_edit_frees_slot_that_no_longer_fits(conn_published_1415):
-    save_application(conn_published_1415, 7, TRAINING, 18, 22, {}, "button", LATER)
+    save_application(conn_published_1415, GUILD, 7, TRAINING, 18, 22, {}, "button", LATER)
     assert slot_owner(conn_published_1415, TRAINING, "14:15") is None
-    assert get_application(conn_published_1415, 7, TRAINING)["flagged_time"]
+    assert get_application(conn_published_1415, GUILD, 7, TRAINING)["flagged_time"]
 
 
 def test_values_edit_keeps_a_leader_placement_outside_the_hours(conn):
-    save_application(conn, 7, TRAINING, 5, 8, {"Training speedups": 200}, "button", NOW)
-    book_slot(conn, 7, TRAINING, "00:00", "LOL", 0, "leader")
+    save_application(conn, GUILD, 7, TRAINING, 5, 8, {"Training speedups": 200}, "button", NOW)
+    book_slot(conn, GUILD, 7, TRAINING, "00:00", "LOL", 0, "leader")
     conn.execute("UPDATE minister_applications SET draft_time = '00:00' WHERE fid = 7")
-    save_application(conn, 7, TRAINING, 5, 8, {"Training speedups": 2000}, "button", LATER)
+    save_application(conn, GUILD, 7, TRAINING, 5, 8, {"Training speedups": 2000}, "button", LATER)
     assert slot_owner(conn, TRAINING, "00:00") == 7
-    application = get_application(conn, 7, TRAINING)
+    application = get_application(conn, GUILD, 7, TRAINING)
     assert application["draft_time"] == "00:00" and application["flagged_time"] is None
 
 
 def test_withdraw_frees_slot(conn_published_1415):
-    save_application(conn_published_1415, 7, TRAINING, 18, 22, {}, "button", LATER)
-    withdraw_application(conn_published_1415, 7, TRAINING)
+    save_application(conn_published_1415, GUILD, 7, TRAINING, 18, 22, {}, "button", LATER)
+    withdraw_application(conn_published_1415, GUILD, 7, TRAINING)
     assert slot_owner(conn_published_1415, TRAINING, "14:15") is None
-    assert get_application(conn_published_1415, 7, TRAINING) is None
+    assert get_application(conn_published_1415, GUILD, 7, TRAINING) is None
 
 
 @pytest.mark.parametrize("time,kept", [("01:45", True), ("12:00", False)])
 def test_wrapping_window_keeps_or_frees_published_slot(conn, time, kept):
-    save_application(conn, 7, TRAINING, 13, 20, {}, "button", NOW)
-    book_slot(conn, 7, TRAINING, time, "LOL", 0, "button")
-    save_application(conn, 7, TRAINING, 20, 3, {}, "button", LATER)
+    save_application(conn, GUILD, 7, TRAINING, 13, 20, {}, "button", NOW)
+    book_slot(conn, GUILD, 7, TRAINING, time, "LOL", 0, "button")
+    save_application(conn, GUILD, 7, TRAINING, 20, 3, {}, "button", LATER)
     assert (slot_owner(conn, TRAINING, time) == 7) is kept
-    assert (get_application(conn, 7, TRAINING)["flagged_time"] is None) is kept
+    assert (get_application(conn, GUILD, 7, TRAINING)["flagged_time"] is None) is kept
 
 
 def test_edit_keeps_original_submitted_at_and_stores_values(conn_published_1415):
-    save_application(conn_published_1415, 7, TRAINING, 14, 18, {"Training speedups": 300}, "button", LATER)
-    application = get_application(conn_published_1415, 7, TRAINING)
+    save_application(conn_published_1415, GUILD, 7, TRAINING, 14, 18, {"Training speedups": 300}, "button", LATER)
+    application = get_application(conn_published_1415, GUILD, 7, TRAINING)
     assert application["submitted_at"] == NOW
     assert (application["window_from"], application["window_until"]) == (14, 18)
     assert application["values"] == {"Training speedups": 300}
 
 
 def test_draft_time_kept_only_inside_new_window(conn):
-    save_application(conn, 7, TRAINING, 13, 20, {}, "button", NOW)
+    save_application(conn, GUILD, 7, TRAINING, 13, 20, {}, "button", NOW)
     conn.execute("UPDATE minister_applications SET draft_time = '14:15'")
-    save_application(conn, 7, TRAINING, 14, 16, {}, "button", NOW)
-    assert get_application(conn, 7, TRAINING)["draft_time"] == "14:15"
-    save_application(conn, 7, TRAINING, 16, 20, {}, "button", NOW)
-    assert get_application(conn, 7, TRAINING)["draft_time"] is None
+    save_application(conn, GUILD, 7, TRAINING, 14, 16, {}, "button", NOW)
+    assert get_application(conn, GUILD, 7, TRAINING)["draft_time"] == "14:15"
+    save_application(conn, GUILD, 7, TRAINING, 16, 20, {}, "button", NOW)
+    assert get_application(conn, GUILD, 7, TRAINING)["draft_time"] is None
 
 
 def test_application_count_per_day(conn):
-    save_application(conn, 7, TRAINING, 13, 20, {}, "button", NOW)
-    save_application(conn, 8, TRAINING, 13, 20, {}, "button", NOW)
-    save_application(conn, 8, DAY, 13, 20, {}, "button", NOW)
-    assert application_count(conn, TRAINING) == 2 and application_count(conn, DAY) == 1
+    save_application(conn, GUILD, 7, TRAINING, 13, 20, {}, "button", NOW)
+    save_application(conn, GUILD, 8, TRAINING, 13, 20, {}, "button", NOW)
+    save_application(conn, GUILD, 8, DAY, 13, 20, {}, "button", NOW)
+    assert application_count(conn, GUILD, TRAINING) == 2 and application_count(conn, GUILD, DAY) == 1
 
 
 @pytest.mark.parametrize("labels", [["Gems", " "], ["Gems", "gems"], [""]])
 def test_set_fields_rejects_empty_and_duplicate_labels(conn, labels):
     fields = [{"label": label, "hint": "", "rank_by": int(index == 0)} for index, label in enumerate(labels)]
     with pytest.raises(ValueError):
-        set_fields(conn, DAY, fields)
+        set_fields(conn, GUILD, DAY, fields)
 
 
 # --- Flow through the cog --------------------------------------------------------------------
@@ -155,7 +162,7 @@ class FakeResponse:
 def fake_interaction(user_id=3, private=True, modal_submit=False):
     message = SimpleNamespace(flags=SimpleNamespace(ephemeral=private))
     kind = discord.InteractionType.modal_submit if modal_submit else discord.InteractionType.component
-    return SimpleNamespace(user=SimpleNamespace(id=user_id, display_name="Tester"), message=message,
+    return SimpleNamespace(user=SimpleNamespace(id=user_id, display_name="Tester"), guild=SimpleNamespace(id=GUILD), message=message,
                            response=FakeResponse(), type=kind)
 
 
@@ -181,16 +188,16 @@ def cog(tmp_path, monkeypatch):
     monkeypatch.setattr(mp, "utc_now", lambda: datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc))
     logged = []
 
-    async def log_change(action_type, user, **details):
+    async def log_change(guild_id, action_type, user, **details):
         logged.append((action_type, details))
     schedule = SimpleNamespace(log_change=log_change)
     post = mp.MinisterPost(SimpleNamespace(get_cog=lambda name: schedule if name == "MinisterSchedule" else None))
-    set_setting(post.svs_conn, "mode", "apply")
-    set_fields(post.svs_conn, DAY, [{"label": "Research speedups", "hint": "days", "rank_by": 1},
+    set_setting(post.svs_conn, GUILD, "mode", "apply")
+    set_fields(post.svs_conn, GUILD, DAY, [{"label": "Research speedups", "hint": "days", "rank_by": 1},
                                     {"label": "Gems", "hint": "count", "rank_by": 0}])
     post.refreshed, post.logged = [], logged
 
-    async def refresh(appointment_type):
+    async def refresh(guild_id, appointment_type):
         post.refreshed.append(appointment_type)
         return True
     post.refresh_day_post = refresh
@@ -232,7 +239,7 @@ def picked(select):
 
 
 def close_research_day(cog):
-    set_setting(cog.svs_conn, "closed_days", f'["{DAY}"]')
+    set_setting(cog.svs_conn, GUILD, "closed_days", f'["{DAY}"]')
 
 
 def submit(cog, interaction, window=(13, 20), answers=None):
@@ -252,13 +259,15 @@ def test_apply_form_is_one_pop_up_with_hours_and_fields(cog):
 
 
 def test_apply_form_prefills_around_usual_slot(cog):
+    cog.svs_conn.execute("CREATE TABLE IF NOT EXISTS minister_archives (archive_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, archive_name TEXT)")
+    cog.svs_conn.execute("INSERT INTO minister_archives (archive_id, guild_id, archive_name) VALUES (1, ?, 'SvS')", (GUILD,))
     cog.svs_conn.execute("INSERT INTO minister_archive_appointments (archive_id, fid, appointment_type, time) "
                          "VALUES (1, 1, ?, '23:15')", (DAY,))
     assert [picked(s) for s in selects(open_form(cog))] == [["22"], ["1"]]
 
 
 def test_apply_form_prefills_from_application(cog):
-    save_application(cog.svs_conn, 1, DAY, 8, 12, {"Gems": 5}, "button", NOW)
+    save_application(cog.svs_conn, GUILD, 1, DAY, 8, 12, {"Gems": 5}, "button", NOW)
     modal = open_form(cog)
     assert [picked(s) for s in selects(modal)] == [["8"], ["12"]]
     assert [i.default for i in modal.inputs] == [None, "5"]
@@ -276,7 +285,7 @@ def test_submitting_the_form_saves_the_application(cog):
     fill(modal, (13, 20), ["1.5k", "200"])
     interaction = fake_interaction(modal_submit=True)
     run(modal.on_submit(interaction))
-    application = get_application(cog.svs_conn, 1, DAY)
+    application = get_application(cog.svs_conn, GUILD, 1, DAY)
     assert (application["window_from"], application["window_until"]) == (13, 20)
     assert application["values"] == {"Research speedups": 1500, "Gems": 200}
 
@@ -290,7 +299,7 @@ def test_a_problem_offers_try_again_with_everything_kept(cog, window, answers, p
     fill(modal, window, answers)
     interaction = fake_interaction(modal_submit=True)
     run(modal.on_submit(interaction))
-    assert get_application(cog.svs_conn, 1, DAY) is None
+    assert get_application(cog.svs_conn, GUILD, 1, DAY) is None
     assert shown_text(interaction) == problem and shown_labels(interaction) == ["Try again"]
     retry = fake_interaction()
     run(interaction.response.shown["view"].clicked(retry))
@@ -312,7 +321,7 @@ def test_after_a_first_sign_up_pop_up_the_form_waits_for_continue(cog):
 def test_submit_saves_confirms_and_refreshes(cog):
     interaction = fake_interaction()
     submit(cog, interaction)
-    application = get_application(cog.svs_conn, 1, DAY)
+    application = get_application(cog.svs_conn, GUILD, 1, DAY)
     assert application["values"] == {"Research speedups": 1500, "Gems": 200}
     assert application["source"] == "button" and application["submitted_at"].startswith("2026-11-15T12:00")
     text = shown_text(interaction)
@@ -324,7 +333,7 @@ def test_submit_saves_confirms_and_refreshes(cog):
 
 def test_window_edit_that_frees_slot_logs_and_says_so(cog):
     submit(cog, fake_interaction())
-    book_slot(cog.svs_conn, 1, DAY, "14:15", "LOL", 5, "button")
+    book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
     interaction = fake_interaction()
     submit(cog, interaction, window=(18, 22))
     assert "14:15" in shown_text(interaction) and mp.NO_SLOT_YET in shown_text(interaction)
@@ -333,7 +342,7 @@ def test_window_edit_that_frees_slot_logs_and_says_so(cog):
 
 def test_confirmation_shows_assigned_slot(cog):
     submit(cog, fake_interaction())
-    book_slot(cog.svs_conn, 1, DAY, "14:15", "LOL", 5, "button")
+    book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
     interaction = fake_interaction(private=False)
     run(cog.show_my_slot(interaction, DAY))
     assert "**Your slot:** 14:15 UTC" in shown_text(interaction)
@@ -365,11 +374,11 @@ def test_edit_application_opens_the_filled_in_form(cog):
 
 def test_withdraw_removes_application_and_slot(cog):
     submit(cog, fake_interaction())
-    book_slot(cog.svs_conn, 1, DAY, "14:15", "LOL", 5, "button")
+    book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
     interaction = fake_interaction()
     run(mp.ApplicationView(cog, DAY, 1).withdraw_clicked(interaction))
     assert shown_text(interaction) == mp.APPLICATION_WITHDRAWN.format(day=DAY)
-    assert get_application(cog.svs_conn, 1, DAY) is None and slot_owner(cog.svs_conn, DAY, "14:15") is None
+    assert get_application(cog.svs_conn, GUILD, 1, DAY) is None and slot_owner(cog.svs_conn, DAY, "14:15") is None
     assert cog.logged[-1][0] == "remove"
 
 
@@ -378,7 +387,7 @@ def test_submit_after_closing_is_refused(cog):
     interaction = fake_interaction()
     submit(cog, interaction)
     assert shown_text(interaction) == mp.SIGNUPS_CLOSED.format(day=DAY)
-    assert get_application(cog.svs_conn, 1, DAY) is None
+    assert get_application(cog.svs_conn, GUILD, 1, DAY) is None
 
 
 def test_stale_fcfs_button_in_apply_mode_points_to_apply(cog):
@@ -389,17 +398,17 @@ def test_stale_fcfs_button_in_apply_mode_points_to_apply(cog):
 
 
 def test_stale_apply_button_in_fcfs_mode_points_to_sign_up(cog):
-    set_setting(cog.svs_conn, "mode", "fcfs")
+    set_setting(cog.svs_conn, GUILD, "mode", "fcfs")
     interaction = fake_interaction()
     submit(cog, interaction)
     assert shown_text(interaction) == mp.MODE_SWITCHED["fcfs"].format(day=DAY)
 
 
 def test_apply_header_counts_applications(cog):
-    set_day_number(cog.svs_conn, DAY, 2)
+    set_day_number(cog.svs_conn, GUILD, DAY, 2)
     submit(cog, fake_interaction())
-    save_application(cog.svs_conn, 2, DAY, 1, 4, {}, "button", NOW)
-    assert "· 2 applied" in cog.build_day_embed(DAY).description
+    save_application(cog.svs_conn, GUILD, 2, DAY, 1, 4, {}, "button", NOW)
+    assert "· 2 applied" in cog.build_day_embed(GUILD, DAY).description
 
 
 def test_apply_click_starts_identity_flow(cog):
@@ -417,7 +426,7 @@ def test_applications_post_to_the_minister_log_channel(cog, monkeypatch):
 
     async def avatar(fid):
         return "https://example.invalid/avatar.png"
-    cog.svs_conn.execute("INSERT INTO reference VALUES ('minister log channel', 55)")
+    cog.svs_conn.execute("INSERT INTO reference (guild_id, context, context_id) VALUES (?, 'minister log channel', 55)", (GUILD,))
     cog.svs_conn.commit()
     cog.bot.get_channel = lambda channel_id: SimpleNamespace(send=send)
     monkeypatch.setattr(mp, "log_avatar_url", avatar)

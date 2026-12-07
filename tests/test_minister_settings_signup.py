@@ -8,7 +8,9 @@ import pytest
 import cogs.minister_menu as mm
 import cogs.minister_post as mp
 from cogs.minister_schedule import ChannelSelect
-from cogs.minister_signup import ensure_signup_schema, get_setting, set_setting
+from cogs.minister_signup import get_reference, scope_minister_tables, ensure_signup_schema, get_setting, set_setting
+
+GUILD = 1
 
 DAYS = ["Construction Day", "Research Day", "Troops Training Day"]
 
@@ -37,7 +39,7 @@ class FakeInteraction:
     def __init__(self, parent_message=None):
         self.response = FakeResponse()
         self.user = SimpleNamespace(id=1)
-        self.guild = None
+        self.guild = SimpleNamespace(id=GUILD, get_channel=lambda channel_id: None)
         self.message = parent_message
         self.deleted = False
 
@@ -69,7 +71,7 @@ class RefreshSpy:
     def __init__(self):
         self.days = []
 
-    async def refresh_days(self, days):
+    async def refresh_days(self, guild_id, days):
         self.days.extend(days)
         return True
 
@@ -79,12 +81,13 @@ def svs(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "db").mkdir()
     with closing(sqlite3.connect(tmp_path / "db" / "svs.sqlite")) as setup:
-        setup.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
+        setup.execute("CREATE TABLE IF NOT EXISTS reference (context TEXT PRIMARY KEY, context_id INTEGER)")
         setup.execute("""CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT,
             alliance INTEGER, PRIMARY KEY (fid, appointment_type))""")
         setup.execute("CREATE TABLE minister_archive_appointments (archive_id INTEGER, fid INTEGER)")
         setup.commit()
     conn = sqlite3.connect(tmp_path / "db" / "svs.sqlite", check_same_thread=False)
+    scope_minister_tables(conn)
     ensure_signup_schema(conn)
     yield conn
     conn.close()
@@ -123,114 +126,114 @@ def _child(view, label=None, kind=None):
 
 def test_first_day_channel_sets_fcfs(svs, monkeypatch):
     _choose_channel(monkeypatch, "Research Day channel")
-    assert get_setting(svs, "mode") == "fcfs"
-    assert get_setting(svs, "archive_mode") == "automatic"
+    assert get_setting(svs, GUILD, "mode") == "fcfs"
+    assert get_setting(svs, GUILD, "archive_mode") == "automatic"
 
 
 def test_log_channel_does_not_set_mode(svs, monkeypatch):
     _choose_channel(monkeypatch, "minister log channel")
-    assert get_setting(svs, "mode") is None
+    assert get_setting(svs, GUILD, "mode") is None
 
 
 def test_existing_install_with_mode_off_keeps_it(svs, monkeypatch):
-    svs.execute("INSERT INTO reference VALUES ('Research Day channel', 5)")
-    set_setting(svs, "mode", "off")
+    svs.execute("INSERT INTO reference (guild_id, context, context_id) VALUES (?, 'Research Day channel', 5)", (GUILD,))
+    set_setting(svs, GUILD, "mode", "off")
     _choose_channel(monkeypatch, "Construction Day channel")
-    assert get_setting(svs, "mode") == "off"
+    assert get_setting(svs, GUILD, "mode") == "off"
 
 
 def test_mode_select_opens_confirm_without_saving(cog, monkeypatch):
-    select = _child(mm.SignupSettingsView(cog), kind=mm.ModeSelect)
+    select = _child(mm.SignupSettingsView(cog, GUILD), kind=mm.ModeSelect)
     monkeypatch.setattr(mm.ModeSelect, "values", property(lambda self: ["apply"]))
     interaction = FakeInteraction(FakeParentMessage())
     _run(select.callback(interaction))
     sent = interaction.response.sent[0]
     assert sent["ephemeral"] and "kept" in sent["embed"].description
     assert isinstance(sent["view"], mm.ModeConfirmView) and sent["view"].timeout == mm.confirm_timeout()
-    assert get_setting(cog.svs_conn, "mode") is None
+    assert get_setting(cog.svs_conn, GUILD, "mode") is None
 
 
 def test_mode_change_refreshes_posts(cog, spy):
     parent = FakeParentMessage()
-    confirm = mm.ModeConfirmView(cog, "apply", FakeInteraction(parent))
+    confirm = mm.ModeConfirmView(cog, GUILD, "apply", FakeInteraction(parent))
     interaction = FakeInteraction()
     _run(_child(confirm, "Confirm").callback(interaction))
-    assert get_setting(cog.svs_conn, "mode") == "apply"
+    assert get_setting(cog.svs_conn, GUILD, "mode") == "apply"
     assert spy.days == DAYS
     assert parent.edits and parent.edits[0]["content"] is None and parent.edits[0]["embed"] is not None
     assert interaction.deleted
 
 
 def test_mode_cancel_dismisses_and_keeps_mode(cog, spy):
-    set_setting(cog.svs_conn, "mode", "fcfs")
+    set_setting(cog.svs_conn, GUILD, "mode", "fcfs")
     parent = FakeParentMessage()
-    confirm = mm.ModeConfirmView(cog, "off", FakeInteraction(parent))
+    confirm = mm.ModeConfirmView(cog, GUILD, "off", FakeInteraction(parent))
     interaction = FakeInteraction()
     _run(_child(confirm, "Cancel").callback(interaction))
-    assert get_setting(cog.svs_conn, "mode") == "fcfs" and spy.days == [] and interaction.deleted
+    assert get_setting(cog.svs_conn, GUILD, "mode") == "fcfs" and spy.days == [] and interaction.deleted
     mode_select = _child(parent.edits[0]["view"], kind=mm.ModeSelect)
     assert [option.value for option in mode_select.options if option.default] == ["fcfs"]
 
 
 def test_open_registration_toggles(cog):
-    button = _child(mm.SignupSettingsView(cog), "Open Registration: Off")
+    button = _child(mm.SignupSettingsView(cog, GUILD), "Open Registration: Off")
     _run(button.callback(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "open_registration") == "1"
+    assert get_setting(cog.svs_conn, GUILD, "open_registration") == "1"
     _run(button.callback(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "open_registration") == "0"
+    assert get_setting(cog.svs_conn, GUILD, "open_registration") == "0"
 
 
 def test_auto_cycle_toggles_between_modes(cog):
-    button = _child(mm.SignupSettingsView(cog), "Auto-Cycle: Off")
+    button = _child(mm.SignupSettingsView(cog, GUILD), "Auto-Cycle: Off")
     _run(button.callback(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "archive_mode") == "automatic"
+    assert get_setting(cog.svs_conn, GUILD, "archive_mode") == "automatic"
     _run(button.callback(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "archive_mode") == "manual"
+    assert get_setting(cog.svs_conn, GUILD, "archive_mode") == "manual"
 
 
 @pytest.mark.parametrize("text,saved", [("0", "0"), ("24", "24"), (" 72 ", "72")])
 def test_close_time_accepts_whole_hours(cog, text, saved):
-    modal = mm.CloseTimeModal(cog)
+    modal = mm.CloseTimeModal(cog, GUILD)
     modal.hours._value = text
     _run(modal.on_submit(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "close_offset_hours") == saved
+    assert get_setting(cog.svs_conn, GUILD, "close_offset_hours") == saved
 
 
 @pytest.mark.parametrize("text", ["-1", "73", "2.5", "abc", "", "²"])
 def test_close_time_refuses_anything_else(cog, text):
-    set_setting(cog.svs_conn, "close_offset_hours", "5")
-    modal = mm.CloseTimeModal(cog)
+    set_setting(cog.svs_conn, GUILD, "close_offset_hours", "5")
+    modal = mm.CloseTimeModal(cog, GUILD)
     modal.hours._value = text
     interaction = FakeInteraction()
     _run(modal.on_submit(interaction))
-    assert get_setting(cog.svs_conn, "close_offset_hours") == "5"
+    assert get_setting(cog.svs_conn, GUILD, "close_offset_hours") == "5"
     assert cog.shown == [mm.CLOSE_TIME_REFUSAL] and not interaction.response.sent
 
 
 def test_leaders_channel_saved(cog, monkeypatch):
-    select = _child(mm.SignupSettingsView(cog), kind=mm.LeadersChannelSelect)
+    select = _child(mm.SignupSettingsView(cog, GUILD), kind=mm.LeadersChannelSelect)
     monkeypatch.setattr(mm.LeadersChannelSelect, "values", property(lambda self: [SimpleNamespace(id=321)]))
     _run(select.callback(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "leaders_channel") == "321"
+    assert get_setting(cog.svs_conn, GUILD, "leaders_channel") == "321"
 
 
 def test_leader_role_saved_and_cleared(cog, monkeypatch):
-    select = _child(mm.SignupSettingsView(cog), kind=mm.LeaderRoleSelect)
+    select = _child(mm.SignupSettingsView(cog, GUILD), kind=mm.LeaderRoleSelect)
     assert select.min_values == 0
     monkeypatch.setattr(mm.LeaderRoleSelect, "values", property(lambda self: [SimpleNamespace(id=55)]))
     _run(select.callback(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "leader_role") == "55"
-    shown = _child(mm.SignupSettingsView(cog), kind=mm.LeaderRoleSelect)
+    assert get_setting(cog.svs_conn, GUILD, "leader_role") == "55"
+    shown = _child(mm.SignupSettingsView(cog, GUILD), kind=mm.LeaderRoleSelect)
     assert [value.id for value in shown.default_values] == [55]
     monkeypatch.setattr(mm.LeaderRoleSelect, "values", property(lambda self: []))
     _run(select.callback(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "leader_role") is None
+    assert get_setting(cog.svs_conn, GUILD, "leader_role") is None
 
 
 def test_embed_lists_controls_in_order_with_current_values(svs):
-    set_setting(svs, "mode", "fcfs")
-    set_setting(svs, "close_offset_hours", "3")
-    text = mm.signup_settings_embed(svs).description
+    set_setting(svs, GUILD, "mode", "fcfs")
+    set_setting(svs, GUILD, "close_offset_hours", "3")
+    text = mm.signup_settings_embed(svs, GUILD).description
     names = ("Mode", "Leaders Channel", "Leader Role", "Open Registration", "Auto-Cycle", "Close Time")
     positions = [text.index(f"**{name}**") for name in names]
     assert positions == sorted(positions)
@@ -238,16 +241,16 @@ def test_embed_lists_controls_in_order_with_current_values(svs):
 
 
 def test_embed_notice_shown_first(svs):
-    assert mm.signup_settings_embed(svs, "Nope").description.startswith("Nope")
+    assert mm.signup_settings_embed(svs, GUILD, "Nope").description.startswith("Nope")
 
 
 def test_back_returns_to_settings(cog):
-    _run(_child(mm.SignupSettingsView(cog), "Back").callback(FakeInteraction()))
+    _run(_child(mm.SignupSettingsView(cog, GUILD), "Back").callback(FakeInteraction()))
     assert cog.shown == ["settings"]
 
 
 def test_settings_view_rows_fit(cog):
-    view = mm.SignupSettingsView(cog)
+    view = mm.SignupSettingsView(cog, GUILD)
     assert view.timeout == mm.menu_timeout()
     rows = {}
     for child in view.children:
@@ -259,13 +262,13 @@ def test_settings_view_rows_fit(cog):
 def test_non_admin_is_refused_everywhere(cog, monkeypatch):
     monkeypatch.setattr(mm.PermissionManager, "is_admin", staticmethod(lambda user_id: (False, False)))
     interaction = FakeInteraction(FakeParentMessage())
-    assert _run(mm.SignupSettingsView(cog).interaction_check(interaction)) is False
+    assert _run(mm.SignupSettingsView(cog, GUILD).interaction_check(interaction)) is False
     assert "permission" in interaction.response.sent[0]["content"]
-    assert _run(mm.ModeConfirmView(cog, "apply", interaction).interaction_check(FakeInteraction())) is False
-    modal = mm.CloseTimeModal(cog)
+    assert _run(mm.ModeConfirmView(cog, GUILD, "apply", interaction).interaction_check(FakeInteraction())) is False
+    modal = mm.CloseTimeModal(cog, GUILD)
     modal.hours._value = "5"
     _run(modal.on_submit(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "close_offset_hours") is None
+    assert get_setting(cog.svs_conn, GUILD, "close_offset_hours") is None
 
 
 def test_refresh_error_does_not_fail_confirm(cog):
@@ -274,8 +277,8 @@ def test_refresh_error_does_not_fail_confirm(cog):
     post = mp.MinisterPost.__new__(mp.MinisterPost)
     post.waiting_refreshes, post.day_channel = set(), boom
     cog.bot = SimpleNamespace(get_cog=lambda name: post)
-    _run(_child(mm.ModeConfirmView(cog, "apply", FakeInteraction(FakeParentMessage())), "Confirm").callback(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "mode") == "apply"
+    _run(_child(mm.ModeConfirmView(cog, GUILD, "apply", FakeInteraction(FakeParentMessage())), "Confirm").callback(FakeInteraction()))
+    assert get_setting(cog.svs_conn, GUILD, "mode") == "apply"
 
 
 def test_settings_menu_has_signups_button():
@@ -289,15 +292,15 @@ def test_race_loser_with_no_free_slot_keeps_taken_notice(tmp_path, monkeypatch):
     _make_dbs(tmp_path)
     cog = mp.MinisterPost(_fake_bot(None))
     try:
-        monkeypatch.setattr(cog, "can_change", lambda day, mode="fcfs", state=None: True)
-        monkeypatch.setattr(cog, "day_slots", lambda: ["12:00"])
-        cog.svs_conn.execute("INSERT INTO appointments (fid, appointment_type, time, alliance) VALUES (9, 'Research Day', '12:00', 5)")
+        monkeypatch.setattr(cog, "can_change", lambda guild_id, day, mode="fcfs", state=None: True)
+        monkeypatch.setattr(cog, "day_slots", lambda guild_id: ["12:00"])
+        cog.svs_conn.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 9, 'Research Day', '12:00', 5)")
         replies = []
 
         async def capture(interaction, title, text, view=None):
             replies.append(text)
         monkeypatch.setattr(mp, "reply_privately", capture)
-        _run(cog.show_pick_time(None, "Research Day", 1, notice=mp.SLOT_TAKEN))
+        _run(cog.show_pick_time(FakeInteraction(), "Research Day", 1, notice=mp.SLOT_TAKEN))
         assert replies[0].startswith(mp.SLOT_TAKEN) and "Every time on Research Day is taken" in replies[0]
     finally:
         cog.close_connections()
@@ -306,7 +309,7 @@ def test_race_loser_with_no_free_slot_keeps_taken_notice(tmp_path, monkeypatch):
 def test_alliance_admin_cannot_change_signups(cog, monkeypatch):
     monkeypatch.setattr(mm.PermissionManager, "is_admin", staticmethod(lambda user_id: (True, False)))
     interaction = FakeInteraction(FakeParentMessage())
-    assert _run(mm.SignupSettingsView(cog).interaction_check(interaction)) is False
+    assert _run(mm.SignupSettingsView(cog, GUILD).interaction_check(interaction)) is False
     assert "permission" in interaction.response.sent[0]["content"]
     assert _child(mm.MinisterSettingsView(SimpleNamespace(), SimpleNamespace(), False), "Sign-ups").disabled
 
@@ -315,14 +318,14 @@ def test_mode_change_refreshes_posts_when_parent_edit_fails(cog, spy):
     class GoneMessage:
         async def edit(self, **kwargs):
             raise mm.discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
-    confirm = mm.ModeConfirmView(cog, "apply", FakeInteraction(GoneMessage()))
+    confirm = mm.ModeConfirmView(cog, GUILD, "apply", FakeInteraction(GoneMessage()))
     _run(_child(confirm, "Confirm").callback(FakeInteraction()))
-    assert get_setting(cog.svs_conn, "mode") == "apply" and spy.days == DAYS
+    assert get_setting(cog.svs_conn, GUILD, "mode") == "apply" and spy.days == DAYS
 
 
 def test_close_time_says_one_hour(svs):
-    set_setting(svs, "close_offset_hours", "1")
-    assert "1 hour before the day starts" in mm.signup_settings_embed(svs).description
+    set_setting(svs, GUILD, "close_offset_hours", "1")
+    assert "1 hour before the day starts" in mm.signup_settings_embed(svs, GUILD).description
 
 
 def test_minister_settings_rows_balanced():
@@ -330,16 +333,15 @@ def test_minister_settings_rows_balanced():
     rows = {}
     for child in view.children:
         rows.setdefault(child.row, []).append(child.label)
-    assert list(rows.values()) == [["Update Names", "Time Slot Mode", "Slot Reminders"],
-                                   ["Sign-ups", "List Display", "Delete All Reservations"],
-                                   ["Clear Channels", "Delete Server ID", "Back"]]
+    assert list(rows.values()) == [["Update Names", "Time Slot Mode", "Slot Reminders", "Sign-ups"],
+                                   ["List Display", "Delete All Reservations", "Clear Channels", "Back"]]
 
 
 def test_minister_settings_embed_lists_every_button_in_order():
     text = _run(mm.minister_settings_embed("Done")).description
     assert text.startswith(f"{mm.theme.verifiedIcon} **Done**")
     names = ("Update Names", "Time Slot Mode", "Slot Reminders", "Sign-ups", "List Display",
-             "Delete All Reservations", "Clear Channels", "Delete Server ID")
+             "Delete All Reservations", "Clear Channels")
     positions = [text.index(f"**{name}**") for name in names]
     assert positions == sorted(positions)
 
@@ -351,36 +353,36 @@ def test_day_channel_select_offers_text_channels_only():
 
 def test_schema_without_reference_table_does_not_raise():
     conn = sqlite3.connect(":memory:")
+    scope_minister_tables(conn)
     ensure_signup_schema(conn)
-    assert get_setting(conn, "mode") is None
+    assert get_setting(conn, GUILD, "mode") is None
     conn.close()
 
 
 def test_failed_schema_setup_releases_the_database():
     conn = sqlite3.connect(":memory:")
+    conn.execute("""CREATE TABLE appointments (
+        guild_id INTEGER NOT NULL, fid INTEGER, appointment_type TEXT, time TEXT, alliance INTEGER,
+        PRIMARY KEY (guild_id, fid, appointment_type))""")
     conn.execute("CREATE TABLE minister_settings (setting_name TEXT PRIMARY KEY, setting_value TEXT)")
-    conn.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
-    conn.execute("INSERT INTO reference VALUES ('Research Day channel', 1)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS reference (
+        guild_id INTEGER NOT NULL, context TEXT NOT NULL, context_id INTEGER,
+        PRIMARY KEY (guild_id, context))""")
+    conn.execute("INSERT INTO reference (guild_id, context, context_id) VALUES (?, 'Research Day channel', 1)", (GUILD,))
     with pytest.raises(sqlite3.OperationalError):
+        scope_minister_tables(conn)
         ensure_signup_schema(conn)
     assert not conn.in_transaction
     conn.close()
 
 
 def test_day_channel_select_records_the_server(svs, monkeypatch):
-    seen = []
-
-    async def get_log_guild(guild):
-        seen.append(guild)
-        return guild
-    schedule = SimpleNamespace(get_log_guild=get_log_guild)
-    select = ChannelSelect(SimpleNamespace(get_cog=lambda name: schedule if name == "MinisterSchedule" else None),
-                           "Research Day channel")
+    select = ChannelSelect(SimpleNamespace(get_cog=lambda name: None), "Research Day channel")
     monkeypatch.setattr(ChannelSelect, "values", property(lambda self: [SimpleNamespace(id=77)]))
     interaction = FakeInteraction()
     interaction.guild = SimpleNamespace(id=42)
     _run(select.callback(interaction))
-    assert seen == [interaction.guild]
+    assert get_reference(svs, 42, "Research Day channel") == 77
 
 
 def test_first_day_channel_on_fresh_install_posts(tmp_path, monkeypatch):
@@ -398,13 +400,13 @@ def test_first_day_channel_on_fresh_install_posts(tmp_path, monkeypatch):
     try:
         monkeypatch.setattr(ChannelSelect, "values", property(lambda self: [SimpleNamespace(id=CHANNEL_ID)]))
         _run(ChannelSelect(bot, "Research Day channel").callback(FakeInteraction()))
-        assert len(channel.sent) == 1 and post.reference("Research Day") == NEW_MESSAGE_ID
+        assert len(channel.sent) == 1 and post.reference(GUILD, "Research Day") == NEW_MESSAGE_ID
     finally:
         post.close_connections()
 
 
 def test_close_time_save_refreshes_the_day_posts(cog, spy):
-    modal = mm.CloseTimeModal(cog)
+    modal = mm.CloseTimeModal(cog, GUILD)
     modal.hours._value = "6"
     _run(modal.on_submit(FakeInteraction()))
     assert spy.days == DAYS
@@ -427,7 +429,7 @@ def _slot_menu(svs, spy):
     async def show_time_slot_mode_menu(interaction, notice=None):
         menu.shown.append(notice)
     menu.show_time_slot_mode_menu = show_time_slot_mode_menu
-    svs.execute("INSERT OR REPLACE INTO reference VALUES ('slot_mode', 0)")
+    svs.execute("INSERT OR REPLACE INTO reference (guild_id, context, context_id) VALUES (?, 'slot_mode', 0)", (GUILD,))
     svs.commit()
     return menu
 
@@ -442,11 +444,11 @@ def _switch(menu):
 def test_slot_mode_switch_moves_drafts_and_refreshes_posts_without_bookings(svs, spy):
     from cogs.minister_signup import get_application, save_application, set_draft_time
     menu = _slot_menu(svs, spy)
-    save_application(svs, 7, "Research Day", 13, 20, {}, "button", "2026-11-15T12:00:00+00:00")
-    set_draft_time(svs, 7, "Research Day", "14:30")
+    save_application(svs, GUILD, 7, "Research Day", 13, 20, {}, "button", "2026-11-15T12:00:00+00:00")
+    set_draft_time(svs, GUILD, 7, "Research Day", "14:30")
     svs.commit()
     _switch(menu)
-    assert get_application(svs, 7, "Research Day")["draft_time"] == "14:15"
+    assert get_application(svs, GUILD, 7, "Research Day")["draft_time"] == "14:15"
     assert svs.execute("SELECT context_id FROM reference WHERE context = 'slot_mode'").fetchone()[0] == 1
     assert spy.days == DAYS and len(menu.shown) == 1 and "Switched to **Offset**" in menu.shown[0]
 
@@ -455,19 +457,19 @@ def test_slot_mode_switch_moves_flagged_times(svs, spy):
     from cogs.minister_leaders import flagged_players
     from cogs.minister_signup import save_application
     menu = _slot_menu(svs, spy)
-    save_application(svs, 7, "Research Day", 13, 20, {}, "button", "2026-11-15T12:00:00+00:00")
+    save_application(svs, GUILD, 7, "Research Day", 13, 20, {}, "button", "2026-11-15T12:00:00+00:00")
     svs.execute("UPDATE minister_applications SET flagged_time = '18:30' WHERE fid = 7")
     svs.commit()
     _switch(menu)
-    assert flagged_players(svs, "Research Day") == [(7, "18:15")]
+    assert flagged_players(svs, GUILD, "Research Day") == [(7, "18:15")]
 
 
 def test_slot_mode_switch_refuses_when_a_draft_collides_with_a_booking(svs, spy):
     from cogs.minister_signup import save_application, set_draft_time
     menu = _slot_menu(svs, spy)
-    svs.execute("INSERT INTO appointments (fid, appointment_type, time, alliance) VALUES (9, 'Research Day', '23:15', 0)")
-    save_application(svs, 7, "Research Day", 22, 2, {}, "button", "2026-11-15T12:00:00+00:00")
-    set_draft_time(svs, 7, "Research Day", "23:45")
+    svs.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 9, 'Research Day', '23:15', 0)")
+    save_application(svs, GUILD, 7, "Research Day", 22, 2, {}, "button", "2026-11-15T12:00:00+00:00")
+    set_draft_time(svs, GUILD, 7, "Research Day", "23:45")
     svs.commit()
     interaction = FakeInteraction()
     interaction.followup = FakeFollowup()
@@ -478,7 +480,7 @@ def test_slot_mode_switch_refuses_when_a_draft_collides_with_a_booking(svs, spy)
 
 def test_slot_mode_switch_refuses_when_old_duplicates_share_a_time(svs, spy):
     menu = _slot_menu(svs, spy)
-    svs.executemany("INSERT INTO appointments (fid, appointment_type, time, alliance) VALUES (?, 'Research Day', '14:30', 0)",
+    svs.executemany(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, ?, 'Research Day', '14:30', 0)",
                     [(7,), (8,)])
     svs.commit()
     interaction = _switch(menu)
@@ -486,18 +488,23 @@ def test_slot_mode_switch_refuses_when_old_duplicates_share_a_time(svs, spy):
     assert svs.execute("SELECT context_id FROM reference WHERE context = 'slot_mode'").fetchone()[0] == 0
 
 
-def test_new_schema_starts_the_cycle_clock(tmp_path):
-    from cogs.minister_signup import ensure_signup_schema
+def test_new_schema_starts_the_cycle_clock():
     db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE IF NOT EXISTS reference (context TEXT PRIMARY KEY, context_id INTEGER)")
+    db.execute("CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT, alliance INTEGER)")
+    db.execute("INSERT INTO reference VALUES ('minister guild id', ?)", (GUILD,))
+    db.execute("INSERT INTO reference VALUES ('Research Day channel', 1)")
+    scope_minister_tables(db)
     ensure_signup_schema(db)
-    first = get_setting(db, "cycle_started_at")
+    first = get_setting(db, GUILD, "cycle_started_at")
     assert first is not None
+    scope_minister_tables(db)
     ensure_signup_schema(db)
-    assert get_setting(db, "cycle_started_at") == first
+    assert get_setting(db, GUILD, "cycle_started_at") == first
 
 
 def test_auto_cycle_help_explains_the_cycle_in_plain_words(svs):
-    text = mm.signup_settings_embed(svs).description
+    text = mm.signup_settings_embed(svs, GUILD).description
     assert ("On: the Sunday after the battle (00:00 UTC), the schedule is archived and cleared for the next "
             "SvS. Off: a bot admin taps **Start New Cycle**.") in text
     assert "Clear the choice to remove the panel." in text

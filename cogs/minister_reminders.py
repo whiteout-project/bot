@@ -1,7 +1,7 @@
 """Direct messages before a minister slot.
 
-Leads are whole minutes in ``minister_reminder_leads``. The table starts
-empty, so reminders are off until an admin adds a lead. Each lead sends one
+Leads are whole minutes in ``minister_reminder_leads``, kept per server. The
+table starts empty, so reminders are off until an admin adds a lead. Each lead sends one
 DM. The instant is the UTC date assigned on
 that minister day, stored as ``{day} date`` in ``reference``, plus the slot
 clock. It is not a prep-day offset. One opt-out covers every player linked
@@ -53,14 +53,33 @@ CLOSED = "closed"
 
 _bot = None
 
+LEADS_TABLE = """CREATE TABLE IF NOT EXISTS {name} (
+    guild_id INTEGER NOT NULL,
+    minutes INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, minutes)
+)"""
+
+SENT_TABLE = """CREATE TABLE IF NOT EXISTS {name} (
+    guild_id INTEGER NOT NULL,
+    appointment_type TEXT NOT NULL,
+    fid INTEGER NOT NULL,
+    slot_unix INTEGER NOT NULL,
+    lead_minutes INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    PRIMARY KEY (guild_id, appointment_type, fid, slot_unix, lead_minutes)
+)"""
+
 _DUE_SQL = """
-SELECT a.fid, a.appointment_type, a.time, r.context_id, l.minutes
+SELECT a.guild_id, a.fid, a.appointment_type, a.time, r.context_id, l.minutes
 FROM appointments AS a
 JOIN minister_reminder_leads AS l
+  ON l.guild_id = a.guild_id
 JOIN reference AS r
-  ON r.context = a.appointment_type || ' date'
+  ON r.guild_id = a.guild_id
+ AND r.context = a.appointment_type || ' date'
 LEFT JOIN minister_reminder_sent AS s
-  ON s.appointment_type = a.appointment_type
+  ON s.guild_id = a.guild_id
+ AND s.appointment_type = a.appointment_type
  AND s.fid = a.fid
  AND s.lead_minutes = l.minutes
  AND s.slot_unix = r.context_id
@@ -79,7 +98,7 @@ WHERE r.context_id IS NOT NULL
         + CAST(substr(a.time, 4, 2) AS INTEGER) * 60
         - l.minutes * 60
       ) <= ?
-ORDER BY a.appointment_type, a.fid, l.minutes
+ORDER BY a.guild_id, a.appointment_type, a.fid, l.minutes
 """
 
 
@@ -87,15 +106,15 @@ def date_key(activity_name: str) -> str:
     return f"{activity_name} date"
 
 
-def read_day_unix(cursor, activity_name: str):
+def read_day_unix(cursor, guild_id: int, activity_name: str):
     """Unix midnight assigned on this minister day, or None.
 
     A miss does not insert a row. This is the stored ``{day} date`` value,
     not a date derived from battle Saturday.
     """
     cursor.execute(
-        "SELECT context_id FROM reference WHERE context=?",
-        (date_key(activity_name),),
+        "SELECT context_id FROM reference WHERE guild_id=? AND context=?",
+        (guild_id, date_key(activity_name)),
     )
     row = cursor.fetchone()
     if row is None or row[0] is None:
@@ -117,18 +136,19 @@ def range_message() -> str:
     return f"Enter a whole number of minutes from {MIN_LEAD} to {MAX_LEAD}. {MAX_LEAD} minutes is 7 days."
 
 
-def dm_text(day: str, time_slot: str, slot_unix_value: int) -> str:
+def dm_text(day: str, time_slot: str, slot_unix_value: int, server: str | None = None) -> str:
     unix = int(slot_unix_value)
-    return f"Your **{day}** slot starts <t:{unix}:R>, at `{time_slot}` UTC (<t:{unix}:t> your time)."
+    where = f" in **{server}**" if server else ""
+    return f"Your **{day}** slot{where} starts <t:{unix}:R>, at `{time_slot}` UTC (<t:{unix}:t> your time)."
 
 
 def dm_footer(embed: discord.Embed, stopped: bool) -> discord.Embed:
     return embed.set_footer(text=STOPPED_FOOTER if stopped else ACTIVE_FOOTER)
 
 
-def dm_embed(day: str, time_slot: str, slot_unix_value: int) -> discord.Embed:
+def dm_embed(day: str, time_slot: str, slot_unix_value: int, server: str | None = None) -> discord.Embed:
     embed = discord.Embed(title=f"{theme.bellIcon} Minister Slot Reminder",
-                          description=dm_text(day, time_slot, slot_unix_value), color=theme.emColor1)
+                          description=dm_text(day, time_slot, slot_unix_value, server), color=theme.emColor1)
     return dm_footer(embed, False)
 
 
@@ -139,35 +159,23 @@ def closed_message(nickname, fid, day: str, time_slot: str) -> str:
 
 
 def ensure_schema(conn) -> None:
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS minister_reminder_leads (
-            minutes INTEGER PRIMARY KEY
-        )"""
-    )
+    conn.execute(LEADS_TABLE.format(name="minister_reminder_leads"))
     conn.execute(
         """CREATE TABLE IF NOT EXISTS minister_reminder_opt_out (
             discord_id INTEGER PRIMARY KEY
         )"""
     )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS minister_reminder_sent (
-            appointment_type TEXT NOT NULL,
-            fid INTEGER NOT NULL,
-            slot_unix INTEGER NOT NULL,
-            lead_minutes INTEGER NOT NULL,
-            outcome TEXT NOT NULL,
-            PRIMARY KEY (appointment_type, fid, slot_unix, lead_minutes)
-        )"""
-    )
+    conn.execute(SENT_TABLE.format(name="minister_reminder_sent"))
     conn.commit()
 
 
-def list_leads(conn) -> list[int]:
+def list_leads(conn, guild_id: int) -> list[int]:
     ensure_schema(conn)
     return [
         int(row[0])
         for row in conn.execute(
-            "SELECT minutes FROM minister_reminder_leads ORDER BY minutes"
+            "SELECT minutes FROM minister_reminder_leads WHERE guild_id=? ORDER BY minutes",
+            (guild_id,),
         )
     ]
 
@@ -178,33 +186,33 @@ def _valid_lead(minutes) -> bool:
     return MIN_LEAD <= minutes <= MAX_LEAD
 
 
-def add_lead(conn, minutes: int):
+def add_lead(conn, guild_id: int, minutes: int):
     """Add one lead. Return an error sentence, or None when it was added."""
     if not _valid_lead(minutes):
         return range_message()
     ensure_schema(conn)
     row = conn.execute(
-        "SELECT 1 FROM minister_reminder_leads WHERE minutes=?",
-        (minutes,),
+        "SELECT 1 FROM minister_reminder_leads WHERE guild_id=? AND minutes=?",
+        (guild_id, minutes),
     ).fetchone()
     if row is not None:
         return DUPLICATE
     conn.execute(
-        "INSERT INTO minister_reminder_leads (minutes) VALUES (?)",
-        (minutes,),
+        "INSERT INTO minister_reminder_leads (guild_id, minutes) VALUES (?, ?)",
+        (guild_id, minutes),
     )
     conn.commit()
     return None
 
 
-def remove_lead(conn, minutes: int):
+def remove_lead(conn, guild_id: int, minutes: int):
     """Remove one lead. Return an error sentence, or None when it was removed."""
     if not _valid_lead(minutes):
         return range_message()
     ensure_schema(conn)
     cur = conn.execute(
-        "DELETE FROM minister_reminder_leads WHERE minutes=?",
-        (minutes,),
+        "DELETE FROM minister_reminder_leads WHERE guild_id=? AND minutes=?",
+        (guild_id, minutes),
     )
     if cur.rowcount == 0:
         conn.rollback()
@@ -326,12 +334,12 @@ def stopped_member_fids(fids) -> set[int]:
         users.close()
 
 
-def off_times(svs, users, appointment_type: str) -> set[str]:
+def off_times(svs, users, guild_id: int, appointment_type: str) -> set[str]:
     """Slot clocks on this day whose player has stopped reminders."""
     try:
         rows = svs.execute(
-            "SELECT time, fid FROM appointments WHERE appointment_type=?",
-            (appointment_type,),
+            "SELECT time, fid FROM appointments WHERE guild_id=? AND appointment_type=?",
+            (guild_id, appointment_type),
         ).fetchall()
     except sqlite3.Error:
         return set()
@@ -365,36 +373,36 @@ def drop_stale(conn) -> None:
         return
     cursor = conn.cursor()
     sent = cursor.execute(
-        """SELECT appointment_type, fid, slot_unix, lead_minutes
+        """SELECT guild_id, appointment_type, fid, slot_unix, lead_minutes
            FROM minister_reminder_sent"""
     ).fetchall()
     if not sent:
         return
     try:
         booked = cursor.execute(
-            "SELECT fid, appointment_type, time FROM appointments"
+            "SELECT guild_id, fid, appointment_type, time FROM appointments"
         ).fetchall()
     except sqlite3.Error:
         return
     live = {}
-    for fid, day, time_slot in booked:
-        day_unix = read_day_unix(cursor, day)
+    for guild_id, fid, day, time_slot in booked:
+        day_unix = read_day_unix(cursor, guild_id, day)
         if day_unix is None:
             continue
         try:
-            live[(day, int(fid))] = slot_unix(day_unix, time_slot)
+            live[(guild_id, day, int(fid))] = slot_unix(day_unix, time_slot)
         except (TypeError, ValueError):
             continue
     stale = [
-        (day, int(fid), int(slot_unix_value), int(lead))
-        for day, fid, slot_unix_value, lead in sent
-        if live.get((day, int(fid))) != int(slot_unix_value)
+        (guild_id, day, int(fid), int(slot_unix_value), int(lead))
+        for guild_id, day, fid, slot_unix_value, lead in sent
+        if live.get((guild_id, day, int(fid))) != int(slot_unix_value)
     ]
     if not stale:
         return
     cursor.executemany(
         """DELETE FROM minister_reminder_sent
-           WHERE appointment_type=? AND fid=? AND slot_unix=? AND lead_minutes=?""",
+           WHERE guild_id=? AND appointment_type=? AND fid=? AND slot_unix=? AND lead_minutes=?""",
         stale,
     )
     conn.commit()
@@ -430,7 +438,7 @@ def _due(conn, now: int) -> list[dict]:
     except sqlite3.Error:
         return []
     due = []
-    for fid, day, time_slot, day_unix, lead in rows:
+    for guild_id, fid, day, time_slot, day_unix, lead in rows:
         try:
             instant = slot_unix(int(day_unix), time_slot)
         except (TypeError, ValueError):
@@ -438,6 +446,7 @@ def _due(conn, now: int) -> list[dict]:
         if instant < midnight:
             continue
         due.append({
+            "guild": guild_id,
             "fid": int(fid),
             "day": day,
             "time": str(time_slot),
@@ -451,9 +460,9 @@ def _due(conn, now: int) -> list[dict]:
 def _record(conn, item: dict, outcome: str) -> bool:
     cur = conn.execute(
         """INSERT OR IGNORE INTO minister_reminder_sent
-           (appointment_type, fid, slot_unix, lead_minutes, outcome)
-           VALUES (?, ?, ?, ?, ?)""",
-        (item["day"], item["fid"], item["instant"], item["lead"], outcome),
+           (guild_id, appointment_type, fid, slot_unix, lead_minutes, outcome)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (item["guild"], item["day"], item["fid"], item["instant"], item["lead"], outcome),
     )
     conn.commit()
     return cur.rowcount == 1
@@ -484,7 +493,7 @@ def _owned_fids(svs, users, discord_id: int) -> list[int]:
 
 
 def _already_closed(svs, users, discord_id, item: dict) -> bool:
-    """True when this Discord user already has a closed row for this day and slot."""
+    """True when this Discord user already has a closed row for this server, day and slot."""
     fids = _owned_fids(svs, users, discord_id)
     current = int(item["fid"])
     if current not in fids:
@@ -493,6 +502,7 @@ def _already_closed(svs, users, discord_id, item: dict) -> bool:
     row = svs.execute(
         f"""SELECT 1 FROM minister_reminder_sent
             WHERE outcome=?
+              AND guild_id=?
               AND appointment_type=?
               AND slot_unix=?
               AND fid IN ({marks})
@@ -500,6 +510,7 @@ def _already_closed(svs, users, discord_id, item: dict) -> bool:
             LIMIT 1""",
         (
             CLOSED,
+            item["guild"],
             item["day"],
             item["instant"],
             *fids,
@@ -518,7 +529,7 @@ async def _log_closed(bot, person, item: dict) -> None:
     embed = discord.Embed(title=f"{theme.muteIcon} Reminder Not Delivered",
                           description=closed_message(nickname, item["fid"], item["day"], item["time"]),
                           color=theme.emColor4)
-    await post.post_log(embed)
+    await post.post_log(item["guild"], embed)
 
 
 async def _deliver(bot, svs, users, item: dict, person, opted: set[int]) -> None:
@@ -534,7 +545,9 @@ async def _deliver(bot, svs, users, item: dict, person, opted: set[int]) -> None
         return
     try:
         user = await bot.fetch_user(discord_id)
-        await user.send(embed=dm_embed(item["day"], item["time"], item["instant"]), view=dm_view(False))
+        guild = bot.get_guild(item["guild"])
+        embed = dm_embed(item["day"], item["time"], item["instant"], getattr(guild, "name", None))
+        await user.send(embed=embed, view=dm_view(False))
     except discord.Forbidden:
         if _record(svs, item, CLOSED) and not _already_closed(svs, users, discord_id, item):
             await _log_closed(bot, person, item)
@@ -633,14 +646,14 @@ def leads_status(minutes: list[int]) -> str:
     return f"{theme.bellIcon} **On.** Minutes before each slot: {shown}"
 
 
-def leads_embed(conn, notice=None) -> discord.Embed:
+def leads_embed(conn, guild_id: int, notice=None) -> discord.Embed:
     lead = f"{theme.verifiedIcon} **{notice}**\n\n" if notice else ""
     return discord.Embed(
         title=f"{theme.bellIcon} Slot Reminders",
         description=(
             f"{lead}Players with a linked Discord account get a private message before their minister slot. "
             "Each time on the list sends one message, and players can stop them with a button.\n\n"
-            f"{leads_status(list_leads(conn))}\n\n"
+            f"{leads_status(list_leads(conn, guild_id))}\n\n"
             f"{theme.addIcon} **{ADD_LABEL}**\n"
             f"└ Add a reminder, in minutes before the slot ({MIN_LEAD} to {MAX_LEAD})\n"
             f"{theme.minusIcon} **{REMOVE_LABEL}**\n"
@@ -689,10 +702,10 @@ class LeadModal(discord.ui.Modal):
             )
             return
         if self.adding:
-            error = add_lead(self.cog.svs_conn, minutes)
+            error = add_lead(self.cog.svs_conn, interaction.guild.id, minutes)
             notice = f"Added a reminder {minutes} minutes before the slot"
         else:
-            error = remove_lead(self.cog.svs_conn, minutes)
+            error = remove_lead(self.cog.svs_conn, interaction.guild.id, minutes)
             notice = f"Removed the {minutes}-minute reminder"
         if error is not None:
             await interaction.response.send_message(
@@ -701,7 +714,7 @@ class LeadModal(discord.ui.Modal):
             )
             return
         await interaction.response.edit_message(
-            embed=leads_embed(self.cog.svs_conn, notice),
+            embed=leads_embed(self.cog.svs_conn, interaction.guild.id, notice),
             view=LeadsView(self.cog),
         )
 
@@ -733,7 +746,7 @@ async def open_leads(cog, interaction) -> None:
         return
     await safe_edit_message(
         interaction,
-        embed=leads_embed(cog.svs_conn),
+        embed=leads_embed(cog.svs_conn, interaction.guild.id),
         view=LeadsView(cog),
         content=None,
     )

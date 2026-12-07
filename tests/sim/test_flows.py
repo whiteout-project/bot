@@ -144,14 +144,16 @@ def _option_starting(message, placeholder, prefix):
 async def _day_post(sim, mode="fcfs"):
     import simcord
     with closing(sqlite3.connect("db/svs.sqlite")) as db, db:
-        db.execute("REPLACE INTO reference VALUES ('Research Day channel', ?)", (sim.channel.id,))
-        db.execute("REPLACE INTO reference VALUES ('minister guild id', ?)", (sim.guild.id,))
-        db.execute("REPLACE INTO minister_settings VALUES ('mode', ?)", (mode,))
+        db.execute(
+            "REPLACE INTO reference (guild_id, context, context_id) VALUES (?, 'Research Day channel', ?)",
+            (sim.guild.id, sim.channel.id),
+        )
+        db.execute("REPLACE INTO minister_settings (guild_id, key, value) VALUES (?, 'mode', ?)", (sim.guild.id, mode))
     with closing(sqlite3.connect("db/users.sqlite")) as db, db:
         db.execute("INSERT INTO users (fid, nickname, furnace_lv, kid, alliance) VALUES (10004, 'Player 10004', 0, 1, '1')")
     post_cog = sim.bot.get_cog("MinisterPost")
-    await post_cog.refresh_day_post("Research Day")
-    stored = sim.env.backend.get_message(sim.channel.id, post_cog.reference("Research Day"))
+    await post_cog.refresh_day_post(sim.guild.id, "Research Day")
+    stored = sim.env.backend.get_message(sim.channel.id, post_cog.reference(sim.guild.id, "Research Day"))
     return simcord.results.to_discord_message(sim.env, stored)
 
 

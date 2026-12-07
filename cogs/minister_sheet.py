@@ -20,6 +20,7 @@ from .minister_post import SIGNUP_MODES, WarnOnce, claim_id, is_private, show_pr
 from .minister_signup import (
     CYCLE_LOCK,
     DAYS,
+    configured_guilds,
     amount_text,
     book_slot,
     booked_time,
@@ -331,8 +332,8 @@ def mapping_status(mapping: dict, mode: str) -> str:
     return f"Still to map: {', '.join(missing)}."
 
 
-def load_mapping(conn: sqlite3.Connection) -> dict:
-    raw = get_setting(conn, "sheet_mapping") or "{}"
+def load_mapping(conn: sqlite3.Connection, guild_id: int) -> dict:
+    raw = get_setting(conn, guild_id, "sheet_mapping") or "{}"
     try:
         mapping = json.loads(raw)
     except ValueError:
@@ -343,29 +344,29 @@ def load_mapping(conn: sqlite3.Connection) -> dict:
     return mapping
 
 
-def store_column(conn: sqlite3.Connection, key: str, column: str | None) -> None:
-    mapping = load_mapping(conn)
+def store_column(conn: sqlite3.Connection, guild_id: int, key: str, column: str | None) -> None:
+    mapping = load_mapping(conn, guild_id)
     target = mapping.setdefault("fields", {}) if key.startswith(FIELD_PREFIX) else mapping
     name = key[len(FIELD_PREFIX):] if key.startswith(FIELD_PREFIX) else key
     if column is None:
         target.pop(name, None)
     else:
         target[name] = column
-    set_setting(conn, "sheet_mapping", json.dumps(mapping))
+    set_setting(conn, guild_id, "sheet_mapping", json.dumps(mapping))
 
 
-def field_labels(conn: sqlite3.Connection) -> list[str]:
+def field_labels(conn: sqlite3.Connection, guild_id: int) -> list[str]:
     labels: list[str] = []
     for day in DAYS:
-        for found in get_fields(conn, day):
+        for found in get_fields(conn, guild_id, day):
             if found["label"].casefold() not in {label.casefold() for label in labels}:
                 labels.append(found["label"])
     return labels
 
 
-def mapping_keys(conn: sqlite3.Connection, mode: str) -> list[tuple[str, str]]:
+def mapping_keys(conn: sqlite3.Connection, guild_id: int, mode: str) -> list[tuple[str, str]]:
     keys = [(key, label) for key, label in COLUMN_LABELS.items() if key != "time" or mode == "fcfs"]
-    return keys + [(FIELD_PREFIX + label, label) for label in field_labels(conn)]
+    return keys + [(FIELD_PREFIX + label, label) for label in field_labels(conn, guild_id)]
 
 
 @dataclass
@@ -384,6 +385,7 @@ def _never_closed(day: str) -> bool:
 @dataclass
 class ImportRun:
     users_conn: sqlite3.Connection
+    guild_id: int
     slots: list[str] = field(default_factory=list)
     closed: Callable[[str], bool] = _never_closed
     problems: list[tuple[str, str]] = field(default_factory=list)
@@ -411,27 +413,30 @@ def latest_rows(rows: list[dict]) -> list[dict]:
     return sorted(latest.values(), key=import_order)
 
 
-def imported_stamp(conn: sqlite3.Connection, key: str) -> datetime | None:
-    row = conn.execute("SELECT imported_at FROM minister_sheet_imports WHERE row_key = ?", (key,)).fetchone()
+def imported_stamp(conn: sqlite3.Connection, guild_id: int, key: str) -> datetime | None:
+    row = conn.execute(
+        "SELECT imported_at FROM minister_sheet_imports WHERE guild_id = ? AND row_key = ?",
+        (guild_id, key)).fetchone()
     try:
         return datetime.fromisoformat(row[0]) if row and row[0] else None
     except ValueError:
         return None
 
 
-def is_new_answer(conn: sqlite3.Connection, found: dict) -> bool:
-    stored = imported_stamp(conn, row_key(found))
+def is_new_answer(conn: sqlite3.Connection, guild_id: int, found: dict) -> bool:
+    stored = imported_stamp(conn, guild_id, row_key(found))
     return stored is None or found["timestamp"] > stored
 
 
-def record_import(conn: sqlite3.Connection, found: dict) -> None:
-    conn.execute("INSERT OR REPLACE INTO minister_sheet_imports (row_key, imported_at) VALUES (?, ?)",
-                 (row_key(found), found["timestamp"].isoformat()))
+def record_import(conn: sqlite3.Connection, guild_id: int, found: dict) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO minister_sheet_imports (guild_id, row_key, imported_at) VALUES (?, ?, ?)",
+        (guild_id, row_key(found), found["timestamp"].isoformat()))
     conn.commit()
 
 
-def cycle_start(conn: sqlite3.Connection) -> datetime | None:
-    value = get_setting(conn, "cycle_started_at")
+def cycle_start(conn: sqlite3.Connection, guild_id: int) -> datetime | None:
+    value = get_setting(conn, guild_id, "cycle_started_at")
     try:
         return datetime.fromisoformat(value) if value else None
     except ValueError:
@@ -467,7 +472,7 @@ def _window(found: dict) -> tuple[int, int] | None:
 
 def _book_row(conn: sqlite3.Connection, found: dict, run: ImportRun) -> bool:
     fid, day = found["fid"], found["day"]
-    if booked_time(conn, fid, day) is not None:
+    if booked_time(conn, run.guild_id, fid, day) is not None:
         return False
     window = _window(found)
     candidates = [found["time"]] if found["time"] else []
@@ -477,16 +482,16 @@ def _book_row(conn: sqlite3.Connection, found: dict, run: ImportRun) -> bool:
     tag = found["tag"] or player_tag(conn, fid)
     alliance = member_alliance(run.users_conn, fid)
     for time in candidates:
-        if book_slot(conn, fid, day, time, tag, alliance, SOURCE_SHEET):
+        if book_slot(conn, run.guild_id, fid, day, time, tag, alliance, SOURCE_SHEET):
             run.changes.append(SlotChange(fid, day, alliance, None, time))
             run.changed_days.add(day)
             return True
     return _problem(run, found, "slot taken")
 
 
-def _day_values(conn: sqlite3.Connection, day: str, values: dict[str, float]) -> dict[str, float]:
+def _day_values(conn: sqlite3.Connection, guild_id: int, day: str, values: dict[str, float]) -> dict[str, float]:
     folded = {label.casefold(): value for label, value in values.items()}
-    return {found["label"]: folded[found["label"].casefold()] for found in get_fields(conn, day)
+    return {found["label"]: folded[found["label"].casefold()] for found in get_fields(conn, guild_id, day)
             if found["label"].casefold() in folded}
 
 
@@ -507,14 +512,14 @@ def _apply_row(conn: sqlite3.Connection, found: dict, run: ImportRun) -> bool:
     window = _window(found)
     if window is None:
         return _problem(run, found, "unreadable time")
-    values = _day_values(conn, day, found["values"])
-    existing = get_application(conn, fid, day)
+    values = _day_values(conn, run.guild_id, day, found["values"])
+    existing = get_application(conn, run.guild_id, fid, day)
     if existing is not None and _keeps_stored(existing, found, window, values):
         return False
-    old_time = booked_time(conn, fid, day)
-    save_application(conn, fid, day, *window, values, SOURCE_SHEET, found["timestamp"].isoformat())
+    old_time = booked_time(conn, run.guild_id, fid, day)
+    save_application(conn, run.guild_id, fid, day, *window, values, SOURCE_SHEET, found["timestamp"].isoformat())
     run.applications.append((fid, day, "sent" if existing is None else "changed"))
-    if old_time and booked_time(conn, fid, day) is None:
+    if old_time and booked_time(conn, run.guild_id, fid, day) is None:
         run.changes.append(SlotChange(fid, day, member_alliance(run.users_conn, fid), old_time, None))
     run.changed_days.add(day)
     return True
@@ -539,26 +544,31 @@ def import_log_lines(run: ImportRun, player) -> list[str]:
     return lines
 
 
-def stored_problems(conn: sqlite3.Connection, keys: set[str], names: dict[str, str]) -> list[tuple[str, str]]:
+def stored_problems(conn: sqlite3.Connection, guild_id: int, keys: set[str], names: dict[str, str]
+                    ) -> list[tuple[str, str]]:
     stored = {key: (reason, name) for key, reason, name in
-              conn.execute("SELECT row_key, reason, raw FROM minister_sheet_problems").fetchall()}
+              conn.execute("SELECT row_key, reason, raw FROM minister_sheet_problems WHERE guild_id = ?",
+                           (guild_id,)).fetchall()}
     carried = [key for key in sorted(keys) if key in stored]
     names.update((key, stored[key][1]) for key in carried if stored[key][1])
     return [(key, stored[key][0]) for key in carried]
 
 
-def replace_problems(conn: sqlite3.Connection, problems: list[tuple[str, str]], names: dict[str, str]) -> None:
+def replace_problems(conn: sqlite3.Connection, guild_id: int, problems: list[tuple[str, str]],
+                     names: dict[str, str]) -> None:
     wanted = {key: (reason, names.get(key, "")) for key, reason in problems}
     stored = {key: (reason, raw) for key, reason, raw in
-              conn.execute("SELECT row_key, reason, raw FROM minister_sheet_problems").fetchall()}
+              conn.execute("SELECT row_key, reason, raw FROM minister_sheet_problems WHERE guild_id = ?",
+                           (guild_id,)).fetchall()}
     if wanted == stored:
         return
     seen_at = utc_now().isoformat()
     with conn:
-        conn.execute("DELETE FROM minister_sheet_problems")
+        conn.execute("DELETE FROM minister_sheet_problems WHERE guild_id = ?", (guild_id,))
         conn.executemany(
-            "INSERT OR REPLACE INTO minister_sheet_problems (row_key, reason, raw, seen_at) VALUES (?, ?, ?, ?)",
-            [(key, reason, raw, seen_at) for key, (reason, raw) in wanted.items()],
+            """INSERT OR REPLACE INTO minister_sheet_problems
+               (guild_id, row_key, reason, raw, seen_at) VALUES (?, ?, ?, ?, ?)""",
+            [(guild_id, key, reason, raw, seen_at) for key, (reason, raw) in wanted.items()],
         )
 
 
@@ -574,22 +584,26 @@ def import_rows(conn: sqlite3.Connection, rows: list[dict], mode: str, open_regi
     for found in latest_rows(rows):
         if run.started is not None and found["timestamp"] < run.started:
             run.before_cycle += 1
-            if is_new_answer(conn, found):
-                record_import(conn, found)
+            if is_new_answer(conn, run.guild_id, found):
+                record_import(conn, run.guild_id, found)
             continue
         if run.closed(found["day"]):
             continue
-        if not is_new_answer(conn, found):
+        if not is_new_answer(conn, run.guild_id, found):
             run.answered.add(row_key(found))
             continue
         count += _import_row(conn, found, mode, open_registration, run)
-        record_import(conn, found)
-    replace_problems(conn, run.problems + stored_problems(conn, run.answered, run.names), run.names)
+        record_import(conn, run.guild_id, found)
+    replace_problems(conn, run.guild_id, run.problems + stored_problems(conn, run.guild_id, run.answered, run.names),
+                     run.names)
     return count
 
 
-def problem_rows(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
-    return conn.execute("SELECT row_key, reason, raw FROM minister_sheet_problems ORDER BY seen_at, row_key").fetchall()
+def problem_rows(conn: sqlite3.Connection, guild_id: int) -> list[tuple[str, str, str]]:
+    return conn.execute(
+        """SELECT row_key, reason, raw FROM minister_sheet_problems
+           WHERE guild_id = ? ORDER BY seen_at, row_key""",
+        (guild_id,)).fetchall()
 
 
 def problem_line(key: str, reason: str, name: str | None) -> str:
@@ -598,8 +612,8 @@ def problem_line(key: str, reason: str, name: str | None) -> str:
     return f"{who}, {escape_markdown(day)}: {reason}"
 
 
-def problems_embed(conn: sqlite3.Connection) -> discord.Embed:
-    rows = problem_rows(conn)
+def problems_embed(conn: sqlite3.Connection, guild_id: int) -> discord.Embed:
+    rows = problem_rows(conn, guild_id)
     lines = [PROBLEMS_HELP, ""] + ([problem_line(*row) for row in rows] or [NO_PROBLEMS])
     if any(reason == NOT_MEMBER for _, reason, _ in rows):
         lines += ["", OPEN_REGISTRATION_HINT]
@@ -691,12 +705,12 @@ def _option_label(label: str, column: str) -> str:
 
 
 class SheetLinkModal(discord.ui.Modal):
-    def __init__(self, cog, back):
+    def __init__(self, cog, guild_id: int, back):
         super().__init__(title="Google Sheet link", timeout=menu_timeout())
-        self.cog, self.back = cog, back
+        self.cog, self.guild_id, self.back = cog, guild_id, back
         self.link = discord.ui.TextInput(label="Link of the response sheet", max_length=400,
                                          placeholder="https://docs.google.com/spreadsheets/d/...",
-                                         default=get_setting(cog.svs_conn, "sheet_url"))
+                                         default=get_setting(cog.svs_conn, guild_id, "sheet_url"))
         self.add_item(self.link)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -704,14 +718,15 @@ class SheetLinkModal(discord.ui.Modal):
 
 
 class SheetSettingsView(LeaderView):
-    def __init__(self, cog, back, page: int = 0, notice: str | None = None):
+    def __init__(self, cog, guild_id: int, back, page: int = 0, notice: str | None = None):
         super().__init__(cog, timeout=menu_timeout())
+        self.guild_id = guild_id
         self.back, self.notice = back, notice
-        self.url = get_setting(cog.svs_conn, "sheet_url")
-        self.mode = cog.current_mode()
-        self.mapping = load_mapping(cog.svs_conn)
-        self.headers = sheet_headers(cog.sheet_text)
-        self.keys = mapping_keys(cog.svs_conn, self.mode)
+        self.url = get_setting(cog.svs_conn, guild_id, "sheet_url")
+        self.mode = cog.current_mode(guild_id)
+        self.mapping = load_mapping(cog.svs_conn, guild_id)
+        self.headers = sheet_headers(cog.sheet_text.get(guild_id))
+        self.keys = mapping_keys(cog.svs_conn, guild_id, self.mode)
         self.pages = -(-len(self.keys) // SELECTS_PER_PAGE)
         self.page = min(page, self.pages - 1)
         selects = self.add_selects() if self.url else 0
@@ -774,8 +789,8 @@ class SheetSettingsView(LeaderView):
                  f"Page {self.page + 1} of {self.pages}"]
         if len(self.headers) > MAX_HEADER_OPTIONS:
             lines.append(f"The sheet has {len(self.headers)} columns, the lists show the first {MAX_HEADER_OPTIONS}.")
-        slots = self.cog.post().day_slots() if self.mode == "fcfs" else None
-        return lines + ["", "**Preview**", *preview_lines(self.cog.sheet_text, self.mapping, slots)]
+        slots = self.cog.post().day_slots(self.guild_id) if self.mode == "fcfs" else None
+        return lines + ["", "**Preview**", *preview_lines(self.cog.sheet_text.get(self.guild_id), self.mapping, slots)]
 
     def build_embed(self) -> discord.Embed:
         lines = [f"{theme.warnIcon} {self.notice}", ""] if self.notice else []
@@ -786,11 +801,11 @@ class SheetSettingsView(LeaderView):
         return discord.Embed(title=SETTINGS_TITLE, description=fit_lines(lines), color=theme.emColor1)
 
     async def show(self, interaction: discord.Interaction, page: int, notice: str | None = None):
-        await show_view(interaction, SheetSettingsView(self.cog, self.back, page, notice))
+        await show_view(interaction, SheetSettingsView(self.cog, self.guild_id, self.back, page, notice))
 
     async def column_chosen(self, interaction: discord.Interaction, key: str, value: str):
         column = None if value == NOT_IN_SHEET else self.headers[int(value)]
-        store_column(self.cog.svs_conn, key, column)
+        store_column(self.cog.svs_conn, self.guild_id, key, column)
         await self.show(interaction, self.page)
 
     async def previous_clicked(self, interaction: discord.Interaction):
@@ -800,17 +815,18 @@ class SheetSettingsView(LeaderView):
         await self.show(interaction, self.page + 1)
 
     async def link_clicked(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(SheetLinkModal(self.cog, self.back))
+        await interaction.response.send_modal(SheetLinkModal(self.cog, self.guild_id, self.back))
 
     async def remove_clicked(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        confirm = RemoveSheetConfirmView(self.cog, interaction, self.back)
+        confirm = RemoveSheetConfirmView(self.cog, self.guild_id, interaction, self.back)
         await interaction.followup.send(embed=confirm.build_embed(), view=confirm, ephemeral=True)
 
 
 class RemoveSheetConfirmView(LeaderConfirmView):
-    def __init__(self, cog, parent: discord.Interaction, back):
+    def __init__(self, cog, guild_id: int, parent: discord.Interaction, back):
         super().__init__(cog, parent, back, "Remove Sheet", discord.ButtonStyle.danger)
+        self.guild_id = guild_id
 
     def build_embed(self) -> discord.Embed:
         text = ("The bot stops reading the Google Sheet and forgets the column choices. "
@@ -819,8 +835,8 @@ class RemoveSheetConfirmView(LeaderConfirmView):
 
     async def confirm(self, interaction: discord.Interaction):
         await self.dismiss(interaction)
-        await self.cog.remove_sheet()
-        await self.update_parent(SheetSettingsView(self.cog, self.back, notice=SHEET_REMOVED),
+        await self.cog.remove_sheet(self.guild_id)
+        await self.update_parent(SheetSettingsView(self.cog, self.guild_id, self.back, notice=SHEET_REMOVED),
                                  "Google Sheet import: could not update the settings screen after removing the sheet")
 
 
@@ -846,9 +862,8 @@ class MinisterSheet(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.session_factory = aiohttp.ClientSession
-        self.sheet_text: str | None = None
-        self.sheet_problem = WarnOnce("Google Sheet import: {detail}, keeping the previous sign-ups",
-                                      "Google Sheet import: the sheet can be read again")
+        self.sheet_text: dict[int, str | None] = {}
+        self.sheet_problem: dict[int, WarnOnce] = {}
         self.import_lock = asyncio.Lock()
 
     @property
@@ -871,8 +886,13 @@ class MinisterSheet(commands.Cog):
     def leaders(self):
         return self.bot.get_cog("MinisterLeaders")
 
-    def current_mode(self) -> str:
-        return self.post().current_mode()
+    def current_mode(self, guild_id: int) -> str:
+        return self.post().current_mode(guild_id)
+
+    def problem_for(self, guild_id: int) -> WarnOnce:
+        return self.sheet_problem.setdefault(
+            guild_id, WarnOnce("Google Sheet import: {detail}, keeping the previous sign-ups",
+                               "Google Sheet import: the sheet can be read again"))
 
     async def check_leader(self, interaction: discord.Interaction) -> bool:
         return await self.leaders().check_leader(interaction)
@@ -886,21 +906,22 @@ class MinisterSheet(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def sheet_tick(self, now: datetime):
-        try:
-            if self.sync_due(now):
-                await self.run_import(now)
-        except (discord.HTTPException, asyncio.TimeoutError) as e:
-            logger.warning(f"Google Sheet import hit a Discord problem, it runs again in {SYNC_MINUTES} minutes: {e}")
-        except Exception as e:
-            logger.error(f"Google Sheet import failed: {type(e).__name__}: {e}")
+        for guild_id in configured_guilds(self.svs_conn):
+            try:
+                if self.sync_due(guild_id, now):
+                    await self.run_import(guild_id, now)
+            except (discord.HTTPException, asyncio.TimeoutError) as e:
+                logger.warning(f"Google Sheet import hit a Discord problem, it runs again in {SYNC_MINUTES} minutes: {e}")
+            except Exception as e:
+                logger.error(f"Google Sheet import failed: {type(e).__name__}: {e}")
 
-    def sync_due(self, now: datetime) -> bool:
-        if not get_setting(self.svs_conn, "sheet_url") or self.current_mode() not in SIGNUP_MODES:
+    def sync_due(self, guild_id: int, now: datetime) -> bool:
+        if not get_setting(self.svs_conn, guild_id, "sheet_url") or self.current_mode(guild_id) not in SIGNUP_MODES:
             return False
-        return any(not self.post().day_state(day, now).closed for day in DAYS)
+        return any(not self.post().day_state(guild_id, day, now).closed for day in DAYS)
 
-    async def fetch_sheet(self) -> str:
-        url = export_url(get_setting(self.svs_conn, "sheet_url") or "")
+    async def fetch_sheet(self, guild_id: int) -> str:
+        url = export_url(get_setting(self.svs_conn, guild_id, "sheet_url") or "")
         if url is None:
             raise SheetUnavailable(NO_SHEET)
         try:
@@ -910,106 +931,110 @@ class MinisterSheet(commands.Cog):
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             raise SheetUnavailable(SHARE_HINT, f"could not download the sheet ({type(e).__name__})") from e
 
-    async def load_sheet(self) -> str | None:
+    async def load_sheet(self, guild_id: int) -> str | None:
         try:
-            self.sheet_text = await self.fetch_sheet()
+            self.sheet_text[guild_id] = await self.fetch_sheet(guild_id)
         except SheetUnavailable as e:
-            self.sheet_problem.note(e.detail)
+            self.problem_for(guild_id).note(e.detail)
             return e.hint
-        self.sheet_problem.note(None)
+        self.problem_for(guild_id).note(None)
         return None
 
-    async def run_import(self, now: datetime | None = None) -> ImportReport:
+    async def run_import(self, guild_id: int, now: datetime | None = None) -> ImportReport:
         async with self.import_lock:
             now = now or utc_now()
-            mode = self.current_mode()
+            mode = self.current_mode(guild_id)
             if mode not in SIGNUP_MODES:
                 return ImportReport(error=SIGNUPS_OFF)
-            mapping = load_mapping(self.svs_conn)
+            mapping = load_mapping(self.svs_conn, guild_id)
             if missing_columns(mapping, mode):
                 return ImportReport(error=mapping_status(mapping, mode))
-            error = await self.load_sheet()
+            error = await self.load_sheet(guild_id)
             if error is not None:
                 return ImportReport(error=error)
-            return await self.import_text(self.sheet_text, mapping, mode, now)
+            return await self.import_text(guild_id, self.sheet_text.get(guild_id), mapping, mode, now)
 
-    async def import_text(self, text: str, mapping: dict, mode: str, now: datetime) -> ImportReport:
+    async def import_text(self, guild_id: int, text: str, mapping: dict, mode: str, now: datetime) -> ImportReport:
         async with CYCLE_LOCK:
-            slots = self.post().day_slots()
+            slots = self.post().day_slots(guild_id)
             names: dict[str, str] = {}
             rows, problems = parse_rows(text, mapping, slots if mode == "fcfs" else None, now=now, names=names)
-            closed = {day: self.post().day_state(day, now).closed for day in DAYS}
-            run = ImportRun(users_conn=self.users_conn, slots=slots, problems=problems, names=names,
-                            closed=closed.__getitem__, started=cycle_start(self.svs_conn))
-            open_registration = get_setting(self.svs_conn, "open_registration") == "1"
+            closed = {day: self.post().day_state(guild_id, day, now).closed for day in DAYS}
+            run = ImportRun(users_conn=self.users_conn, guild_id=guild_id, slots=slots, problems=problems,
+                            names=names, closed=closed.__getitem__, started=cycle_start(self.svs_conn, guild_id))
+            open_registration = get_setting(self.svs_conn, guild_id, "open_registration") == "1"
             count = import_rows(self.svs_conn, rows, mode, open_registration, run)
         await self.publish_changes(run)
-        return ImportReport(count, len(problem_rows(self.svs_conn)), before_cycle=run.before_cycle)
+        return ImportReport(count, len(problem_rows(self.svs_conn, guild_id)), before_cycle=run.before_cycle)
 
     async def publish_changes(self, run: ImportRun):
         post = self.post()
         for change in run.changes:
-            await post.record_history(SHEET_ACTOR, change.day, change.fid, change.alliance, change.old_time,
-                                      change.new_time)
+            await post.record_history(run.guild_id, SHEET_ACTOR, change.day, change.fid, change.alliance,
+                                      change.old_time, change.new_time)
         lines = import_log_lines(run, post.log_line)
         if lines:
-            await post.send_log("Google Sheet import", fit_lines(lines), SHEET_ACTOR, "From", "emColor1")
-        await post.refresh_days([day for day in DAYS if day in run.changed_days])
+            await post.send_log(run.guild_id, "Google Sheet import", fit_lines(lines), SHEET_ACTOR, "From", "emColor1")
+        await post.refresh_days(run.guild_id, [day for day in DAYS if day in run.changed_days])
 
     async def open_settings(self, interaction: discord.Interaction, back):
-        if not get_setting(self.svs_conn, "sheet_url"):
-            await interaction.response.send_modal(SheetLinkModal(self, back))
+        guild_id = interaction.guild.id
+        if not get_setting(self.svs_conn, guild_id, "sheet_url"):
+            await interaction.response.send_modal(SheetLinkModal(self, guild_id, back))
             return
         await defer_screen(interaction, back)
         await self.show_settings_after_defer(interaction, back)
 
     async def show_settings_after_defer(self, interaction: discord.Interaction, back):
-        notice = await self.load_sheet()
-        view = SheetSettingsView(self, back, notice=notice)
+        guild_id = interaction.guild.id
+        notice = await self.load_sheet(guild_id)
+        view = SheetSettingsView(self, guild_id, back, notice=notice)
         await interaction.edit_original_response(content=None, embed=view.build_embed(), view=view)
 
     async def link_entered(self, interaction: discord.Interaction, text: str, back):
+        guild_id = interaction.guild.id
         if export_url(text) is None:
-            view = SheetSettingsView(self, back, notice=LINK_REFUSED)
+            view = SheetSettingsView(self, guild_id, back, notice=LINK_REFUSED)
             await show_privately(interaction, view.build_embed(), view, edits_in_place(interaction, back))
             return
-        had_sheet = bool(get_setting(self.svs_conn, "sheet_url"))
-        set_setting(self.svs_conn, "sheet_url", text.strip())
+        had_sheet = bool(get_setting(self.svs_conn, guild_id, "sheet_url"))
+        set_setting(self.svs_conn, guild_id, "sheet_url", text.strip())
         await defer_screen(interaction, back)
         await self.show_settings_after_defer(interaction, back)
         if not had_sheet:
-            await self.leaders().refresh_panel()
+            await self.leaders().refresh_panel(guild_id)
 
-    async def remove_sheet(self):
-        set_setting(self.svs_conn, "sheet_url", None)
-        set_setting(self.svs_conn, "sheet_mapping", None)
-        self.sheet_text = None
-        await self.leaders().refresh_panel()
+    async def remove_sheet(self, guild_id: int):
+        set_setting(self.svs_conn, guild_id, "sheet_url", None)
+        set_setting(self.svs_conn, guild_id, "sheet_mapping", None)
+        self.sheet_text.pop(guild_id, None)
+        await self.leaders().refresh_panel(guild_id)
 
     async def import_from_panel(self, interaction: discord.Interaction, back):
         await defer_screen(interaction, back)
-        report = await self.forced_import()
+        report = await self.forced_import(interaction.guild.id)
         icon = theme.warnIcon if report.failed else theme.verifiedIcon
         if back is None:
             embed = discord.Embed(title=f"{theme.importIcon} Import Now", description=f"{icon} {report.text()}",
                                   color=theme.emColor1)
             await interaction.edit_original_response(content=None, embed=embed, view=None)
             return
-        view = LeaderDaysView(self.leaders(), back, report.text(), icon)
+        view = LeaderDaysView(self.leaders(), interaction.guild.id, back, report.text(), icon)
         await interaction.edit_original_response(content=None, embed=view.build_embed(), view=view)
 
-    async def forced_import(self) -> ImportReport:
-        if not get_setting(self.svs_conn, "sheet_url"):
+    async def forced_import(self, guild_id: int) -> ImportReport:
+        if not get_setting(self.svs_conn, guild_id, "sheet_url"):
             return ImportReport(error=NO_SHEET)
         try:
-            return await self.run_import()
+            return await self.run_import(guild_id)
         except Exception as e:
             logger.error(f"Google Sheet import from the leaders' panel failed: {type(e).__name__}: {e}")
             return ImportReport(error=IMPORT_FAILED)
 
     async def show_problems(self, interaction: discord.Interaction, back):
         view = None if back is None else SheetProblemsView(self, back)
-        await show_privately(interaction, problems_embed(self.svs_conn), view, edits_in_place(interaction, back))
+        await show_privately(interaction, problems_embed(self.svs_conn, interaction.guild.id), view,
+                             edits_in_place(interaction, back))
 
 
 async def setup(bot):

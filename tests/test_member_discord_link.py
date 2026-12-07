@@ -17,7 +17,7 @@ import pytest
 import cogs.alliance_member_operations as amo
 import cogs.discord_link as discord_link
 from cogs.minister_post import link_owner
-from cogs.minister_signup import ensure_signup_schema, get_player, upsert_player
+from cogs.minister_signup import ensure_signup_schema, scope_minister_tables, get_player, upsert_player
 from cogs.permission_handler import PermissionManager
 
 
@@ -424,6 +424,7 @@ def test_a_signup_row_that_disagrees_with_the_roster_is_corrected():
     with closing(sqlite3.connect(":memory:")) as users, closing(sqlite3.connect(":memory:")) as svs:
         users.execute("CREATE TABLE users (fid INTEGER PRIMARY KEY, discord_id INTEGER)")
         users.execute("INSERT INTO users VALUES (1, 100)")
+        scope_minister_tables(svs)
         ensure_signup_schema(svs)
         upsert_player(svs, 1, discord_id=200)
         assert discord_link.set_discord_user(users, 1, 100, None, svs_conn=svs) == discord_link.MOVED

@@ -23,6 +23,7 @@ from .minister_signup import (
     book_slot,
     booked_time,
     closed_by_time,
+    configured_guilds,
     current_cycle,
     cut_name,
     date_text,
@@ -34,9 +35,10 @@ from .minister_signup import (
     get_player,
     get_reference,
     get_setting,
+    reference_ids,
     is_day_closed,
-    list_style,
     known_players,
+    list_style,
     log_player,
     may_sign_up,
     member_alliance,
@@ -192,18 +194,21 @@ async def name_for(bot, conn: sqlite3.Connection, users_conn: sqlite3.Connection
     return name or None
 
 
-def taken_times(conn: sqlite3.Connection, appointment_type: str) -> set[str]:
-    rows = conn.execute("SELECT time FROM appointments WHERE appointment_type = ?", (appointment_type,))
+def taken_times(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> set[str]:
+    rows = conn.execute(
+        "SELECT time FROM appointments WHERE guild_id = ? AND appointment_type = ?",
+        (guild_id, appointment_type),
+    )
     return {row[0] for row in rows}
 
 
-def preset_window(conn: sqlite3.Connection, fid: int, appointment_type: str
+def preset_window(conn: sqlite3.Connection, guild_id: int, fid: int, appointment_type: str
                   ) -> tuple[int | None, int | None, dict[str, str]]:
-    application = get_application(conn, fid, appointment_type)
+    application = get_application(conn, guild_id, fid, appointment_type)
     if application is not None:
         answers = {label: amount_text(value) for label, value in application["values"].items()}
         return application["window_from"], application["window_until"], answers
-    usual = usual_slot(conn, fid, appointment_type)
+    usual = usual_slot(conn, guild_id, fid, appointment_type)
     if usual is None:
         return None, None, {}
     hour = int(usual[:2])
@@ -255,8 +260,15 @@ class DayPostView(discord.ui.View):
         self.add_item(signup)
         self.add_item(my_slot)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
+            return False
+        return True
+
     async def signup_clicked(self, interaction: discord.Interaction):
-        if self.cog.current_mode() == "apply":
+        if self.cog.current_mode(interaction.guild.id) == "apply":
             await self.cog.start_application(interaction, self.appointment_type)
         else:
             await self.cog.start_signup(interaction, self.appointment_type)
@@ -509,15 +521,17 @@ class TagModal(discord.ui.Modal):
 
 
 class IdentityFlow:
-    def __init__(self, bot, conn: sqlite3.Connection, users_conn: sqlite3.Connection, next_step, refresh=None):
-        self.bot, self.conn, self.users_conn, self.next_step, self.refresh = bot, conn, users_conn, next_step, refresh
+    def __init__(self, bot, conn: sqlite3.Connection, users_conn: sqlite3.Connection, guild_id: int, next_step,
+                 refresh=None):
+        self.bot, self.conn, self.users_conn = bot, conn, users_conn
+        self.guild_id, self.next_step, self.refresh = guild_id, next_step, refresh
 
     async def start(self, interaction: discord.Interaction):
         fid = resolve_identity(self.conn, self.users_conn, interaction.user.id)
         if fid is None:
             await interaction.response.send_modal(SignupModal(self))
             return
-        if get_setting(self.conn, "open_registration") != "1" and not may_sign_up(self.conn, self.users_conn, fid):
+        if get_setting(self.conn, self.guild_id, "open_registration") != "1" and not may_sign_up(self.conn, self.users_conn, fid):
             await reply_privately(interaction, "Player ID", NO_LONGER_MEMBER)
             return
         name, tag = await self.known_name(fid), player_tag(self.conn, fid)
@@ -545,7 +559,7 @@ class IdentityFlow:
             problem = ID_TOO_LONG if id_text.isascii() and id_text.isdigit() else ID_NOT_A_NUMBER
             await self.retry_signup(interaction, problem, id_text, tag_text, name)
             return
-        open_registration = get_setting(self.conn, "open_registration") == "1"
+        open_registration = get_setting(self.conn, self.guild_id, "open_registration") == "1"
         outcome = claim_id(self.conn, self.users_conn, interaction.user.id, fid, open_registration)
         if outcome != "ok":
             problem = ID_TAKEN if outcome == "taken" else ID_UNKNOWN
@@ -583,7 +597,7 @@ class IdentityFlow:
     async def save_details(self, interaction: discord.Interaction, fid: int, tag: str, name: str | None):
         if name:
             save_typed_name(self.conn, self.users_conn, fid, name)
-        days = set_player_tag(self.conn, fid, tag)
+        days = set_player_tag(self.conn, self.guild_id, fid, tag)
         await self.next_step(interaction, fid)
         if self.refresh is not None:
             await self.refresh(days)
@@ -612,15 +626,14 @@ class MinisterPost(commands.Cog):
         self.svs_conn = _connect("db/svs.sqlite")
         self.users_conn = _connect("db/users.sqlite")
         self.alliance_conn = _connect("db/alliance.sqlite")
-        self.post_locks = {day: asyncio.Lock() for day in DAYS}
-        self.waiting_refreshes: set[str] = set()
+        self.post_locks: dict[tuple[int, str], asyncio.Lock] = {}
+        self.waiting_refreshes: set[tuple[int, str]] = set()
         self.startup_refresh = None
 
     async def cog_load(self):
         for day in DAYS:
             self.bot.add_view(DayPostView(self, day, ROUTING_MODE, False))
-            message_id = self.reference(day)
-            if message_id is not None:
+            for message_id in reference_ids(self.svs_conn, day):
                 self.bot.add_view(DayPostView(self, day, ROUTING_MODE, False), message_id=message_id)
         self.startup_refresh = asyncio.create_task(self.refresh_when_ready())
 
@@ -635,31 +648,35 @@ class MinisterPost(commands.Cog):
 
     async def refresh_when_ready(self):
         await self.bot.wait_until_ready()
-        await self.refresh_days(DAYS)
+        for guild_id in configured_guilds(self.svs_conn):
+            await self.refresh_days(guild_id, DAYS)
 
-    def reference(self, context: str) -> int | None:
-        return get_reference(self.svs_conn, context)
+    def reference(self, guild_id: int, context: str) -> int | None:
+        return get_reference(self.svs_conn, guild_id, context)
 
-    def store_reference(self, context: str, value: int | None) -> None:
-        set_reference(self.svs_conn, context, value)
+    def store_reference(self, guild_id: int, context: str, value: int | None) -> None:
+        set_reference(self.svs_conn, guild_id, context, value)
 
-    def current_mode(self) -> str:
-        mode = get_setting(self.svs_conn, "mode")
+    def current_mode(self, guild_id: int) -> str:
+        mode = get_setting(self.svs_conn, guild_id, "mode")
         return mode if mode in SIGNUP_MODES else "off"
 
-    def upcoming_saturday(self, now: datetime) -> date | None:
-        return next_battle_saturday(self.reference("minister guild id"), now)
+    def upcoming_saturday(self, guild_id: int, now: datetime) -> date | None:
+        return next_battle_saturday(guild_id, now)
 
-    def battle_saturday(self, now: datetime) -> date | None:
-        return current_cycle(self.svs_conn, now, self.upcoming_saturday)
+    def battle_saturday(self, guild_id: int, now: datetime) -> date | None:
+        return current_cycle(
+            self.svs_conn, guild_id, now, lambda when: self.upcoming_saturday(guild_id, when)
+        )
 
     def nickname(self, fid: int) -> str:
         return player_name(self.svs_conn, self.users_conn, fid) or UNKNOWN_NAME
 
-    def booked_slots(self, appointment_type: str) -> dict[str, tuple[str | None, str]]:
+    def booked_slots(self, guild_id: int, appointment_type: str) -> dict[str, tuple[str | None, str]]:
         rows = [(time, fid, int(alliance or 0), tag) for time, fid, alliance, tag in self.svs_conn.execute(
-            "SELECT time, fid, alliance, alliance_tag FROM appointments WHERE appointment_type = ?",
-            (appointment_type,),
+            """SELECT time, fid, alliance, alliance_tag FROM appointments
+               WHERE guild_id = ? AND appointment_type = ?""",
+            (guild_id, appointment_type),
         ).fetchall()]
         players = known_players(self.svs_conn, self.users_conn, [row[1] for row in rows])
         tags = {fid: tag or players[fid][1] for _, fid, _, tag in rows}
@@ -668,60 +685,60 @@ class MinisterPost(commands.Cog):
                        players[fid][0] or UNKNOWN_NAME)
                 for time, fid, alliance, _ in rows}
 
-    def day_title(self, appointment_type: str, battle_saturday: date | None) -> str:
+    def day_title(self, guild_id: int, appointment_type: str, battle_saturday: date | None) -> str:
         title = f"{getattr(theme, DAY_ICONS[appointment_type])} {appointment_type}"
-        day = day_date(self.svs_conn, appointment_type, battle_saturday)
+        day = day_date(self.svs_conn, guild_id, appointment_type, battle_saturday)
         return f"{title} · {date_text(day)}" if day else title
 
-    def closing_text(self, appointment_type: str, state: DayState) -> str | None:
+    def closing_text(self, guild_id: int, appointment_type: str, state: DayState) -> str | None:
         if state.closed:
             return CLOSED_LABEL
-        closes_at = day_closes_at(self.svs_conn, appointment_type, state.battle_saturday)
+        closes_at = day_closes_at(self.svs_conn, guild_id, appointment_type, state.battle_saturday)
         return f"Sign-ups close <t:{int(closes_at.timestamp())}:f>" if closes_at else None
 
-    def day_description(self, appointment_type: str, state: DayState, taken: int, total: int) -> str:
+    def day_description(self, guild_id: int, appointment_type: str, state: DayState, taken: int, total: int) -> str:
         if state.mode == "apply":
-            count = f"{application_count(self.svs_conn, appointment_type)} applied"
+            count = f"{application_count(self.svs_conn, guild_id, appointment_type)} applied"
         else:
             count = f"{taken} of {total} taken"
         if state.mode == "off":
             return count
-        closing = self.closing_text(appointment_type, state)
+        closing = self.closing_text(guild_id, appointment_type, state)
         header = f"{closing} · {count}" if closing else count
         return header if state.closed else f"{header}\n\n{HOW_TO[state.mode]}"
 
-    def day_state(self, appointment_type: str, now: datetime | None = None) -> DayState:
+    def day_state(self, guild_id: int, appointment_type: str, now: datetime | None = None) -> DayState:
         now = now or utc_now()
-        saturday = self.battle_saturday(now)
-        closed = is_day_closed(self.svs_conn, appointment_type, now, saturday)
-        return DayState(self.current_mode(), saturday, closed)
+        saturday = self.battle_saturday(guild_id, now)
+        closed = is_day_closed(self.svs_conn, guild_id, appointment_type, now, saturday)
+        return DayState(self.current_mode(guild_id), saturday, closed)
 
-    def closed_by_time(self, appointment_type: str, state: DayState | None = None) -> bool:
+    def closed_by_time(self, guild_id: int, appointment_type: str, state: DayState | None = None) -> bool:
         now = utc_now()
-        saturday = state.battle_saturday if state else self.battle_saturday(now)
-        return closed_by_time(self.svs_conn, appointment_type, now, saturday)
+        saturday = state.battle_saturday if state else self.battle_saturday(guild_id, now)
+        return closed_by_time(self.svs_conn, guild_id, appointment_type, now, saturday)
 
-    def day_slots(self) -> list[str]:
-        return day_slots(self.svs_conn)
+    def day_slots(self, guild_id: int) -> list[str]:
+        return day_slots(self.svs_conn, guild_id)
 
-    def build_day_embed(self, appointment_type: str, state: DayState | None = None) -> discord.Embed:
-        state = state or self.day_state(appointment_type)
-        slots = self.day_slots()
-        booked = self.booked_slots(appointment_type)
+    def build_day_embed(self, guild_id: int, appointment_type: str, state: DayState | None = None) -> discord.Embed:
+        state = state or self.day_state(guild_id, appointment_type)
+        slots = self.day_slots(guild_id)
+        booked = self.booked_slots(guild_id, appointment_type)
         taken = sum(1 for slot in slots if slot in booked)
-        style = list_style(self.svs_conn)
+        style = list_style(self.svs_conn, guild_id)
         embed = discord.Embed(
-            title=self.day_title(appointment_type, state.battle_saturday),
-            description=self.day_description(appointment_type, state, taken, len(slots)),
+            title=self.day_title(guild_id, appointment_type, state.battle_saturday),
+            description=self.day_description(guild_id, appointment_type, state, taken, len(slots)),
             color=theme.emColor1,
         )
-        day = day_date(self.svs_conn, appointment_type, state.battle_saturday)
-        letter = read_style(self.svs_conn)
+        day = day_date(self.svs_conn, guild_id, appointment_type, state.battle_saturday)
+        letter = read_style(self.svs_conn, guild_id)
 
         def clock_for(slot: str) -> str:
             return slot_clock(slot, letter, day)
 
-        off = minister_reminders.off_times(self.svs_conn, self.users_conn, appointment_type)
+        off = minister_reminders.off_times(self.svs_conn, self.users_conn, guild_id, appointment_type)
         for title, block in zip(BLOCK_TITLES, slot_blocks(slots)):
             text = fit_slot_field(
                 block_lines(block, booked, style, clock_for=clock_for, off_slots=off), FIELD_LIMIT)
@@ -729,8 +746,8 @@ class MinisterPost(commands.Cog):
                 embed.add_field(name=name, value=value, inline=False)
         return embed
 
-    def day_view(self, appointment_type: str, state: DayState | None = None) -> DayPostView:
-        state = state or self.day_state(appointment_type)
+    def day_view(self, guild_id: int, appointment_type: str, state: DayState | None = None) -> DayPostView:
+        state = state or self.day_state(guild_id, appointment_type)
         return DayPostView(self, appointment_type, state.mode, state.closed)
 
     async def find_channel(self, channel_id: int):
@@ -742,8 +759,8 @@ class MinisterPost(commands.Cog):
         except (discord.NotFound, discord.Forbidden):
             return None
 
-    async def day_channel(self, appointment_type: str):
-        channel_id = self.reference(f"{appointment_type} channel")
+    async def day_channel(self, guild_id: int, appointment_type: str):
+        channel_id = self.reference(guild_id, f"{appointment_type} channel")
         if channel_id is None:
             return None
         channel = await self.find_channel(channel_id)
@@ -751,10 +768,10 @@ class MinisterPost(commands.Cog):
             logger.warning(f"Minister post: channel {channel_id} for {appointment_type} not found, post not updated")
         return channel
 
-    async def publish_day_post(self, appointment_type: str, channel) -> None:
-        state = self.day_state(appointment_type)
-        embed, view = self.build_day_embed(appointment_type, state), self.day_view(appointment_type, state)
-        message_id = self.reference(appointment_type)
+    async def publish_day_post(self, guild_id: int, appointment_type: str, channel) -> None:
+        state = self.day_state(guild_id, appointment_type)
+        embed, view = self.build_day_embed(guild_id, appointment_type, state), self.day_view(guild_id, appointment_type, state)
+        message_id = self.reference(guild_id, appointment_type)
         if message_id is not None:
             try:
                 await channel.get_partial_message(message_id).edit(
@@ -763,17 +780,17 @@ class MinisterPost(commands.Cog):
             except discord.NotFound:
                 logger.info(f"Minister post: the {appointment_type} post was deleted, posting it again")
         message = await channel.send(embed=embed, view=view, allowed_mentions=QUIET_MENTIONS)
-        self.store_reference(appointment_type, message.id)
+        self.store_reference(guild_id, appointment_type, message.id)
 
-    async def refresh_day_post(self, appointment_type: str) -> bool:
+    async def refresh_day_post(self, guild_id: int, appointment_type: str) -> bool:
         try:
-            channel = await self.day_channel(appointment_type)
+            channel = await self.day_channel(guild_id, appointment_type)
             if channel is None:
                 return False
             # A refresh already waiting for the lock reads the latest state when it runs, so this one can stop.
-            if appointment_type in self.waiting_refreshes:
+            if (guild_id, appointment_type) in self.waiting_refreshes:
                 return True
-            await self.publish_when_free(appointment_type, channel)
+            await self.publish_when_free(guild_id, appointment_type, channel)
             return True
         except discord.HTTPException as e:
             logger.warning(f"Minister post: could not update the {appointment_type} post: {e}")
@@ -781,48 +798,51 @@ class MinisterPost(commands.Cog):
             logger.error(f"Minister post: {appointment_type} post update failed: {e}")
         return False
 
-    async def publish_when_free(self, appointment_type: str, channel) -> None:
-        lock = self.post_locks[appointment_type]
-        self.waiting_refreshes.add(appointment_type)
+    async def publish_when_free(self, guild_id: int, appointment_type: str, channel) -> None:
+        lock = self.post_locks.setdefault((guild_id, appointment_type), asyncio.Lock())
+        self.waiting_refreshes.add((guild_id, appointment_type))
         try:
             await lock.acquire()
         finally:
-            self.waiting_refreshes.discard(appointment_type)
+            self.waiting_refreshes.discard((guild_id, appointment_type))
         try:
-            await self.publish_day_post(appointment_type, channel)
+            await self.publish_day_post(guild_id, appointment_type, channel)
         finally:
             lock.release()
 
-    async def refresh_days(self, days) -> bool:
-        results = await asyncio.gather(*(self.refresh_day_post(day) for day in days))
+    async def refresh_days(self, guild_id: int, days) -> bool:
+        results = await asyncio.gather(*(self.refresh_day_post(guild_id, day) for day in days))
         return all(results)
 
-    def can_change(self, appointment_type: str, mode: str = "fcfs", state: DayState | None = None) -> bool:
-        state = state or self.day_state(appointment_type)
+    def can_change(self, guild_id: int, appointment_type: str, mode: str = "fcfs", state: DayState | None = None) -> bool:
+        state = state or self.day_state(guild_id, appointment_type)
         return state.mode == mode and not state.closed
 
-    def refusal_text(self, appointment_type: str, state: DayState | None = None) -> str:
-        state = state or self.day_state(appointment_type)
+    def refusal_text(self, appointment_type: str, state: DayState) -> str:
         text = SIGNUPS_CLOSED if state.closed else MODE_SWITCHED.get(state.mode, SIGNUPS_CLOSED)
         return text.format(day=appointment_type)
 
     async def reply_refused(self, interaction: discord.Interaction, appointment_type: str,
                             state: DayState | None = None):
-        await reply_privately(interaction, self.day_title(appointment_type, None),
+        await reply_privately(interaction, self.day_title(interaction.guild.id, appointment_type, None),
                               self.refusal_text(appointment_type, state))
 
     async def start_signup(self, interaction: discord.Interaction, appointment_type: str):
-        state = self.day_state(appointment_type)
-        if not self.can_change(appointment_type, state=state):
+        guild_id = interaction.guild.id
+        state = self.day_state(guild_id, appointment_type)
+        if not self.can_change(guild_id, appointment_type, state=state):
             await self.reply_refused(interaction, appointment_type, state)
             return
 
         async def next_step(inter, fid):
             await self.show_pick_time(inter, appointment_type, fid, state=same_click(inter, interaction, state))
-        flow = IdentityFlow(self.bot, self.svs_conn, self.users_conn, next_step, self.refresh_days)
+        flow = IdentityFlow(self.bot, self.svs_conn, self.users_conn, guild_id, next_step,
+                            lambda days: self.refresh_days(guild_id, days))
         await flow.start(interaction)
 
     async def ask_tag(self, interaction: discord.Interaction, fid: int, back, typed: str | None = None):
+        guild_id = interaction.guild.id
+
         async def submitted(inter, tag_text, _name):
             tag = normalise_tag(tag_text)
             if tag is None:
@@ -830,30 +850,31 @@ class MinisterPost(commands.Cog):
                     await self.ask_tag(retry, fid, back, tag_text.strip()[:12])
                 await reply_privately(inter, "Alliance tag", TAG_INVALID, RetryView("Try again", again))
                 return
-            days = set_player_tag(self.svs_conn, fid, tag)
+            days = set_player_tag(self.svs_conn, guild_id, fid, tag)
             await back(inter, TAG_SAVED.format(tag=tag))
-            await self.refresh_days(days)
+            await self.refresh_days(guild_id, days)
         await interaction.response.send_modal(TagModal(submitted, False, typed or player_tag(self.svs_conn, fid)))
 
-    def booking_notice(self, appointment_type: str, fid: int) -> str | None:
-        time = booked_time(self.svs_conn, fid, appointment_type)
+    def booking_notice(self, guild_id: int, appointment_type: str, fid: int) -> str | None:
+        time = booked_time(self.svs_conn, guild_id, fid, appointment_type)
         return None if time is None else f"{REGISTERED.format(day=appointment_type, time=time)}. {MOVE_HINT}"
 
     async def show_pick_time(self, interaction: discord.Interaction, appointment_type: str, fid: int,
                              notice: str | None = None, with_back: bool = False, state: DayState | None = None):
-        state = state or self.day_state(appointment_type)
-        if not self.can_change(appointment_type, state=state):
+        guild_id = interaction.guild.id
+        state = state or self.day_state(guild_id, appointment_type)
+        if not self.can_change(guild_id, appointment_type, state=state):
             await self.reply_refused(interaction, appointment_type, state)
             return
-        notice = notice or self.booking_notice(appointment_type, fid)
-        title = self.day_title(appointment_type, None)
-        taken = taken_times(self.svs_conn, appointment_type)
-        free = [slot for slot in self.day_slots() if slot not in taken]
+        notice = notice or self.booking_notice(guild_id, appointment_type, fid)
+        title = self.day_title(interaction.guild.id, appointment_type, None)
+        taken = taken_times(self.svs_conn, guild_id, appointment_type)
+        free = [slot for slot in self.day_slots(guild_id) if slot not in taken]
         if not free:
             no_free = NO_FREE_SLOTS.format(day=appointment_type)
             await reply_privately(interaction, title, no_free if notice is None else f"{notice}\n\n{no_free}")
             return
-        usual = usual_slot(self.svs_conn, fid, appointment_type)
+        usual = usual_slot(self.svs_conn, guild_id, fid, appointment_type)
         time = usual if usual in free else None
         view = PickTimeView(self, appointment_type, fid, free, usual, block_of(time) if time else None, time,
                             with_back)
@@ -864,88 +885,94 @@ class MinisterPost(commands.Cog):
                            editable: bool, notice: str | None = None):
         view = MySlotView(self, appointment_type, fid) if editable else None
         text = REGISTERED.format(day=appointment_type, time=time)
-        await reply_privately(interaction, self.day_title(appointment_type, None),
+        await reply_privately(interaction, self.day_title(interaction.guild.id, appointment_type, None),
                               text if notice is None else f"{notice}\n\n{text}", view)
 
     async def take_slot(self, interaction: discord.Interaction, appointment_type: str, fid: int, time: str):
-        state = self.day_state(appointment_type)
-        if not self.can_change(appointment_type, state=state):
+        guild_id = interaction.guild.id
+        state = self.day_state(guild_id, appointment_type)
+        if not self.can_change(guild_id, appointment_type, state=state):
             await self.reply_refused(interaction, appointment_type, state)
             return
-        old_time = booked_time(self.svs_conn, fid, appointment_type)
+        old_time = booked_time(self.svs_conn, guild_id, fid, appointment_type)
         tag = player_tag(self.svs_conn, fid)
         alliance = member_alliance(self.users_conn, fid)
-        if not book_slot(self.svs_conn, fid, appointment_type, time, tag, alliance, SOURCE_BUTTON):
+        if not book_slot(self.svs_conn, guild_id, fid, appointment_type, time, tag, alliance, SOURCE_BUTTON):
             await self.show_pick_time(interaction, appointment_type, fid, notice=SLOT_TAKEN, state=state)
             return
         await self.show_booking(interaction, appointment_type, fid, time, editable=True)
-        await self.record_change(interaction.user, appointment_type, fid, alliance, old_time, time)
+        await self.record_change(guild_id, interaction.user, appointment_type, fid, alliance, old_time, time)
 
     async def cancel_booking(self, interaction: discord.Interaction, appointment_type: str, fid: int):
-        state = self.day_state(appointment_type)
-        if not self.can_change(appointment_type, state=state):
+        guild_id = interaction.guild.id
+        state = self.day_state(guild_id, appointment_type)
+        if not self.can_change(guild_id, appointment_type, state=state):
             await self.reply_refused(interaction, appointment_type, state)
             return
-        title = self.day_title(appointment_type, None)
-        old_time = booked_time(self.svs_conn, fid, appointment_type)
-        if old_time is None or not free_slot(self.svs_conn, fid, appointment_type):
+        title = self.day_title(interaction.guild.id, appointment_type, None)
+        old_time = booked_time(self.svs_conn, guild_id, fid, appointment_type)
+        if old_time is None or not free_slot(self.svs_conn, guild_id, fid, appointment_type):
             await reply_privately(interaction, title, NO_BOOKING.format(day=appointment_type))
             return
         await reply_privately(interaction, title, SLOT_CANCELLED.format(day=appointment_type))
-        await self.record_change(interaction.user, appointment_type, fid, member_alliance(self.users_conn, fid),
+        await self.record_change(guild_id, interaction.user, appointment_type, fid, member_alliance(self.users_conn, fid),
                                  old_time, None)
 
     async def show_my_slot(self, interaction: discord.Interaction, appointment_type: str):
-        title = self.day_title(appointment_type, None)
+        title = self.day_title(interaction.guild.id, appointment_type, None)
         fid = resolve_identity(self.svs_conn, self.users_conn, interaction.user.id)
         if fid is None:
-            button = SIGNUP_LABELS.get(self.current_mode(), SIGNUP_LABELS["fcfs"])
+            button = SIGNUP_LABELS.get(self.current_mode(interaction.guild.id), SIGNUP_LABELS["fcfs"])
             await reply_privately(interaction, title, NOT_LINKED.format(button=button))
             return
         await self.show_slot_of(interaction, appointment_type, fid)
 
     async def show_slot_of(self, interaction: discord.Interaction, appointment_type: str, fid: int,
                            notice: str | None = None):
-        state = self.day_state(appointment_type)
-        if state.mode == "apply" and get_application(self.svs_conn, fid, appointment_type) is not None:
+        guild_id = interaction.guild.id
+        state = self.day_state(guild_id, appointment_type)
+        if state.mode == "apply" and get_application(self.svs_conn, guild_id, fid, appointment_type) is not None:
             await self.show_application(interaction, appointment_type, fid, editable=not state.closed, notice=notice)
             return
-        time = booked_time(self.svs_conn, fid, appointment_type)
+        time = booked_time(self.svs_conn, guild_id, fid, appointment_type)
         if time is None:
             missing = NO_APPLICATION if state.mode == "apply" else NO_BOOKING
-            await reply_privately(interaction, self.day_title(appointment_type, None),
+            await reply_privately(interaction, self.day_title(interaction.guild.id, appointment_type, None),
                                   missing.format(day=appointment_type))
             return
         await self.show_booking(interaction, appointment_type, fid, time,
                                 editable=state.mode == "fcfs" and not state.closed, notice=notice)
 
     async def start_application(self, interaction: discord.Interaction, appointment_type: str):
-        state = self.day_state(appointment_type)
-        if not self.can_change(appointment_type, "apply", state):
+        guild_id = interaction.guild.id
+        state = self.day_state(guild_id, appointment_type)
+        if not self.can_change(guild_id, appointment_type, "apply", state):
             await self.reply_refused(interaction, appointment_type, state)
             return
 
         async def next_step(inter, fid):
             await self.open_apply_form(inter, appointment_type, fid, state=same_click(inter, interaction, state))
-        flow = IdentityFlow(self.bot, self.svs_conn, self.users_conn, next_step, self.refresh_days)
+        flow = IdentityFlow(self.bot, self.svs_conn, self.users_conn, guild_id, next_step,
+                            lambda days: self.refresh_days(guild_id, days))
         await flow.start(interaction)
 
     async def open_apply_form(self, interaction: discord.Interaction, appointment_type: str, fid: int,
                               window: tuple[int | None, int | None] | None = None,
                               answers: dict[str, str] | None = None, notice: str | None = None,
                               state: DayState | None = None):
-        state = state or self.day_state(appointment_type)
-        if not self.can_change(appointment_type, "apply", state):
+        guild_id = interaction.guild.id
+        state = state or self.day_state(guild_id, appointment_type)
+        if not self.can_change(guild_id, appointment_type, "apply", state):
             await self.reply_refused(interaction, appointment_type, state)
             return
         if is_modal_submit(interaction):
             await self.offer_apply_form(interaction, appointment_type, fid, window, answers, notice)
             return
         if window is None:
-            window_from, window_until, answers = preset_window(self.svs_conn, fid, appointment_type)
+            window_from, window_until, answers = preset_window(self.svs_conn, guild_id, fid, appointment_type)
         else:
             window_from, window_until = window
-        fields = get_fields(self.svs_conn, appointment_type)
+        fields = get_fields(self.svs_conn, guild_id, appointment_type)
         await interaction.response.send_modal(
             ApplyModal(self, fid, appointment_type, fields, window_from, window_until, answers or {}))
 
@@ -956,31 +983,32 @@ class MinisterPost(commands.Cog):
             await self.open_apply_form(inter, appointment_type, fid, window, answers)
         text = notice or APPLY_CONTINUE.format(day=appointment_type)
         view = RetryView("Try again" if notice else "Continue", reopen)
-        await reply_privately(interaction, self.day_title(appointment_type, None), text, view)
+        await reply_privately(interaction, self.day_title(interaction.guild.id, appointment_type, None), text, view)
 
-    def application_text(self, appointment_type: str, fid: int) -> str:
-        application = get_application(self.svs_conn, fid, appointment_type)
+    def application_text(self, guild_id: int, appointment_type: str, fid: int) -> str:
+        application = get_application(self.svs_conn, guild_id, fid, appointment_type)
         lines = [APPLICATION_IN.format(day=appointment_type), "",
                  f"**Online:** {window_text(application['window_from'], application['window_until'])}"]
-        for field in get_fields(self.svs_conn, appointment_type):
+        for field in get_fields(self.svs_conn, guild_id, appointment_type):
             value = application["values"].get(field["label"])
             if value is not None:
                 lines.append(f"**{escape_markdown(field['label'])}:** {amount_text(value)}")
-        time = booked_time(self.svs_conn, fid, appointment_type)
+        time = booked_time(self.svs_conn, guild_id, fid, appointment_type)
         lines.append(f"**Your slot:** {time} UTC" if time else NO_SLOT_YET)
         return "\n".join(lines)
 
     async def show_application(self, interaction: discord.Interaction, appointment_type: str, fid: int,
                                editable: bool, notice: str | None = None):
-        text = self.application_text(appointment_type, fid)
+        text = self.application_text(interaction.guild.id, appointment_type, fid)
         view = ApplicationView(self, appointment_type, fid) if editable else None
-        await reply_privately(interaction, self.day_title(appointment_type, None),
+        await reply_privately(interaction, self.day_title(interaction.guild.id, appointment_type, None),
                               text if notice is None else f"{notice}\n\n{text}", view)
 
     async def submit_application(self, interaction: discord.Interaction, appointment_type: str, fid: int,
                                  window_from: int, window_until: int, answers: dict[str, str]):
-        state = self.day_state(appointment_type)
-        if not self.can_change(appointment_type, "apply", state):
+        guild_id = interaction.guild.id
+        state = self.day_state(guild_id, appointment_type)
+        if not self.can_change(guild_id, appointment_type, "apply", state):
             await self.reply_refused(interaction, appointment_type, state)
             return
         values, invalid = parse_answers(answers)
@@ -990,54 +1018,57 @@ class MinisterPost(commands.Cog):
             await self.open_apply_form(interaction, appointment_type, fid, (window_from, window_until), answers,
                                        problem, state)
             return
-        old_time = booked_time(self.svs_conn, fid, appointment_type)
-        before = get_application(self.svs_conn, fid, appointment_type)
-        save_application(self.svs_conn, fid, appointment_type, window_from, window_until, values, SOURCE_BUTTON,
+        old_time = booked_time(self.svs_conn, guild_id, fid, appointment_type)
+        before = get_application(self.svs_conn, guild_id, fid, appointment_type)
+        save_application(self.svs_conn, guild_id, fid, appointment_type, window_from, window_until, values, SOURCE_BUTTON,
                          utc_now().isoformat())
-        freed = old_time if old_time and booked_time(self.svs_conn, fid, appointment_type) is None else None
+        freed = old_time if old_time and booked_time(self.svs_conn, guild_id, fid, appointment_type) is None else None
         notice = SLOT_FREED.format(time=freed) if freed else None
         await self.show_application(interaction, appointment_type, fid, editable=True, notice=notice)
-        await self.log_application(interaction.user, appointment_type, fid, "sent" if before is None else "changed",
+        await self.log_application(guild_id, interaction.user, appointment_type, fid, "sent" if before is None else "changed",
                                    before)
-        await self.after_application_change(interaction.user, appointment_type, fid, freed)
+        await self.after_application_change(guild_id, interaction.user, appointment_type, fid, freed)
 
     async def withdraw(self, interaction: discord.Interaction, appointment_type: str, fid: int):
-        state = self.day_state(appointment_type)
-        if not self.can_change(appointment_type, "apply", state):
+        guild_id = interaction.guild.id
+        state = self.day_state(guild_id, appointment_type)
+        if not self.can_change(guild_id, appointment_type, "apply", state):
             await self.reply_refused(interaction, appointment_type, state)
             return
-        title = self.day_title(appointment_type, None)
-        if get_application(self.svs_conn, fid, appointment_type) is None:
+        title = self.day_title(interaction.guild.id, appointment_type, None)
+        if get_application(self.svs_conn, guild_id, fid, appointment_type) is None:
             await reply_privately(interaction, title, NO_APPLICATION.format(day=appointment_type))
             return
-        old_time = booked_time(self.svs_conn, fid, appointment_type)
-        withdraw_application(self.svs_conn, fid, appointment_type)
+        old_time = booked_time(self.svs_conn, guild_id, fid, appointment_type)
+        withdraw_application(self.svs_conn, guild_id, fid, appointment_type)
         await reply_privately(interaction, title, APPLICATION_WITHDRAWN.format(day=appointment_type))
-        await self.log_application(interaction.user, appointment_type, fid, "withdrawn")
-        await self.after_application_change(interaction.user, appointment_type, fid, old_time)
+        await self.log_application(guild_id, interaction.user, appointment_type, fid, "withdrawn")
+        await self.after_application_change(guild_id, interaction.user, appointment_type, fid, old_time)
 
-    async def after_application_change(self, user, appointment_type: str, fid: int, freed_time: str | None):
+    async def after_application_change(self, guild_id: int, user, appointment_type: str, fid: int,
+                                       freed_time: str | None):
         if freed_time is None:
-            await self.refresh_days([appointment_type])
+            await self.refresh_days(guild_id, [appointment_type])
         else:
-            await self.record_change(user, appointment_type, fid, member_alliance(self.users_conn, fid),
+            await self.record_change(guild_id, user, appointment_type, fid, member_alliance(self.users_conn, fid),
                                      freed_time, None)
 
-    async def record_change(self, user, appointment_type: str, fid: int, alliance: int, old_time: str | None,
-                            new_time: str | None, alliance_tag: str | None = None, refresh: bool = True):
-        await self.record_history(user, appointment_type, fid, alliance, old_time, new_time)
+    async def record_change(self, guild_id: int, user, appointment_type: str, fid: int, alliance: int,
+                            old_time: str | None, new_time: str | None, alliance_tag: str | None = None,
+                            refresh: bool = True):
+        await self.record_history(guild_id, user, appointment_type, fid, alliance, old_time, new_time)
         title, text, verb, color = SLOT_LOGS[slot_action(old_time, new_time)]
         description = text.format(player=self.log_line(fid, alliance_tag), old=old_time, new=new_time)
-        await self.send_log(title.format(day=appointment_type), description, user, verb, color, fid)
+        await self.send_log(guild_id, title.format(day=appointment_type), description, user, verb, color, fid)
         if refresh:
-            await self.refresh_days([appointment_type])
+            await self.refresh_days(guild_id, [appointment_type])
 
-    async def record_history(self, user, appointment_type: str, fid: int, alliance: int, old_time: str | None,
-                             new_time: str | None):
+    async def record_history(self, guild_id: int, user, appointment_type: str, fid: int, alliance: int,
+                             old_time: str | None, new_time: str | None):
         schedule = self.bot.get_cog("MinisterSchedule")
         if schedule is not None:
             await schedule.log_change(
-                slot_action(old_time, new_time), user, appointment_type=appointment_type, fid=fid,
+                guild_id, slot_action(old_time, new_time), user, appointment_type=appointment_type, fid=fid,
                 nickname=self.nickname(fid), old_time=old_time, new_time=new_time,
                 alliance_name=alliance_name(self.alliance_conn, alliance),
             )
@@ -1045,8 +1076,8 @@ class MinisterPost(commands.Cog):
     def log_line(self, fid: int, alliance_tag: str | None = None) -> str:
         return log_player(self.svs_conn, self.users_conn, self.alliance_conn, fid, alliance_tag)
 
-    def application_log_text(self, appointment_type: str, fid: int, before: dict | None) -> str:
-        application = get_application(self.svs_conn, fid, appointment_type)
+    def application_log_text(self, guild_id: int, appointment_type: str, fid: int, before: dict | None) -> str:
+        application = get_application(self.svs_conn, guild_id, fid, appointment_type)
         window = window_text(application["window_from"], application["window_until"])
         old_window = before and window_text(before["window_from"], before["window_until"])
         lines = [self.log_line(fid), with_old_value(f"Online {window}", window, old_window)]
@@ -1057,21 +1088,24 @@ class MinisterPost(commands.Cog):
                                         None if old_value is None else amount_text(old_value)))
         return "\n".join(lines)
 
-    async def log_application(self, user, appointment_type: str, fid: int, action: str, before: dict | None = None):
+    async def log_application(self, guild_id: int, user, appointment_type: str, fid: int, action: str,
+                              before: dict | None = None):
         title, verb, color = APPLICATION_LOGS[action]
-        text = self.log_line(fid) if action == "withdrawn" else self.application_log_text(appointment_type, fid, before)
-        await self.send_log(title.format(day=appointment_type), text, user, verb, color, fid)
+        text = self.log_line(fid) if action == "withdrawn" else self.application_log_text(
+            guild_id, appointment_type, fid, before)
+        await self.send_log(guild_id, title.format(day=appointment_type), text, user, verb, color, fid)
 
-    async def send_log(self, title: str, description: str, user, verb: str, color: str, fid: int | None = None):
+    async def send_log(self, guild_id: int, title: str, description: str, user, verb: str, color: str,
+                       fid: int | None = None):
         embed = discord.Embed(title=title, description=description, color=getattr(theme, color))
         if fid is not None:
             embed.set_thumbnail(url=await log_avatar_url(fid))
-        await self.post_log(embed, user, verb)
+        await self.post_log(guild_id, embed, user, verb)
 
-    async def post_log(self, embed: discord.Embed, user=None, verb: str | None = None):
+    async def post_log(self, guild_id: int, embed: discord.Embed, user=None, verb: str | None = None):
         if user is not None:
             set_actor(embed, user, verb)
-        channel_id = self.reference(LOG_CONTEXT)
+        channel_id = self.reference(guild_id, LOG_CONTEXT)
         if channel_id is None:
             return
         channel = self.bot.get_channel(channel_id)

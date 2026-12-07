@@ -13,6 +13,7 @@ import discord
 import cogs.minister_schedule as ms
 import cogs.minister_signup as signup
 
+GUILD = 1
 DAY = "Construction Day"
 ALLIANCE = "Northwind Alliance"
 ALLIANCE_ID = 5
@@ -20,7 +21,8 @@ ALLIANCE_ID = 5
 
 def _rows(conn):
     return conn.execute(
-        "SELECT fid, appointment_type, time, alliance, alliance_tag FROM appointments ORDER BY time, fid"
+        """SELECT guild_id, fid, appointment_type, time, alliance, alliance_tag
+           FROM appointments ORDER BY time, fid"""
     ).fetchall()
 
 
@@ -32,6 +34,8 @@ def _world(nickname):
             PRIMARY KEY (fid, appointment_type))"""
     )
     svs.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
+    svs.execute("INSERT INTO reference (context, context_id) VALUES ('minister guild id', ?)", (GUILD,))
+    signup.scope_minister_tables(svs)
     signup.ensure_signup_schema(svs)
 
     users = sqlite3.connect(":memory:")
@@ -52,7 +56,7 @@ def _world(nickname):
     cog.svs_cursor = svs.cursor()
     cog.users_cursor = users.cursor()
 
-    slots = ms.day_slots(svs)
+    slots = ms.day_slots(svs, GUILD)
     users.executemany(
         "INSERT INTO users (fid, nickname, alliance) VALUES (?, ?, ?)",
         [(index + 1, nickname, ALLIANCE_ID) for index in range(len(slots))],
@@ -63,8 +67,8 @@ def _world(nickname):
 
 def _book_all(svs, slots):
     svs.executemany(
-        "INSERT INTO appointments (fid, appointment_type, time, alliance) VALUES (?, ?, ?, ?)",
-        [(index + 1, DAY, slots[index], ALLIANCE_ID) for index in range(len(slots))],
+        "INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES (?, ?, ?, ?, ?)",
+        [(GUILD, index + 1, DAY, slots[index], ALLIANCE_ID) for index in range(len(slots))],
     )
     svs.commit()
 
@@ -96,6 +100,7 @@ class _Capture:
 def _run(cog):
     capture = _Capture()
     interaction = SimpleNamespace(
+        guild=SimpleNamespace(id=GUILD),
         response=SimpleNamespace(defer=capture.defer),
         edit_original_response=capture.edit_original_response,
         followup=SimpleNamespace(send=capture.send),
@@ -114,7 +119,7 @@ def _name_that_crosses_4000(cog, slots):
     for length in range(40, 160):
         nickname = "N" * length
         cog.users_conn.execute("UPDATE users SET nickname=?", (nickname,))
-        lines, _ = cog.generate_time_list(booked)
+        lines, _ = cog.generate_time_list(GUILD, booked)
         joined = "\n".join(lines)
         if len(joined) <= 4000 or joined[:4000].endswith("\n"):
             continue
@@ -140,7 +145,7 @@ def test_long_minister_list_sends_the_remainder_on_whole_lines():
     nickname = _name_that_crosses_4000(cog, slots)
     _book_all(svs, slots)
     before = _rows(svs)
-    lines, _ = cog.generate_time_list(_booked(slots))
+    lines, _ = cog.generate_time_list(GUILD, _booked(slots))
     joined = "\n".join(lines)
     assert len(lines) == len(slots)
     assert len(joined) > 4000
@@ -180,7 +185,7 @@ def test_minister_list_day_that_fits_stays_one_message():
     cog, svs, slots = _world("Alice")
     _book_all(svs, slots)
     before = _rows(svs)
-    lines, _ = cog.generate_time_list(_booked(slots))
+    lines, _ = cog.generate_time_list(GUILD, _booked(slots))
     joined = "\n".join(lines)
     assert len(lines) == len(slots)
     assert len(cog.split_message_content("", lines)) > 1

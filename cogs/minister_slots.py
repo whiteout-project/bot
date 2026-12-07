@@ -38,26 +38,29 @@ class SlotTaken(Exception):
     pass
 
 
-def rank_label(conn: sqlite3.Connection, appointment_type: str) -> str | None:
-    return next((field["label"] for field in get_fields(conn, appointment_type) if field["rank_by"]), None)
+def rank_label(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> str | None:
+    return next((field["label"] for field in get_fields(conn, guild_id, appointment_type) if field["rank_by"]), None)
 
 
-def application_rows(conn: sqlite3.Connection, appointment_type: str) -> list[dict]:
+def application_rows(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> list[dict]:
     cursor = conn.execute(
         """SELECT fid, window_from, window_until, field_values, submitted_at, draft_time, locked
-           FROM minister_applications WHERE appointment_type = ?""",
-        (appointment_type,),
+           FROM minister_applications WHERE guild_id = ? AND appointment_type = ?""",
+        (guild_id, appointment_type),
     )
     columns = [c[0] for c in cursor.description]
     rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
-    label = rank_label(conn, appointment_type)
+    label = rank_label(conn, guild_id, appointment_type)
     for row in rows:
         row["values"] = json.loads(row.pop("field_values") or "{}")
     return sorted(rows, key=lambda row: rank_key(row["values"].get(label), row["submitted_at"]))
 
 
-def _appointments(conn: sqlite3.Connection, appointment_type: str) -> dict[int, str]:
-    return dict(conn.execute("SELECT fid, time FROM appointments WHERE appointment_type = ?", (appointment_type,)))
+def _appointments(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> dict[int, str]:
+    return dict(conn.execute(
+        "SELECT fid, time FROM appointments WHERE guild_id = ? AND appointment_type = ?",
+        (guild_id, appointment_type),
+    ))
 
 
 def _plan(rows: list[dict], booked: dict[int, str]) -> PublishPlan:
@@ -83,59 +86,71 @@ def _plan(rows: list[dict], booked: dict[int, str]) -> PublishPlan:
     return PublishPlan(placements, kept, flagged, cleared)
 
 
-def publish_plan(conn: sqlite3.Connection, appointment_type: str) -> PublishPlan:
-    return _plan(application_rows(conn, appointment_type), _appointments(conn, appointment_type))
+def publish_plan(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> PublishPlan:
+    return _plan(application_rows(conn, guild_id, appointment_type), _appointments(conn, guild_id, appointment_type))
 
 
-def apply_publish(conn: sqlite3.Connection, appointment_type: str, users_conn: sqlite3.Connection) -> PublishPlan:
-    rows = application_rows(conn, appointment_type)
-    plan = _plan(rows, _appointments(conn, appointment_type))
+def apply_publish(conn: sqlite3.Connection, guild_id: int, appointment_type: str, users_conn: sqlite3.Connection
+                  ) -> PublishPlan:
+    rows = application_rows(conn, guild_id, appointment_type)
+    plan = _plan(rows, _appointments(conn, guild_id, appointment_type))
     kept = {fid for fid, _ in plan.kept}
     applicants = [row["fid"] for row in rows]
     with conn:
-        conn.executemany("DELETE FROM appointments WHERE fid = ? AND appointment_type = ?",
-                         [(fid, appointment_type) for fid in applicants if fid not in kept])
+        conn.executemany(
+            "DELETE FROM appointments WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
+            [(guild_id, fid, appointment_type) for fid in applicants if fid not in kept],
+        )
         for fid, time in plan.placements:
             alliance = member_alliance(users_conn, fid)
             conn.execute(
-                """INSERT INTO appointments (fid, appointment_type, time, alliance, alliance_tag, source)
-                   VALUES (?, ?, ?, ?, ?, 'apply')""",
-                (fid, appointment_type, time, alliance, player_tag(conn, fid)),
+                """INSERT INTO appointments
+                   (guild_id, fid, appointment_type, time, alliance, alliance_tag, source)
+                   VALUES (?, ?, ?, ?, ?, ?, 'apply')""",
+                (guild_id, fid, appointment_type, time, alliance, player_tag(conn, fid)),
             )
-        conn.executemany("UPDATE minister_applications SET flagged_time = ? WHERE fid = ? AND appointment_type = ?",
-                         [(None, fid, appointment_type) for fid, _ in plan.placements + plan.kept]
-                         + [(time, fid, appointment_type) for fid, time in plan.flagged])
+        conn.executemany(
+            """UPDATE minister_applications SET flagged_time = ?
+               WHERE guild_id = ? AND fid = ? AND appointment_type = ?""",
+            [(None, guild_id, fid, appointment_type) for fid, _ in plan.placements + plan.kept]
+            + [(time, guild_id, fid, appointment_type) for fid, time in plan.flagged],
+        )
     return plan
 
 
-def suggest_draft(conn: sqlite3.Connection, appointment_type: str, slots: list[str]) -> tuple[dict[int, str], list[int]]:
-    rows = application_rows(conn, appointment_type)
-    label = rank_label(conn, appointment_type)
+def suggest_draft(conn: sqlite3.Connection, guild_id: int, appointment_type: str, slots: list[str]
+                  ) -> tuple[dict[int, str], list[int]]:
+    rows = application_rows(conn, guild_id, appointment_type)
+    label = rank_label(conn, guild_id, appointment_type)
     applicants = [{"fid": row["fid"], "score": row["values"].get(label), "submitted_at": row["submitted_at"] or "",
                    "window_from": row["window_from"], "window_until": row["window_until"],
-                   "usual": usual_slot(conn, row["fid"], appointment_type),
+                   "usual": usual_slot(conn, guild_id, row["fid"], appointment_type),
                    "locked_time": row["draft_time"] if row["locked"] else None}
                   for row in rows]
     fids = {row["fid"] for row in rows}
-    taken = {time: fid for fid, time in _appointments(conn, appointment_type).items() if fid not in fids}
+    taken = {time: fid for fid, time in _appointments(conn, guild_id, appointment_type).items() if fid not in fids}
     placements, didnt_fit = suggest(slots, applicants, taken)
     with conn:
         conn.executemany(
-            "UPDATE minister_applications SET draft_time = ? WHERE fid = ? AND appointment_type = ?",
-            [(placements.get(ap["fid"]), ap["fid"], appointment_type) for ap in applicants if not ap["locked_time"]],
+            """UPDATE minister_applications SET draft_time = ?
+               WHERE guild_id = ? AND fid = ? AND appointment_type = ?""",
+            [(placements.get(ap["fid"]), guild_id, ap["fid"], appointment_type)
+             for ap in applicants if not ap["locked_time"]],
         )
     return placements, didnt_fit
 
 
-def is_applicant(conn: sqlite3.Connection, fid: int, appointment_type: str) -> bool:
-    row = conn.execute("SELECT 1 FROM minister_applications WHERE fid = ? AND appointment_type = ?",
-                       (fid, appointment_type)).fetchone()
+def is_applicant(conn: sqlite3.Connection, guild_id: int, fid: int, appointment_type: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM minister_applications WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
+        (guild_id, fid, appointment_type),
+    ).fetchone()
     return row is not None
 
 
-def board(conn: sqlite3.Connection, appointment_type: str, mode: str) -> dict[str, SlotEntry]:
-    booked = _appointments(conn, appointment_type)
-    applicants = {row["fid"]: row for row in application_rows(conn, appointment_type)} if mode == "apply" else {}
+def board(conn: sqlite3.Connection, guild_id: int, appointment_type: str, mode: str) -> dict[str, SlotEntry]:
+    booked = _appointments(conn, guild_id, appointment_type)
+    applicants = {row["fid"]: row for row in application_rows(conn, guild_id, appointment_type)} if mode == "apply" else {}
     entries = {}
     for fid, time in booked.items():
         row = applicants.get(fid)
@@ -146,60 +161,72 @@ def board(conn: sqlite3.Connection, appointment_type: str, mode: str) -> dict[st
     return entries
 
 
-def _time_owners(conn: sqlite3.Connection, appointment_type: str, time: str) -> set[int]:
-    rows = conn.execute("SELECT fid FROM appointments WHERE appointment_type = ? AND time = ?", (appointment_type, time))
+def _time_owners(conn: sqlite3.Connection, guild_id: int, appointment_type: str, time: str) -> set[int]:
+    rows = conn.execute(
+        "SELECT fid FROM appointments WHERE guild_id = ? AND appointment_type = ? AND time = ?",
+        (guild_id, appointment_type, time),
+    )
     return {row[0] for row in rows}
 
 
-def _place(conn: sqlite3.Connection, appointment_type: str, entry: SlotEntry, time: str,
+def _place(conn: sqlite3.Connection, guild_id: int, appointment_type: str, entry: SlotEntry, time: str,
            swapping_with: int | None = None) -> list[Change]:
-    if _time_owners(conn, appointment_type, time) - {entry.fid, swapping_with}:
+    if _time_owners(conn, guild_id, appointment_type, time) - {entry.fid, swapping_with}:
         raise SlotTaken(time)
     if entry.draft:
-        set_draft_time(conn, entry.fid, appointment_type, time)
+        set_draft_time(conn, guild_id, entry.fid, appointment_type, time)
         return []
-    conn.execute("UPDATE appointments SET time = ? WHERE fid = ? AND appointment_type = ?",
-                 (time, entry.fid, appointment_type))
-    set_draft_time(conn, entry.fid, appointment_type, time)
+    conn.execute(
+        "UPDATE appointments SET time = ? WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
+        (time, guild_id, entry.fid, appointment_type),
+    )
+    set_draft_time(conn, guild_id, entry.fid, appointment_type, time)
     return [Change(entry.fid, entry.time, time)]
 
 
-def move_entry(conn: sqlite3.Connection, appointment_type: str, entry: SlotEntry, time: str) -> list[Change]:
+def move_entry(conn: sqlite3.Connection, guild_id: int, appointment_type: str, entry: SlotEntry, time: str
+               ) -> list[Change]:
     with conn:
-        return _place(conn, appointment_type, entry, time)
+        return _place(conn, guild_id, appointment_type, entry, time)
 
 
-def swap_entries(conn: sqlite3.Connection, appointment_type: str, first: SlotEntry, second: SlotEntry) -> list[Change]:
+def swap_entries(conn: sqlite3.Connection, guild_id: int, appointment_type: str, first: SlotEntry, second: SlotEntry
+                 ) -> list[Change]:
     with conn:
-        changes = _place(conn, appointment_type, first, second.time, swapping_with=second.fid)
-        return changes + _place(conn, appointment_type, second, first.time, swapping_with=first.fid)
+        changes = _place(conn, guild_id, appointment_type, first, second.time, swapping_with=second.fid)
+        return changes + _place(conn, guild_id, appointment_type, second, first.time, swapping_with=first.fid)
 
 
-def remove_entry(conn: sqlite3.Connection, appointment_type: str, entry: SlotEntry) -> list[Change]:
-    free_slot(conn, entry.fid, appointment_type)
+def remove_entry(conn: sqlite3.Connection, guild_id: int, appointment_type: str, entry: SlotEntry) -> list[Change]:
+    free_slot(conn, guild_id, entry.fid, appointment_type)
     return [] if entry.draft else [Change(entry.fid, entry.time, None)]
 
 
-def toggle_lock(conn: sqlite3.Connection, appointment_type: str, fid: int) -> bool:
+def toggle_lock(conn: sqlite3.Connection, guild_id: int, appointment_type: str, fid: int) -> bool:
     with conn:
-        conn.execute("UPDATE minister_applications SET locked = 1 - COALESCE(locked, 0) WHERE fid = ? AND appointment_type = ?",
-                     (fid, appointment_type))
-    row = conn.execute("SELECT locked FROM minister_applications WHERE fid = ? AND appointment_type = ?",
-                       (fid, appointment_type)).fetchone()
+        conn.execute(
+            """UPDATE minister_applications SET locked = 1 - COALESCE(locked, 0)
+               WHERE guild_id = ? AND fid = ? AND appointment_type = ?""",
+            (guild_id, fid, appointment_type),
+        )
+    row = conn.execute(
+        "SELECT locked FROM minister_applications WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
+        (guild_id, fid, appointment_type),
+    ).fetchone()
     return bool(row and row[0])
 
 
-def leader_book(conn: sqlite3.Connection, users_conn: sqlite3.Connection, appointment_type: str, fid: int, time: str,
-                mode: str, tag: str | None) -> list[Change] | None:
-    applicant = mode == "apply" and is_applicant(conn, fid, appointment_type)
-    old = booked_time(conn, fid, appointment_type)
+def leader_book(conn: sqlite3.Connection, guild_id: int, users_conn: sqlite3.Connection, appointment_type: str,
+                fid: int, time: str, mode: str, tag: str | None) -> list[Change] | None:
+    applicant = mode == "apply" and is_applicant(conn, guild_id, fid, appointment_type)
+    old = booked_time(conn, guild_id, fid, appointment_type)
     if applicant and old is None:
-        if _time_owners(conn, appointment_type, time) - {fid}:
+        if _time_owners(conn, guild_id, appointment_type, time) - {fid}:
             return None
         with conn:
-            set_draft_time(conn, fid, appointment_type, time)
+            set_draft_time(conn, guild_id, fid, appointment_type, time)
         return []
-    if not book_slot(conn, fid, appointment_type, time, tag, member_alliance(users_conn, fid), LEADER_SOURCE):
+    if not book_slot(conn, guild_id, fid, appointment_type, time, tag, member_alliance(users_conn, fid), LEADER_SOURCE):
         return None
     return [Change(fid, old, time)]
 
@@ -241,23 +268,34 @@ def plan_fill(conn: sqlite3.Connection, users_conn: sqlite3.Connection, text: st
     return placements, problems
 
 
-def apply_fill(conn: sqlite3.Connection, users_conn: sqlite3.Connection, appointment_type: str,
+def apply_fill(conn: sqlite3.Connection, guild_id: int, users_conn: sqlite3.Connection, appointment_type: str,
                placements: list[tuple[int, str]]) -> list[Change]:
     old = {fid: (time, tag) for fid, time, tag in conn.execute(
-        "SELECT fid, time, alliance_tag FROM appointments WHERE appointment_type = ?", (appointment_type,))}
+        "SELECT fid, time, alliance_tag FROM appointments WHERE guild_id = ? AND appointment_type = ?",
+        (guild_id, appointment_type))}
     new = dict(placements)
     with conn:
-        conn.execute("DELETE FROM appointments WHERE appointment_type = ?", (appointment_type,))
+        conn.execute(
+            "DELETE FROM appointments WHERE guild_id = ? AND appointment_type = ?",
+            (guild_id, appointment_type),
+        )
         conn.executemany(
-            """INSERT INTO appointments (fid, appointment_type, time, alliance, alliance_tag, source)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            [(fid, appointment_type, time, member_alliance(users_conn, fid),
+            """INSERT INTO appointments
+               (guild_id, fid, appointment_type, time, alliance, alliance_tag, source)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            [(guild_id, fid, appointment_type, time, member_alliance(users_conn, fid),
               old[fid][1] if fid in old and old[fid][1] else player_tag(conn, fid), LEADER_SOURCE)
              for fid, time in placements])
-        conn.execute("UPDATE minister_applications SET draft_time = NULL, flagged_time = NULL WHERE appointment_type = ?",
-                     (appointment_type,))
-        conn.executemany("UPDATE minister_applications SET draft_time = ? WHERE fid = ? AND appointment_type = ?",
-                         [(time, fid, appointment_type) for fid, time in placements])
+        conn.execute(
+            """UPDATE minister_applications SET draft_time = NULL, flagged_time = NULL
+               WHERE guild_id = ? AND appointment_type = ?""",
+            (guild_id, appointment_type),
+        )
+        conn.executemany(
+            """UPDATE minister_applications SET draft_time = ?
+               WHERE guild_id = ? AND fid = ? AND appointment_type = ?""",
+            [(time, guild_id, fid, appointment_type) for fid, time in placements],
+        )
     removed = [Change(fid, time, None) for fid, (time, _) in old.items() if fid not in new]
     return removed + [Change(fid, old.get(fid, (None,))[0], time) for fid, time in placements
                       if old.get(fid, (None,))[0] != time]

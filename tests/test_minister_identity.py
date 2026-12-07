@@ -6,14 +6,17 @@ import pytest
 
 import cogs.minister_post as mp
 from cogs.minister_post import claim_id, name_for, resolve_identity, save_typed_name
-from cogs.minister_signup import MAX_ID_DIGITS, ensure_signup_schema, get_player, upsert_player
+from cogs.minister_signup import scope_minister_tables, MAX_ID_DIGITS, ensure_signup_schema, get_player, upsert_player
+
+GUILD = 1
 
 
 @pytest.fixture
 def conn():
     db = sqlite3.connect(":memory:")
-    db.execute("CREATE TABLE reference (context TEXT PRIMARY KEY, context_id INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS reference (context TEXT PRIMARY KEY, context_id INTEGER)")
     db.execute("CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT, alliance INTEGER)")
+    scope_minister_tables(db)
     ensure_signup_schema(db)
     yield db
     db.close()
@@ -124,13 +127,13 @@ class FakeResponse:
 
 
 def fake_interaction(user_id=3):
-    return SimpleNamespace(user=SimpleNamespace(id=user_id), message=None, response=FakeResponse())
+    return SimpleNamespace(user=SimpleNamespace(id=user_id), guild=SimpleNamespace(id=GUILD), message=None, response=FakeResponse())
 
 
 def make_flow(conn, users, reached):
     async def next_step(interaction, fid):
         reached.append(fid)
-    return mp.IdentityFlow(NO_SYNC, conn, users, next_step)
+    return mp.IdentityFlow(NO_SYNC, conn, users, GUILD, next_step)
 
 
 def run_flow(conn, users, action):
@@ -237,7 +240,7 @@ def test_linked_player_who_left_the_alliance_is_stopped(conn, users):
 
 def test_linked_player_who_left_can_still_sign_up_with_open_registration(conn, users):
     from cogs.minister_signup import set_setting
-    set_setting(conn, "open_registration", "1")
+    set_setting(conn, GUILD, "open_registration", "1")
     upsert_player(conn, 555, nickname="Guest", alliance_tag="SiR", discord_id=4)
     interaction = fake_interaction(user_id=4)
     _, reached = run_flow(conn, users, lambda flow: flow.start(interaction))

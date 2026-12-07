@@ -31,11 +31,14 @@ from .minister_signup import (
     block_of,
     booked_time,
     closed_days,
+    configured_guilds,
     cut_name,
     date_text,
     day_date,
     day_number,
     following_cycle,
+    guild_for_reference,
+    reference_ids,
     get_application,
     get_fields,
     get_setting,
@@ -112,20 +115,21 @@ DAY_BUTTONS = {
 }
 
 
-def hours_warnings(conn: sqlite3.Connection, appointment_type: str, placed: list[tuple[int, str, str]]) -> list[str]:
+def hours_warnings(conn: sqlite3.Connection, guild_id: int, appointment_type: str,
+                   placed: list[tuple[int, str, str]]) -> list[str]:
     warnings = []
     for fid, name, time in placed:
-        application = get_application(conn, fid, appointment_type)
+        application = get_application(conn, guild_id, fid, appointment_type)
         if application and not in_window(time, application["window_from"], application["window_until"]):
             hours = window_text(application["window_from"], application["window_until"])
             warnings.append(f"{theme.warnIcon} {name} is online {hours}, so {time} is outside their hours.")
     return warnings
 
 
-def is_leader(member, conn: sqlite3.Connection) -> bool:
+def is_leader(member, conn: sqlite3.Connection, guild_id: int) -> bool:
     if PermissionManager.is_admin(member.id)[0]:
         return True
-    role = get_setting(conn, "leader_role")
+    role = get_setting(conn, guild_id, "leader_role")
     return bool(role) and any(str(held.id) == role for held in getattr(member, "roles", []))
 
 
@@ -136,9 +140,9 @@ def is_bot_admin(member) -> bool:
     return PermissionManager.resolve_member_roles(role_ids)["server"]
 
 
-def set_day_closed(conn: sqlite3.Connection, appointment_type: str, closing: bool) -> None:
-    days = [day for day in closed_days(conn) if day != appointment_type]
-    set_setting(conn, "closed_days", json.dumps([*days, appointment_type] if closing else days))
+def set_day_closed(conn: sqlite3.Connection, guild_id: int, appointment_type: str, closing: bool) -> None:
+    days = [day for day in closed_days(conn, guild_id) if day != appointment_type]
+    set_setting(conn, guild_id, "closed_days", json.dumps([*days, appointment_type] if closing else days))
 
 
 def day_options(chosen: int | None, battle_saturday: date | None) -> list[discord.SelectOption]:
@@ -151,38 +155,42 @@ def day_options(chosen: int | None, battle_saturday: date | None) -> list[discor
     return options
 
 
-def flagged_players(conn: sqlite3.Connection, appointment_type: str) -> list[tuple[int, str]]:
+def flagged_players(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> list[tuple[int, str]]:
     return conn.execute(
         """SELECT fid, flagged_time FROM minister_applications
-           WHERE appointment_type = ? AND flagged_time IS NOT NULL ORDER BY fid""",
-        (appointment_type,)).fetchall()
+           WHERE guild_id = ? AND appointment_type = ? AND flagged_time IS NOT NULL ORDER BY fid""",
+        (guild_id, appointment_type)).fetchall()
 
 
-def day_counts(conn: sqlite3.Connection, appointment_type: str) -> tuple[int, int, int]:
-    assigned = conn.execute("SELECT COUNT(*) FROM appointments WHERE appointment_type = ?", (appointment_type,)).fetchone()
+def day_counts(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> tuple[int, int, int]:
+    assigned = conn.execute(
+        "SELECT COUNT(*) FROM appointments WHERE guild_id = ? AND appointment_type = ?",
+        (guild_id, appointment_type)).fetchone()
     drafts = conn.execute(
-        """SELECT COUNT(*) FROM minister_applications a WHERE a.appointment_type = ?
+        """SELECT COUNT(*) FROM minister_applications a WHERE a.guild_id = ? AND a.appointment_type = ?
            AND a.draft_time IS NOT NULL AND a.draft_time != ''
-           AND NOT EXISTS (SELECT 1 FROM appointments b WHERE b.fid = a.fid AND b.appointment_type = a.appointment_type)""",
-        (appointment_type,)).fetchone()
-    return application_count(conn, appointment_type), assigned[0], drafts[0]
+           AND NOT EXISTS (SELECT 1 FROM appointments b
+                           WHERE b.guild_id = a.guild_id AND b.fid = a.fid
+                           AND b.appointment_type = a.appointment_type)""",
+        (guild_id, appointment_type)).fetchone()
+    return application_count(conn, guild_id, appointment_type), assigned[0], drafts[0]
 
 
-def unlocked_drafts(conn: sqlite3.Connection, appointment_type: str) -> int:
+def unlocked_drafts(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> int:
     row = conn.execute(
-        """SELECT COUNT(*) FROM minister_applications WHERE appointment_type = ?
+        """SELECT COUNT(*) FROM minister_applications WHERE guild_id = ? AND appointment_type = ?
            AND draft_time IS NOT NULL AND draft_time != '' AND NOT COALESCE(locked, 0)""",
-        (appointment_type,)).fetchone()
+        (guild_id, appointment_type)).fetchone()
     return row[0]
 
 
-def distinct_tags(conn: sqlite3.Connection, appointment_type: str | None = None) -> list[str]:
+def distinct_tags(conn: sqlite3.Connection, guild_id: int, appointment_type: str | None = None) -> list[str]:
     rows = conn.execute(
         """SELECT DISTINCT p.alliance_tag FROM minister_players p
-           JOIN minister_applications a ON a.fid = p.fid
+           JOIN minister_applications a ON a.fid = p.fid AND a.guild_id = ?
            WHERE p.alliance_tag IS NOT NULL AND (? IS NULL OR a.appointment_type = ?)
            ORDER BY p.alliance_tag""",
-        (appointment_type, appointment_type),
+        (guild_id, appointment_type, appointment_type),
     )
     return [row[0] for row in rows]
 
@@ -194,13 +202,13 @@ def _user_stats(users_conn: sqlite3.Connection, fid: int, columns: list[str]) ->
     return dict(zip(columns, row)) if row else {}
 
 
-def ranked_applications(conn: sqlite3.Connection, users_conn: sqlite3.Connection, appointment_type: str,
-                        tag: str | None = None) -> list[dict]:
+def ranked_applications(conn: sqlite3.Connection, guild_id: int, users_conn: sqlite3.Connection,
+                        appointment_type: str, tag: str | None = None) -> list[dict]:
     columns = [column for column in STAT_COLUMNS if column in _table_columns(users_conn, "users")]
-    rows = application_rows(conn, appointment_type)
+    rows = application_rows(conn, guild_id, appointment_type)
     players = known_players(conn, users_conn, [row["fid"] for row in rows])
     applications = [{**row, "submitted_at": row["submitted_at"] or "", "tag": players[row["fid"]][1],
-                     "slot": booked_time(conn, row["fid"], appointment_type),
+                     "slot": booked_time(conn, guild_id, row["fid"], appointment_type),
                      "name": players[row["fid"]][0] or UNKNOWN_NAME,
                      **_user_stats(users_conn, row["fid"], columns)}
                     for row in rows]
@@ -354,7 +362,7 @@ class LeadersPanelView(LeaderView):
     async def new_cycle_clicked(self, interaction: discord.Interaction):
         if not await self.cog.check_bot_admin(interaction):
             return
-        view = NewCycleConfirmView(self.cog, interaction, None)
+        view = NewCycleConfirmView(self.cog, interaction.guild.id, interaction, None)
         await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
     async def sheet_settings_clicked(self, interaction: discord.Interaction):
@@ -368,10 +376,11 @@ class LeadersPanelView(LeaderView):
 
 
 class LeaderDaysView(LeaderView):
-    def __init__(self, cog, back, notice: str | None = None, notice_icon: str | None = None):
+    def __init__(self, cog, guild_id: int, back, notice: str | None = None, notice_icon: str | None = None):
         super().__init__(cog, timeout=menu_timeout())
+        self.guild_id = guild_id
         self.back, self.notice, self.notice_icon = back, notice, notice_icon
-        self.sheet = bool(get_setting(cog.svs_conn, "sheet_url"))
+        self.sheet = bool(get_setting(cog.svs_conn, guild_id, "sheet_url"))
         add_panel_buttons(self, self.sheet, persistent=False)
 
     def build_embed(self) -> discord.Embed:
@@ -387,7 +396,7 @@ class LeaderDaysView(LeaderView):
         if not await self.cog.check_bot_admin(interaction):
             return
         await interaction.response.defer()
-        view = NewCycleConfirmView(self.cog, interaction, self.back)
+        view = NewCycleConfirmView(self.cog, self.guild_id, interaction, self.back)
         await interaction.followup.send(embed=view.build_embed(), view=view, ephemeral=True)
 
     async def sheet_settings_clicked(self, interaction: discord.Interaction):
@@ -401,12 +410,13 @@ class LeaderDaysView(LeaderView):
 
 
 class LeaderDayView(LeaderView):
-    def __init__(self, cog, appointment_type: str, back, notice: str | None = None):
+    def __init__(self, cog, guild_id: int, appointment_type: str, back, notice: str | None = None):
         super().__init__(cog, timeout=menu_timeout())
+        self.guild_id = guild_id
         self.appointment_type, self.back, self.notice = appointment_type, back, notice
-        self.state = cog.day_state(appointment_type)
-        self.closed_by_leader = appointment_type in closed_days(cog.svs_conn)
-        self.closed_by_time = cog.post().closed_by_time(appointment_type, self.state)
+        self.state = cog.day_state(guild_id, appointment_type)
+        self.closed_by_leader = appointment_type in closed_days(cog.svs_conn, guild_id)
+        self.closed_by_time = cog.post().closed_by_time(guild_id, appointment_type, self.state)
         self.keys = balanced_rows([key for key in DAY_LAYOUTS[self.state.mode] if key != "back" or back is not None])
         self.add_day_select()
         for row, keys in enumerate(self.keys, start=1):
@@ -414,15 +424,15 @@ class LeaderDayView(LeaderView):
                 self.add_day_button(self.button_key(key), row)
 
     def add_day_select(self):
-        chosen = day_number(self.cog.svs_conn, self.appointment_type)
+        chosen = day_number(self.cog.svs_conn, self.guild_id, self.appointment_type)
         self.day_select = discord.ui.Select(options=day_options(chosen, self.state.battle_saturday), row=0)
         self.day_select.callback = self.day_picked
         self.add_item(self.day_select)
 
     async def day_picked(self, interaction: discord.Interaction):
-        set_day_number(self.cog.svs_conn, self.appointment_type, int(self.day_select.values[0]))
+        set_day_number(self.cog.svs_conn, self.guild_id, self.appointment_type, int(self.day_select.values[0]))
         await self.reopen(interaction)
-        await self.cog.post().refresh_days([self.appointment_type])
+        await self.cog.post().refresh_days(self.guild_id, [self.appointment_type])
 
     def button_key(self, key: str) -> str:
         if key == "toggle":
@@ -443,14 +453,14 @@ class LeaderDayView(LeaderView):
         return "open"
 
     def date_status(self) -> str:
-        day = day_date(self.cog.svs_conn, self.appointment_type, self.state.battle_saturday)
-        number = day_number(self.cog.svs_conn, self.appointment_type)
+        day = day_date(self.cog.svs_conn, self.guild_id, self.appointment_type, self.state.battle_saturday)
+        number = day_number(self.cog.svs_conn, self.guild_id, self.appointment_type)
         if day:
             return date_text(day)
         return f"Day {number}" if number else "not set, pick it from the list below"
 
     def header(self) -> str:
-        applied, assigned, drafts = day_counts(self.cog.svs_conn, self.appointment_type)
+        applied, assigned, drafts = day_counts(self.cog.svs_conn, self.guild_id, self.appointment_type)
         lines = [f"**Date:** {self.date_status()}",
                  f"**Mode:** {SIGNUP_MODE_LABELS[self.state.mode]} · **Sign-ups:** {self.status_text()}"]
         if self.state.mode == "apply":
@@ -460,7 +470,7 @@ class LeaderDayView(LeaderView):
         return "\n".join(lines)
 
     def flagged_text(self) -> str | None:
-        flagged = flagged_players(self.cog.svs_conn, self.appointment_type)
+        flagged = flagged_players(self.cog.svs_conn, self.guild_id, self.appointment_type)
         if not flagged:
             return None
         lines = [f"{theme.warnIcon} **Needs a new slot**", "These players lost their slot:"]
@@ -491,51 +501,51 @@ class LeaderDayView(LeaderView):
         await self.cog.show_applications(interaction, self.appointment_type, self.reopen)
 
     async def suggest_clicked(self, interaction: discord.Interaction):
-        replaced = unlocked_drafts(self.cog.svs_conn, self.appointment_type)
+        replaced = unlocked_drafts(self.cog.svs_conn, self.guild_id, self.appointment_type)
         if not replaced:
             await self.cog.run_suggest(interaction, self.appointment_type, self.reopen)
             return
         await interaction.response.defer()
-        view = SuggestConfirmView(self.cog, self.appointment_type, interaction, self.reopen, replaced)
+        view = SuggestConfirmView(self.cog, self.guild_id, self.appointment_type, interaction, self.reopen, replaced)
         await interaction.followup.send(embed=view.build_embed(), view=view, ephemeral=True)
 
     async def edit_clicked(self, interaction: discord.Interaction):
         await self.cog.show_edit_slots(interaction, self.appointment_type, self.reopen)
 
     async def fill_clicked(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(FillDayModal(self.cog, self.appointment_type, self.back))
+        await interaction.response.send_modal(FillDayModal(self.cog, self.guild_id, self.appointment_type, self.back))
 
     async def publish_clicked(self, interaction: discord.Interaction):
-        if self.cog.day_state(self.appointment_type).mode != "apply":
+        if self.cog.day_state(self.guild_id, self.appointment_type).mode != "apply":
             await self.reopen(interaction, PUBLISH_NEEDS_APPLY)
             return
         await interaction.response.defer()
-        view = PublishConfirmView(self.cog, self.appointment_type, interaction, self.back)
+        view = PublishConfirmView(self.cog, self.guild_id, self.appointment_type, interaction, self.back)
         await interaction.followup.send(embed=view.build_embed(), view=view, ephemeral=True)
 
     async def fields_clicked(self, interaction: discord.Interaction):
-        await show_view(interaction, FieldsView(self.cog, self.appointment_type, self.reopen))
+        await show_view(interaction, FieldsView(self.cog, self.guild_id, self.appointment_type, self.reopen))
 
     async def close_clicked(self, interaction: discord.Interaction):
         await self.set_closed(interaction, True)
 
     async def reopen_clicked(self, interaction: discord.Interaction):
-        if self.cog.post().closed_by_time(self.appointment_type):
+        if self.cog.post().closed_by_time(self.guild_id, self.appointment_type):
             await self.reopen(interaction, f"The close time for {self.appointment_type} has passed, so sign-ups stay closed.")
             return
         await self.set_closed(interaction, False)
 
     async def set_closed(self, interaction: discord.Interaction, closing: bool):
-        set_day_closed(self.cog.svs_conn, self.appointment_type, closing)
+        set_day_closed(self.cog.svs_conn, self.guild_id, self.appointment_type, closing)
         await self.reopen(interaction, f"Sign-ups for {self.appointment_type} are {'closed' if closing else 'open again'}.")
-        await self.cog.post().refresh_days([self.appointment_type])
+        await self.cog.post().refresh_days(self.guild_id, [self.appointment_type])
 
 
 class FillDayModal(discord.ui.Modal):
-    def __init__(self, cog, appointment_type: str, back, text: str = ""):
+    def __init__(self, cog, guild_id: int, appointment_type: str, back, text: str = ""):
         super().__init__(title=f"Fill {appointment_type}", timeout=menu_timeout())
-        self.cog, self.appointment_type, self.back = cog, appointment_type, back
-        first = cog.post().day_slots()[0]
+        self.cog, self.guild_id, self.appointment_type, self.back = cog, guild_id, appointment_type, back
+        first = cog.post().day_slots(guild_id)[0]
         self.ids = discord.ui.TextInput(label=f"Player IDs, the first one at {first} UTC",
                                         style=discord.TextStyle.paragraph, max_length=FILL_LIMIT,
                                         default=text or None,
@@ -544,24 +554,26 @@ class FillDayModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         text = self.ids.value
-        placements, problems = plan_fill(self.cog.svs_conn, self.cog.users_conn, text, self.cog.post().day_slots())
+        placements, problems = plan_fill(self.cog.svs_conn, self.cog.users_conn, text, self.cog.post().day_slots(self.guild_id))
         if problems:
-            await show_view(interaction, FillProblemsView(self.cog, self.appointment_type, self.back, text, problems))
+            await show_view(interaction, FillProblemsView(
+                self.cog, self.guild_id, self.appointment_type, self.back, text, problems))
             return
-        mode = self.cog.day_state(self.appointment_type).mode
-        current = board(self.cog.svs_conn, self.appointment_type, mode)
+        mode = self.cog.day_state(self.guild_id, self.appointment_type).mode
+        current = board(self.cog.svs_conn, self.guild_id, self.appointment_type, mode)
         if not current:
-            notice = await self.cog.fill_day(interaction.user, self.appointment_type, placements)
+            notice = await self.cog.fill_day(self.guild_id, interaction.user, self.appointment_type, placements)
             await self.cog.show_day(interaction, self.appointment_type, self.back, notice)
             return
         await interaction.response.defer()
-        view = FillConfirmView(self.cog, self.appointment_type, interaction, self.back, placements, current)
+        view = FillConfirmView(self.cog, self.guild_id, self.appointment_type, interaction, self.back, placements, current)
         await interaction.followup.send(embed=view.build_embed(), view=view, ephemeral=True)
 
 
 class FillProblemsView(LeaderView):
-    def __init__(self, cog, appointment_type: str, back, text: str, problems: list[str]):
+    def __init__(self, cog, guild_id: int, appointment_type: str, back, text: str, problems: list[str]):
         super().__init__(cog, timeout=menu_timeout())
+        self.guild_id = guild_id
         self.appointment_type, self.back, self.text, self.problems = appointment_type, back, text, problems
         self.add_button("Try Again", theme.retryIcon, self.try_again_clicked, 0)
         self.add_button("Back", theme.backIcon, self.back_clicked, 0, style=discord.ButtonStyle.primary)
@@ -573,16 +585,18 @@ class FillProblemsView(LeaderView):
                              color=theme.emColor4)
 
     async def try_again_clicked(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(FillDayModal(self.cog, self.appointment_type, self.back, self.text))
+        await interaction.response.send_modal(
+            FillDayModal(self.cog, self.guild_id, self.appointment_type, self.back, self.text))
 
     async def back_clicked(self, interaction: discord.Interaction):
         await self.cog.show_day(interaction, self.appointment_type, self.back)
 
 
 class FillConfirmView(LeaderConfirmView):
-    def __init__(self, cog, appointment_type: str, parent: discord.Interaction, back,
+    def __init__(self, cog, guild_id: int, appointment_type: str, parent: discord.Interaction, back,
                  placements: list[tuple[int, str]], current: dict[str, SlotEntry]):
         super().__init__(cog, parent, back, "Fill Day", discord.ButtonStyle.danger)
+        self.guild_id = guild_id
         self.appointment_type, self.placements = appointment_type, placements
         new = dict(placements)
         self.removed = sum(1 for entry in current.values() if entry.fid not in new)
@@ -602,16 +616,17 @@ class FillConfirmView(LeaderConfirmView):
 
     async def confirm(self, interaction: discord.Interaction):
         await self.dismiss(interaction)
-        notice = await self.cog.fill_day(interaction.user, self.appointment_type, self.placements)
-        await self.update_parent(LeaderDayView(self.cog, self.appointment_type, self.back, notice),
+        notice = await self.cog.fill_day(self.guild_id, interaction.user, self.appointment_type, self.placements)
+        await self.update_parent(LeaderDayView(self.cog, self.guild_id, self.appointment_type, self.back, notice),
                                  "Minister leaders: could not update the day screen after filling the day")
 
 
 class PublishConfirmView(LeaderConfirmView):
-    def __init__(self, cog, appointment_type: str, parent: discord.Interaction, back):
+    def __init__(self, cog, guild_id: int, appointment_type: str, parent: discord.Interaction, back):
         super().__init__(cog, parent, back, "Publish", discord.ButtonStyle.success)
+        self.guild_id = guild_id
         self.appointment_type = appointment_type
-        self.plan = publish_plan(cog.svs_conn, appointment_type)
+        self.plan = publish_plan(cog.svs_conn, guild_id, appointment_type)
 
     def build_embed(self) -> discord.Embed:
         lines = [f"This puts **{count_text(len(self.plan.placements), 'player')}** from the draft into their slots "
@@ -630,22 +645,23 @@ class PublishConfirmView(LeaderConfirmView):
 
     async def confirm(self, interaction: discord.Interaction):
         await self.dismiss(interaction)
-        if self.cog.day_state(self.appointment_type).mode != "apply":
+        if self.cog.day_state(self.guild_id, self.appointment_type).mode != "apply":
             await self.show_parent(PUBLISH_NEEDS_APPLY)
             return
-        plan = apply_publish(self.cog.svs_conn, self.appointment_type, self.cog.users_conn)
+        plan = apply_publish(self.cog.svs_conn, self.guild_id, self.appointment_type, self.cog.users_conn)
         placed = len(plan.placements)
         await self.show_parent(f"Published. The day post now shows {count_text(placed, 'player')} from the draft.")
-        await self.cog.after_publish(interaction.user, self.appointment_type, plan)
+        await self.cog.after_publish(self.guild_id, interaction.user, self.appointment_type, plan)
 
     async def show_parent(self, notice: str):
-        await self.update_parent(LeaderDayView(self.cog, self.appointment_type, self.back, notice),
+        await self.update_parent(LeaderDayView(self.cog, self.guild_id, self.appointment_type, self.back, notice),
                                  "Minister leaders: could not update the day screen after publishing")
 
 
 class SuggestConfirmView(LeaderConfirmView):
-    def __init__(self, cog, appointment_type: str, parent: discord.Interaction, back, replaced: int):
+    def __init__(self, cog, guild_id: int, appointment_type: str, parent: discord.Interaction, back, replaced: int):
         super().__init__(cog, parent, back, "Suggest", discord.ButtonStyle.success)
+        self.guild_id = guild_id
         self.appointment_type, self.replaced = appointment_type, replaced
 
     def build_embed(self) -> discord.Embed:
@@ -657,8 +673,8 @@ class SuggestConfirmView(LeaderConfirmView):
 
     async def confirm(self, interaction: discord.Interaction):
         await self.dismiss(interaction)
-        didnt_fit = suggest_draft(self.cog.svs_conn, self.appointment_type, self.cog.post().day_slots())[1]
-        await self.update_parent(SuggestView(self.cog, self.appointment_type, self.back, didnt_fit),
+        didnt_fit = suggest_draft(self.cog.svs_conn, self.guild_id, self.appointment_type, self.cog.post().day_slots(self.guild_id))[1]
+        await self.update_parent(SuggestView(self.cog, self.guild_id, self.appointment_type, self.back, didnt_fit),
                                  "Minister leaders: could not update the day screen after suggesting")
 
 
@@ -669,11 +685,12 @@ def cycle_notice(name: str, archive_id: int | None) -> str:
 
 
 class NewCycleConfirmView(LeaderConfirmView):
-    def __init__(self, cog, parent: discord.Interaction | None, back):
+    def __init__(self, cog, guild_id: int, parent: discord.Interaction | None, back):
         super().__init__(cog, parent, back, "Start New Cycle", discord.ButtonStyle.danger)
+        self.guild_id = guild_id
         now = utc_now()
-        self.name = cog.archive().default_archive_name(now)
-        self.running = None if cog.finished_cycle(now) else cog.post().battle_saturday(now)
+        self.name = cog.archive().default_archive_name(guild_id, now)
+        self.running = None if cog.finished_cycle(guild_id, now) else cog.post().battle_saturday(guild_id, now)
 
     def build_embed(self) -> discord.Embed:
         saved = (f"Saves the schedule to the Event Archive as **{self.name}**, then removes every booking and "
@@ -690,7 +707,7 @@ class NewCycleConfirmView(LeaderConfirmView):
         if not await self.cog.check_bot_admin(interaction):
             return
         await interaction.response.defer()
-        archive_id, name = await self.cog.start_new_cycle(interaction.user)
+        archive_id, name = await self.cog.start_new_cycle(self.guild_id, interaction.user)
         if self.back is None:
             embed = discord.Embed(title=f"{theme.refreshIcon} Start New Cycle",
                                   description=f"{theme.verifiedIcon} {cycle_notice(name, archive_id)}",
@@ -698,18 +715,19 @@ class NewCycleConfirmView(LeaderConfirmView):
             await interaction.edit_original_response(content=None, embed=embed, view=None)
             return
         await interaction.delete_original_response()
-        await self.update_parent(LeaderDaysView(self.cog, self.back, cycle_notice(name, archive_id)),
+        await self.update_parent(LeaderDaysView(self.cog, self.guild_id, self.back, cycle_notice(name, archive_id)),
                                  "Minister leaders: could not update the panel screen after a new cycle")
 
 
 class ApplicationsView(LeaderView):
-    def __init__(self, cog, appointment_type: str, back, page: int = 0, tag: str | None = None):
+    def __init__(self, cog, guild_id: int, appointment_type: str, back, page: int = 0, tag: str | None = None):
         super().__init__(cog, timeout=menu_timeout())
+        self.guild_id = guild_id
         self.appointment_type, self.back, self.tag = appointment_type, back, tag
-        self.applications = ranked_applications(cog.svs_conn, cog.users_conn, appointment_type, tag)
+        self.applications = ranked_applications(cog.svs_conn, guild_id, cog.users_conn, appointment_type, tag)
         self.pages = max(1, -(-len(self.applications) // PAGE_SIZE))
         self.page = min(max(page, 0), self.pages - 1)
-        self.tags = distinct_tags(cog.svs_conn, appointment_type)
+        self.tags = distinct_tags(cog.svs_conn, guild_id, appointment_type)
         self.tag_select = self.build_tag_select(self.tags)
         self.add_item(self.tag_select)
         self.add_button("Previous", theme.prevIcon, self.previous_clicked, 1, disabled=self.page == 0)
@@ -724,7 +742,7 @@ class ApplicationsView(LeaderView):
         return select
 
     def build_embed(self) -> discord.Embed:
-        fields = get_fields(self.cog.svs_conn, self.appointment_type)
+        fields = get_fields(self.cog.svs_conn, self.guild_id, self.appointment_type)
         start = self.page * PAGE_SIZE
         lines = [application_line(start + index + 1, app, fields)
                  for index, app in enumerate(self.applications[start:start + PAGE_SIZE])]
@@ -756,16 +774,18 @@ class ApplicationsView(LeaderView):
 
 
 class SuggestView(LeaderView):
-    def __init__(self, cog, appointment_type: str, back, didnt_fit: list[int]):
+    def __init__(self, cog, guild_id: int, appointment_type: str, back, didnt_fit: list[int]):
         super().__init__(cog, timeout=menu_timeout())
+        self.guild_id = guild_id
         self.appointment_type, self.back, self.didnt_fit = appointment_type, back, didnt_fit
         self.add_button("Back", theme.backIcon, self.back_clicked, 0, style=discord.ButtonStyle.primary)
 
     def draft_rows(self) -> list[tuple[str, int, int]]:
         rows = self.cog.svs_conn.execute(
             """SELECT draft_time, fid, locked FROM minister_applications
-               WHERE appointment_type = ? AND draft_time IS NOT NULL AND draft_time != '' ORDER BY draft_time""",
-            (self.appointment_type,)).fetchall()
+               WHERE guild_id = ? AND appointment_type = ? AND draft_time IS NOT NULL AND draft_time != ''
+               ORDER BY draft_time""",
+            (self.guild_id, self.appointment_type)).fetchall()
         return [row for row in rows if row[1] not in self.didnt_fit]
 
     def build_embed(self) -> discord.Embed:
@@ -832,16 +852,18 @@ DIRECT_EDIT_NOTE = "Changes go straight onto the public day post."
 
 
 class EditSlotsView(LeaderView):
-    def __init__(self, cog, appointment_type: str, back, block: int | None = None, time: str | None = None,
+    def __init__(self, cog, guild_id: int, appointment_type: str, back, block: int | None = None, time: str | None = None,
                  notice: str | None = None):
         super().__init__(cog, timeout=menu_timeout())
+        self.guild_id = guild_id
         self.appointment_type, self.back, self.block, self.time, self.notice = appointment_type, back, block, time, notice
-        self.mode = cog.day_state(appointment_type).mode
-        self.entries = board(cog.svs_conn, appointment_type, self.mode)
+        self.mode = cog.day_state(guild_id, appointment_type).mode
+        self.entries = board(cog.svs_conn, guild_id, appointment_type, self.mode)
         self.players = known_players(cog.svs_conn, cog.users_conn, [entry.fid for entry in self.entries.values()])
         self.booked_tags = dict(cog.svs_conn.execute(
-            "SELECT fid, alliance_tag FROM appointments WHERE appointment_type = ?", (appointment_type,)).fetchall())
-        self.slots = cog.post().day_slots()
+            "SELECT fid, alliance_tag FROM appointments WHERE guild_id = ? AND appointment_type = ?",
+            (guild_id, appointment_type)).fetchall())
+        self.slots = cog.post().day_slots(guild_id)
         blocks = slot_blocks(self.slots)
         self.block_select = block_select(blocks, block, self.booked_count, self.block_chosen, only_used=False)
         self.add_item(self.block_select)
@@ -920,7 +942,7 @@ class EditSlotsView(LeaderView):
         await self.show(interaction, self.block, self.time)
 
     def still_there(self) -> SlotEntry | None:
-        current = board(self.cog.svs_conn, self.appointment_type, self.mode).get(self.time)
+        current = board(self.cog.svs_conn, self.guild_id, self.appointment_type, self.mode).get(self.time)
         return current if current == self.entry else None
 
     async def stale(self, interaction: discord.Interaction):
@@ -930,9 +952,9 @@ class EditSlotsView(LeaderView):
     async def change_done(self, interaction: discord.Interaction, changes, time: str | None, notice: str,
                           placed: list[tuple[int, str, str]] = ()):
         block = block_of(time) if time else self.block
-        lines = [f"{theme.verifiedIcon} {notice}", *hours_warnings(self.cog.svs_conn, self.appointment_type, list(placed))]
+        lines = [f"{theme.verifiedIcon} {notice}", *hours_warnings(self.cog.svs_conn, self.guild_id, self.appointment_type, list(placed))]
         await self.show(interaction, block, time, "\n".join(lines))
-        await self.cog.apply_changes(interaction.user, self.appointment_type, changes)
+        await self.cog.apply_changes(self.guild_id, interaction.user, self.appointment_type, changes)
 
     async def move_clicked(self, interaction: discord.Interaction):
         free = [slot for slot in self.slots if slot not in self.entries]
@@ -943,11 +965,11 @@ class EditSlotsView(LeaderView):
 
     async def move_to(self, interaction: discord.Interaction, time: str):
         entry = self.still_there()
-        if entry is None or time in board(self.cog.svs_conn, self.appointment_type, self.mode):
+        if entry is None or time in board(self.cog.svs_conn, self.guild_id, self.appointment_type, self.mode):
             await self.stale(interaction)
             return
         try:
-            changes = move_entry(self.cog.svs_conn, self.appointment_type, entry, time)
+            changes = move_entry(self.cog.svs_conn, self.guild_id, self.appointment_type, entry, time)
         except SlotTaken:
             await self.stale(interaction)
             return
@@ -963,12 +985,12 @@ class EditSlotsView(LeaderView):
 
     async def swap_with(self, interaction: discord.Interaction, time: str):
         entry = self.still_there()
-        other = board(self.cog.svs_conn, self.appointment_type, self.mode).get(time)
+        other = board(self.cog.svs_conn, self.guild_id, self.appointment_type, self.mode).get(time)
         if entry is None or other is None or other != self.entries.get(time):
             await self.stale(interaction)
             return
         try:
-            changes = swap_entries(self.cog.svs_conn, self.appointment_type, entry, other)
+            changes = swap_entries(self.cog.svs_conn, self.guild_id, self.appointment_type, entry, other)
         except SlotTaken:
             await self.stale(interaction)
             return
@@ -981,7 +1003,7 @@ class EditSlotsView(LeaderView):
         if entry is None:
             await self.stale(interaction)
             return
-        changes = remove_entry(self.cog.svs_conn, self.appointment_type, entry)
+        changes = remove_entry(self.cog.svs_conn, self.guild_id, self.appointment_type, entry)
         self.booked_tags.pop(entry.fid, None)  # the booking is gone, so its tag no longer names the player
         await self.change_done(interaction, changes, None, f"Removed {self.entry_name(entry)} from {entry.time}.")
 
@@ -990,7 +1012,7 @@ class EditSlotsView(LeaderView):
         if entry is None:
             await self.stale(interaction)
             return
-        locked = toggle_lock(self.cog.svs_conn, self.appointment_type, entry.fid)
+        locked = toggle_lock(self.cog.svs_conn, self.guild_id, self.appointment_type, entry.fid)
         state = "locked, so Suggest Schedule keeps it" if locked else "unlocked"
         await self.show(interaction, self.block, self.time, f"{theme.verifiedIcon} The slot at {self.time} is {state}.")
 
@@ -1057,14 +1079,15 @@ class AddPlayerModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         parent, fid = self.parent, parse_player_id(self.player_id.value)
         typed_name, tag, problem = self.check(fid)
-        if problem is None and parent.time in board(parent.cog.svs_conn, parent.appointment_type, parent.mode):
+        if problem is None and parent.time in board(parent.cog.svs_conn, parent.guild_id, parent.appointment_type, parent.mode):
             problem = f"{parent.time} was just taken. Please pick another time."
         if problem is not None:
             await parent.show(interaction, parent.block, parent.time, f"{theme.warnIcon} {problem}")
             return
         conn = parent.cog.svs_conn
         upsert_player(conn, fid, nickname=typed_name, alliance_tag=tag, added_by_leader=True)
-        changes = leader_book(conn, parent.cog.users_conn, parent.appointment_type, fid, parent.time, parent.mode, tag)
+        changes = leader_book(conn, parent.guild_id, parent.cog.users_conn, parent.appointment_type, fid, parent.time,
+                              parent.mode, tag)
         if changes is None:
             await parent.show(interaction, parent.block, parent.time,
                               f"{theme.warnIcon} {parent.time} is already taken on the day post.")
@@ -1113,7 +1136,7 @@ class MoveLinkModal(discord.ui.Modal):
         if previous is not None and previous != fid:
             notice += f" That account was linked to player {previous} before, and that link is removed."
         await parent.show(interaction, parent.block, parent.time, notice)
-        await parent.cog.log_link_move(interaction.user, fid, discord_id, previous)
+        await parent.cog.log_link_move(parent.guild_id, interaction.user, fid, discord_id, previous)
 
 
 def clean_label(text: str) -> str:
@@ -1187,11 +1210,12 @@ class FieldPickView(LeaderView):
 
 
 class FieldsView(LeaderView):
-    def __init__(self, cog, appointment_type: str, back):
+    def __init__(self, cog, guild_id: int, appointment_type: str, back):
         super().__init__(cog, timeout=menu_timeout())
+        self.guild_id = guild_id
         self.appointment_type, self.back = appointment_type, back
         self.notice = ""
-        self.fields = get_fields(cog.svs_conn, appointment_type)
+        self.fields = get_fields(cog.svs_conn, guild_id, appointment_type)
         full = len(self.fields) >= MAX_FIELDS
         self.add_button("Add Preset", theme.addIcon, self.add_preset, 0, disabled=full or not self.unused_presets())
         self.add_button("Add Custom", theme.editListIcon, self.add_custom, 0, disabled=full)
@@ -1213,14 +1237,14 @@ class FieldsView(LeaderView):
                              description=description, color=theme.emColor1)
 
     async def show(self, interaction: discord.Interaction):
-        view = FieldsView(self.cog, self.appointment_type, self.back)
+        view = FieldsView(self.cog, self.guild_id, self.appointment_type, self.back)
         view.notice = self.notice
         await show_view(interaction, view)
 
     async def apply(self, interaction: discord.Interaction, change):
         self.notice = ""
         try:
-            set_fields(self.cog.svs_conn, self.appointment_type, change(self.fields))
+            set_fields(self.cog.svs_conn, self.guild_id, self.appointment_type, change(self.fields))
         except ValueError as error:
             self.notice = str(error)
         await self.show(interaction)
@@ -1248,7 +1272,7 @@ class MinisterLeaders(commands.Cog):
         self.bot = bot
         self.panel_lock = asyncio.Lock()
         self.startup_refresh = None
-        self.closed_seen: dict[str, bool] = {}
+        self.closed_seen: dict[tuple[int, str], bool] = {}
         self.panel_problem = WarnOnce("Minister leaders: {detail}",
                                       "Minister leaders: the leaders' panel can be posted again")
 
@@ -1262,8 +1286,7 @@ class MinisterLeaders(commands.Cog):
 
     async def cog_load(self):
         self.bot.add_view(LeadersPanelView(self, sheet=True))
-        message_id = self.post().reference(PANEL_CONTEXT)
-        if message_id is not None:
+        for message_id in reference_ids(self.svs_conn, PANEL_CONTEXT):
             self.bot.add_view(LeadersPanelView(self, sheet=True), message_id=message_id)
         self.startup_refresh = asyncio.create_task(self.refresh_when_ready())
         self.cycle_loop.start()
@@ -1282,34 +1305,35 @@ class MinisterLeaders(commands.Cog):
     def sheet(self):
         return self.bot.get_cog("MinisterSheet")
 
-    def day_state(self, appointment_type: str, now: datetime | None = None):
-        return self.post().day_state(appointment_type, now)
+    def day_state(self, guild_id: int, appointment_type: str, now: datetime | None = None):
+        return self.post().day_state(guild_id, appointment_type, now)
 
-    def finished_cycle(self, now: datetime | None = None) -> date | None:
+    def finished_cycle(self, guild_id: int, now: datetime | None = None) -> date | None:
         now = now or utc_now()
-        anchor = self.post().battle_saturday(now)
+        anchor = self.post().battle_saturday(guild_id, now)
         return anchor if anchor is not None and battle_started(anchor, now) else None
 
-    async def start_new_cycle(self, actor, now: datetime | None = None,
+    async def start_new_cycle(self, guild_id: int, actor, now: datetime | None = None,
                               saved: tuple[int, str] | None = None) -> tuple[int | None, str]:
         async with CYCLE_LOCK:
-            return await self.run_new_cycle(actor, now or utc_now(), saved)
+            return await self.run_new_cycle(guild_id, actor, now or utc_now(), saved)
 
-    async def run_new_cycle(self, actor, now: datetime, saved: tuple[int, str] | None) -> tuple[int | None, str]:
+    async def run_new_cycle(self, guild_id: int, actor, now: datetime, saved: tuple[int, str] | None
+                            ) -> tuple[int | None, str]:
         post, archive = self.post(), self.archive()
-        anchor = post.battle_saturday(now)
-        finished = self.finished_cycle(now)
-        upcoming = following_cycle(finished, now, post.upcoming_saturday) if finished else anchor
-        archive_id, name = saved or (None, archive.default_archive_name(now))
-        fresh = saved is None and archive.appointment_count() > 0
+        anchor = post.battle_saturday(guild_id, now)
+        finished = self.finished_cycle(guild_id, now)
+        upcoming = following_cycle(finished, now, lambda when: post.upcoming_saturday(guild_id, when)) if finished else anchor
+        archive_id, name = saved or (None, archive.default_archive_name(guild_id, now))
+        fresh = saved is None and archive.appointment_count(guild_id) > 0
         archive_as = (name, actor.id, actor.display_name) if fresh else None
-        created, cleared = new_cycle(self.svs_conn, self.users_conn, finished, upcoming, now, archive_as)
+        created, cleared = new_cycle(self.svs_conn, self.users_conn, guild_id, finished, upcoming, now, archive_as)
         archive_id = created if fresh else archive_id
         if fresh:
-            await archive.log_archive(actor, archive_id, name)
+            await archive.log_archive(guild_id, actor, archive_id, name)
         if archive_id is not None or cleared:
-            await archive.announce_clear(actor, archive_id, cleared)
-        await self.refresh_cycle_posts(now)
+            await archive.announce_clear(guild_id, actor, archive_id, cleared)
+        await self.refresh_cycle_posts(guild_id, now)
         return archive_id, name
 
     @tasks.loop(minutes=CYCLE_CHECK_MINUTES)
@@ -1321,40 +1345,47 @@ class MinisterLeaders(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def cycle_tick(self, now: datetime):
-        try:
-            await self.archive_when_due(now)
-            await self.refresh_flipped_posts(now)
-            if self.panel_missing():
-                await self.refresh_panel()
-        except (discord.HTTPException, asyncio.TimeoutError) as e:
-            logger.warning(f"Minister leaders: the cycle check hit a Discord problem, it runs again in "
-                           f"{CYCLE_CHECK_MINUTES} minutes: {e}")
-        except Exception as e:
-            logger.error(f"Minister leaders: the cycle check failed: {type(e).__name__}: {e}")
+        for guild_id in configured_guilds(self.svs_conn):
+            try:
+                await self.archive_when_due(guild_id, now)
+                await self.refresh_flipped_posts(guild_id, now)
+                if self.panel_missing(guild_id):
+                    await self.refresh_panel(guild_id)
+            except (discord.HTTPException, asyncio.TimeoutError) as e:
+                logger.warning(f"Minister leaders: the cycle check hit a Discord problem, it runs again in "
+                               f"{CYCLE_CHECK_MINUTES} minutes: {e}")
+            except Exception as e:
+                logger.error(f"Minister leaders: the cycle check failed: {type(e).__name__}: {e}")
 
-    async def archive_when_due(self, now: datetime):
-        if get_setting(self.svs_conn, "archive_mode") != "automatic":
+    async def archive_when_due(self, guild_id: int, now: datetime):
+        if get_setting(self.svs_conn, guild_id, "archive_mode") != "automatic":
             return
         async with CYCLE_LOCK:
-            if archive_due(self.svs_conn, now, self.post().reference("minister guild id")) is not None:
-                await self.run_new_cycle(AUTOMATIC_ACTOR, now, None)
+            if archive_due(self.svs_conn, guild_id, now) is not None:
+                await self.run_new_cycle(guild_id, AUTOMATIC_ACTOR, now, None)
 
-    def closed_states(self, now: datetime) -> dict[str, bool]:
-        return {day: self.day_state(day, now).closed for day in DAYS}
+    def closed_states(self, guild_id: int, now: datetime) -> dict[str, bool]:
+        return {day: self.day_state(guild_id, day, now).closed for day in DAYS}
 
-    async def refresh_flipped_posts(self, now: datetime):
-        states = self.closed_states(now)
-        flipped = [day for day, closed in states.items() if self.closed_seen.get(day, closed) != closed]
-        self.closed_seen = states
-        await self.post().refresh_days(flipped)
+    async def refresh_flipped_posts(self, guild_id: int, now: datetime):
+        states = self.closed_states(guild_id, now)
+        flipped = [day for day, closed in states.items() if self.closed_seen.get((guild_id, day), closed) != closed]
+        for day, closed in states.items():
+            self.closed_seen[(guild_id, day)] = closed
+        await self.post().refresh_days(guild_id, flipped)
 
-    async def refresh_cycle_posts(self, now: datetime):
-        await self.post().refresh_days(DAYS)
-        self.closed_seen = self.closed_states(now)
-        await self.refresh_panel()
+    async def refresh_cycle_posts(self, guild_id: int, now: datetime):
+        await self.post().refresh_days(guild_id, DAYS)
+        for day, closed in self.closed_states(guild_id, now).items():
+            self.closed_seen[(guild_id, day)] = closed
+        await self.refresh_panel(guild_id)
 
     async def check_leader(self, interaction: discord.Interaction) -> bool:
-        if is_leader(interaction.user, self.svs_conn):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
+            return False
+        if is_leader(interaction.user, self.svs_conn, interaction.guild.id):
             return True
         embed = discord.Embed(title=f"{theme.deniedIcon} Leaders only", description=f"{LEADERS_ONLY}.",
                               color=theme.emColor2)
@@ -1370,81 +1401,87 @@ class MinisterLeaders(commands.Cog):
         return False
 
     async def open_day_privately(self, interaction: discord.Interaction, appointment_type: str):
-        view = LeaderDayView(self, appointment_type, None)
+        view = LeaderDayView(self, interaction.guild.id, appointment_type, None)
         await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
     async def show_day(self, interaction: discord.Interaction, appointment_type: str, back, notice: str | None = None):
-        await show_view(interaction, LeaderDayView(self, appointment_type, back, notice))
+        await show_view(interaction, LeaderDayView(self, interaction.guild.id, appointment_type, back, notice))
 
     async def show_days(self, interaction: discord.Interaction, back):
-        await show_view(interaction, LeaderDaysView(self, back))
+        await show_view(interaction, LeaderDaysView(self, interaction.guild.id, back))
 
     async def show_applications(self, interaction: discord.Interaction, appointment_type: str, back, page: int = 0,
                                 tag: str | None = None):
-        await show_view(interaction, ApplicationsView(self, appointment_type, back, page, tag))
+        await show_view(interaction, ApplicationsView(self, interaction.guild.id, appointment_type, back, page, tag))
 
     async def run_suggest(self, interaction: discord.Interaction, appointment_type: str, back):
-        didnt_fit = suggest_draft(self.svs_conn, appointment_type, self.post().day_slots())[1]
-        await show_view(interaction, SuggestView(self, appointment_type, back, didnt_fit))
+        guild_id = interaction.guild.id
+        didnt_fit = suggest_draft(self.svs_conn, guild_id, appointment_type, self.post().day_slots(guild_id))[1]
+        await show_view(interaction, SuggestView(self, guild_id, appointment_type, back, didnt_fit))
 
     async def show_edit_slots(self, interaction: discord.Interaction, appointment_type: str, back,
                               block: int | None = None, time: str | None = None, notice: str | None = None):
-        await show_view(interaction, EditSlotsView(self, appointment_type, back, block, time, notice))
+        await show_view(interaction, EditSlotsView(
+            self, interaction.guild.id, appointment_type, back, block, time, notice))
 
-    async def apply_changes(self, user, appointment_type: str, changes) -> None:
+    async def apply_changes(self, guild_id: int, user, appointment_type: str, changes) -> None:
         post = self.post()
         for change in changes:
-            await post.record_change(user, appointment_type, change.fid, member_alliance(self.users_conn, change.fid),
+            await post.record_change(guild_id, user, appointment_type, change.fid,
+                                     member_alliance(self.users_conn, change.fid),
                                      change.old_time, change.new_time, refresh=False)
         if changes:
-            await post.refresh_days([appointment_type])
+            await post.refresh_days(guild_id, [appointment_type])
 
-    async def log_link_move(self, user, fid: int, discord_id: int, previous: int | None):
+    async def log_link_move(self, guild_id: int, user, fid: int, discord_id: int, previous: int | None):
         schedule = self.bot.get_cog("MinisterSchedule")
         if schedule is not None:
-            await schedule.log_change("discord_link", user, fid=fid, nickname=player_name(self.svs_conn, self.users_conn, fid),
+            await schedule.log_change(guild_id, "discord_link", user, fid=fid,
+                                      nickname=player_name(self.svs_conn, self.users_conn, fid),
                                       additional_data=json.dumps({"discord_id": discord_id, "previous_fid": previous}))
         post = self.post()
         lines = [post.log_line(fid), f"Now linked to <@{discord_id}>"]
         if previous is not None and previous != fid:
             lines.append(f"Removed from {post.log_line(previous)}")
-        await post.send_log("Discord link moved", "\n".join(lines), user, "Changed by", "emColor1", fid)
+        await post.send_log(guild_id, "Discord link moved", "\n".join(lines), user, "Changed by", "emColor1", fid)
 
-    async def fill_day(self, user, appointment_type: str, placements: list[tuple[int, str]]) -> str:
-        changes = apply_fill(self.svs_conn, self.users_conn, appointment_type, placements)
+    async def fill_day(self, guild_id: int, user, appointment_type: str, placements: list[tuple[int, str]]) -> str:
+        changes = apply_fill(self.svs_conn, guild_id, self.users_conn, appointment_type, placements)
         post = self.post()
         for change in changes:
-            await post.record_history(user, appointment_type, change.fid, member_alliance(self.users_conn, change.fid),
+            await post.record_history(guild_id, user, appointment_type, change.fid,
+                                      member_alliance(self.users_conn, change.fid),
                                       change.old_time, change.new_time)
         removed = [change.fid for change in changes if change.new_time is None]
         lines = [f"`{time}` {post.log_line(fid)}" for fid, time in placements]
         if removed:
             lines += ["", "**Lost their slot:**"] + [post.log_line(fid) for fid in removed]
-        await post.send_log(f"{appointment_type} filled from a list", fit_lines(lines), user, "Filled by", "emColor3")
-        await post.refresh_days([appointment_type])
-        return self.fill_notice(appointment_type, placements, len(removed))
+        await post.send_log(guild_id, f"{appointment_type} filled from a list", fit_lines(lines), user, "Filled by",
+                            "emColor3")
+        await post.refresh_days(guild_id, [appointment_type])
+        return self.fill_notice(guild_id, appointment_type, placements, len(removed))
 
-    def fill_notice(self, appointment_type: str, placements: list[tuple[int, str]], removed: int) -> str:
+    def fill_notice(self, guild_id: int, appointment_type: str, placements: list[tuple[int, str]], removed: int) -> str:
         notice = f"Filled {appointment_type} with {count_text(len(placements), 'player')}."
         if removed:
             notice += f" {count_text(removed, 'player')} lost their slot."
         players = known_players(self.svs_conn, self.users_conn, [fid for fid, _ in placements])
         placed = [(fid, player_label(players[fid][1], players[fid][0] or UNKNOWN_NAME), time) for fid, time in placements]
-        warnings = hours_warnings(self.svs_conn, appointment_type, placed)
+        warnings = hours_warnings(self.svs_conn, guild_id, appointment_type, placed)
         if len(warnings) > MAX_FLAG_LINES:
             warnings = warnings[:MAX_FLAG_LINES] + [f"…and {len(warnings) - MAX_FLAG_LINES} more outside their hours"]
         return "\n".join([notice, *warnings])
 
-    async def after_publish(self, user, appointment_type: str, plan):
+    async def after_publish(self, guild_id: int, user, appointment_type: str, plan):
         schedule = self.bot.get_cog("MinisterSchedule")
         if schedule is not None:
-            await schedule.log_change("publish", user, appointment_type=appointment_type,
+            await schedule.log_change(guild_id, "publish", user, appointment_type=appointment_type,
                                       additional_data=json.dumps({"placed": len(plan.placements),
                                                                   "clashes": len(plan.flagged)}))
         post = self.post()
-        await post.send_log(f"Schedule published for {appointment_type}", fit_lines(self.publish_log_lines(plan)),
-                            user, "Published by", "emColor3")
-        await post.refresh_days([appointment_type])
+        await post.send_log(guild_id, f"Schedule published for {appointment_type}",
+                            fit_lines(self.publish_log_lines(plan)), user, "Published by", "emColor3")
+        await post.refresh_days(guild_id, [appointment_type])
 
     def publish_log_lines(self, plan) -> list[str]:
         post = self.post()
@@ -1456,22 +1493,25 @@ class MinisterLeaders(commands.Cog):
 
     async def refresh_when_ready(self):
         await self.bot.wait_until_ready()
-        await self.refresh_panel()
+        for guild_id in configured_guilds(self.svs_conn):
+            await self.refresh_panel(guild_id)
 
-    def panel_missing(self) -> bool:
-        channel_id = get_setting(self.svs_conn, "leaders_channel")
+    def panel_missing(self, guild_id: int) -> bool:
+        channel_id = get_setting(self.svs_conn, guild_id, "leaders_channel")
         post = self.post()
-        return bool(channel_id) and (post.reference(PANEL_CONTEXT) is None
-                                     or str(post.reference(PANEL_CHANNEL_CONTEXT)) != channel_id)
+        return bool(channel_id) and (post.reference(guild_id, PANEL_CONTEXT) is None
+                                     or str(post.reference(guild_id, PANEL_CHANNEL_CONTEXT)) != channel_id)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload):
-        if payload.message_id == self.post().reference(PANEL_CONTEXT):
-            self.post().store_reference(PANEL_CONTEXT, None)
+        guild_id = guild_for_reference(self.svs_conn, PANEL_CONTEXT, payload.message_id)
+        if guild_id is not None:
+            self.post().store_reference(guild_id, PANEL_CONTEXT, None)
 
-    async def refresh_panel(self) -> bool:
+    async def refresh_panel(self, guild_id: int) -> bool:
+        channel_id = None
         try:
-            channel_id = get_setting(self.svs_conn, "leaders_channel")
+            channel_id = get_setting(self.svs_conn, guild_id, "leaders_channel")
             if not channel_id:
                 return False
             channel = await self.post().find_channel(int(channel_id))
@@ -1479,7 +1519,7 @@ class MinisterLeaders(commands.Cog):
                 self.panel_problem.note(f"leaders channel {channel_id} not found, panel not posted")
                 return False
             async with self.panel_lock:
-                await self.publish_panel(channel)
+                await self.publish_panel(guild_id, channel)
             self.panel_problem.note(None)
             return True
         except discord.HTTPException as e:
@@ -1488,15 +1528,15 @@ class MinisterLeaders(commands.Cog):
             logger.error(f"Minister leaders: leaders' panel update failed: {e}")
         return False
 
-    async def remove_panel_setup(self):
+    async def remove_panel_setup(self, guild_id: int):
         post = self.post()
         async with self.panel_lock:
-            message_id, channel_id = post.reference(PANEL_CONTEXT), post.reference(PANEL_CHANNEL_CONTEXT)
+            message_id, channel_id = post.reference(guild_id, PANEL_CONTEXT), post.reference(guild_id, PANEL_CHANNEL_CONTEXT)
             if message_id is not None and channel_id is not None:
                 await self.remove_panel(channel_id, message_id)
-            set_setting(self.svs_conn, "leaders_channel", None)
-            post.store_reference(PANEL_CONTEXT, None)
-            post.store_reference(PANEL_CHANNEL_CONTEXT, None)
+            set_setting(self.svs_conn, guild_id, "leaders_channel", None)
+            post.store_reference(guild_id, PANEL_CONTEXT, None)
+            post.store_reference(guild_id, PANEL_CHANNEL_CONTEXT, None)
         self.panel_problem.note(None)
 
     async def remove_panel(self, channel_id: int, message_id: int):
@@ -1510,21 +1550,21 @@ class MinisterLeaders(commands.Cog):
         except discord.HTTPException as e:
             logger.warning(f"Minister leaders: could not delete the old leaders' panel: {e}")
 
-    async def publish_panel(self, channel):
+    async def publish_panel(self, guild_id: int, channel):
         post = self.post()
-        sheet = bool(get_setting(self.svs_conn, "sheet_url"))
+        sheet = bool(get_setting(self.svs_conn, guild_id, "sheet_url"))
         embed, view = panel_embed(sheet), LeadersPanelView(self, sheet)
-        message_id, old_channel = post.reference(PANEL_CONTEXT), post.reference(PANEL_CHANNEL_CONTEXT)
+        message_id, old_channel = post.reference(guild_id, PANEL_CONTEXT), post.reference(guild_id, PANEL_CHANNEL_CONTEXT)
         if message_id is not None and old_channel in (None, channel.id):
             try:
                 await channel.get_partial_message(message_id).edit(content=None, embed=embed, view=view)
-                post.store_reference(PANEL_CHANNEL_CONTEXT, channel.id)
+                post.store_reference(guild_id, PANEL_CHANNEL_CONTEXT, channel.id)
                 return
             except discord.NotFound:
                 logger.info("Minister leaders: the leaders' panel was deleted, posting it again")
         message = await channel.send(embed=embed, view=view)
-        post.store_reference(PANEL_CONTEXT, message.id)
-        post.store_reference(PANEL_CHANNEL_CONTEXT, channel.id)
+        post.store_reference(guild_id, PANEL_CONTEXT, message.id)
+        post.store_reference(guild_id, PANEL_CHANNEL_CONTEXT, channel.id)
         if message_id is not None and old_channel not in (None, channel.id):
             await self.remove_panel(old_channel, message_id)
 

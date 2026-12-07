@@ -19,6 +19,7 @@ from tests.test_minister_post import (
 
 SATURDAY = date(2026, 11, 21)
 DAY = "Research Day"
+GUILD = 1
 DAY_NUMBER = 2
 TOKEN = re.compile(r"<t:\d+:[A-Za-z]>")
 LABELS = ["Off", "Short Time", "Long Time", "Short Date/Time", "Long Date/Time", "Relative"]
@@ -44,7 +45,8 @@ def _fields(embed) -> str:
 
 def _style_row(cog):
     return cog.svs_conn.execute(
-        "SELECT context, context_id FROM reference WHERE context=?", (mt.STYLE_KEY,)
+        "SELECT guild_id, context, context_id FROM reference WHERE guild_id = ? AND context = ?",
+        (GUILD, mt.STYLE_KEY),
     ).fetchone()
 
 
@@ -83,7 +85,7 @@ class Click:
         self.response = _Response()
         self.followup = _Followup()
         self.user = SimpleNamespace(id=7)
-        self.guild = SimpleNamespace(id=50)
+        self.guild = SimpleNamespace(id=GUILD)
         self.original = []
 
     async def edit_original_response(self, **kwargs):
@@ -122,9 +124,10 @@ def _watch(cog, click):
     seen = []
     original = cog.refresh_days
 
-    async def refresh_days(days):
-        seen.append({"answered": click.response.is_done(), "menu": len(click.response.edited), "days": list(days)})
-        return await original(days)
+    async def refresh_days(guild_id, days):
+        seen.append({"answered": click.response.is_done(), "menu": len(click.response.edited),
+                     "guild_id": guild_id, "days": list(days)})
+        return await original(guild_id, days)
 
     cog.refresh_days = refresh_days
     return seen
@@ -156,7 +159,7 @@ def posted(tmp_path, monkeypatch):
     monkeypatch.setattr(mp, "utc_now", lambda: datetime(2026, 11, 15, 12, tzinfo=timezone.utc))
     channel = FakeChannel(existing_ids={OLD_MESSAGE_ID})
     cog = mp.MinisterPost(_fake_bot(SimpleNamespace(get_channel=lambda channel_id: channel)))
-    set_day_number(cog.svs_conn, DAY, DAY_NUMBER)
+    set_day_number(cog.svs_conn, GUILD, DAY, DAY_NUMBER)
     yield cog, channel
     cog.close_connections()
 
@@ -164,17 +167,17 @@ def posted(tmp_path, monkeypatch):
 def test_off_on_a_dated_day_posts_the_clock_alone(posted):
     cog, _channel = posted
     day = _prep_day()
-    embed = cog.build_day_embed(DAY)
+    embed = cog.build_day_embed(GUILD, DAY)
     assert f"{day:%a} {day.day} {day:%b}" in embed.title
     assert "<t:" not in embed.title
     assert "`00:00` open" in embed.fields[0].value
     assert "<t:" not in _fields(embed)
 
-    mt.save_style(cog.svs_conn, "t")
-    assert _style_row(cog) == (mt.STYLE_KEY, "t")
-    mt.save_style(cog.svs_conn, mt.OFF_VALUE)
+    mt.save_style(cog.svs_conn, GUILD, "t")
+    assert _style_row(cog) == (GUILD, mt.STYLE_KEY, "t")
+    mt.save_style(cog.svs_conn, GUILD, mt.OFF_VALUE)
     assert _style_row(cog) is None
-    again = cog.build_day_embed(DAY)
+    again = cog.build_day_embed(GUILD, DAY)
     assert again.title == embed.title
     assert "`00:00` open" in again.fields[0].value
     assert "<t:" not in _fields(again)
@@ -186,11 +189,11 @@ def test_short_time_keeps_the_clock_and_the_rewrite_does_not_ping(posted, monkey
     _set_channel(cog, DAY, OLD_MESSAGE_ID)
     _book(cog, 1, DAY, "06:15", 5)
     day = _prep_day()
-    before = cog.build_day_embed(DAY)
+    before = cog.build_day_embed(GUILD, DAY)
     click, seen = _pick(_menu(cog), cog, "t")
 
     assert not click.followup.sent
-    assert seen == [{"answered": True, "menu": 1, "days": list(DAYS)}]
+    assert seen == [{"answered": True, "menu": 1, "guild_id": GUILD, "days": list(DAYS)}]
     assert len(channel.edited) == 1
     message_id, kwargs = channel.edited[0]
     assert message_id == OLD_MESSAGE_ID
@@ -201,7 +204,7 @@ def test_short_time_keeps_the_clock_and_the_rewrite_does_not_ping(posted, monkey
     assert "<t:" not in embed.title
     assert f"`00:00` <t:{_instant(day, '00:00')}:t> open" in embed.fields[0].value
     assert f"`06:15` <t:{_instant(day, '06:15')}:t> [TestAlli] {_ltr('Alice')}" in _fields(embed)
-    assert _style_row(cog) == (mt.STYLE_KEY, "t")
+    assert _style_row(cog) == (GUILD, mt.STYLE_KEY, "t")
     assert "**Local time**: Short Time" in click.response.edited[0]["embed"].description
 
 
@@ -220,26 +223,26 @@ def test_relative_uses_the_same_instant(posted, monkeypatch):
     assert f"`00:00` <t:{unix}:R> open" in embed.fields[0].value
     assert f"<t:{unix}:t>" not in _fields(embed)
     assert "<t:" not in embed.title
-    assert _style_row(cog) == (mt.STYLE_KEY, "R")
+    assert _style_row(cog) == (GUILD, mt.STYLE_KEY, "R")
 
 
 def test_style_without_a_battle_saturday_stays_the_clock(posted, monkeypatch):
     cog, _channel = posted
     monkeypatch.setattr(mp, "next_battle_saturday", lambda guild_id, now: None)
-    plain = cog.build_day_embed(DAY)
-    mt.save_style(cog.svs_conn, "t")
-    embed = cog.build_day_embed(DAY)
+    plain = cog.build_day_embed(GUILD, DAY)
+    mt.save_style(cog.svs_conn, GUILD, "t")
+    embed = cog.build_day_embed(GUILD, DAY)
     assert embed.title == plain.title
     assert "`00:00` open" in embed.fields[0].value
     assert "<t:" not in _fields(embed)
-    assert _style_row(cog) == (mt.STYLE_KEY, "t")
+    assert _style_row(cog) == (GUILD, mt.STYLE_KEY, "t")
 
 
 def test_selecting_the_saved_style_does_not_rewrite(posted, monkeypatch):
     cog, channel = posted
     _as_admin(monkeypatch, True)
     _set_channel(cog, DAY, OLD_MESSAGE_ID)
-    mt.save_style(cog.svs_conn, "t")
+    mt.save_style(cog.svs_conn, GUILD, "t")
     click, seen = _pick(_menu(cog), cog, "t")
 
     assert not click.followup.sent
@@ -248,7 +251,7 @@ def test_selecting_the_saved_style_does_not_rewrite(posted, monkeypatch):
     assert channel.sent == []
     description = click.response.edited[0]["embed"].description
     assert "**Local time**: Short Time" in description
-    assert _style_row(cog) == (mt.STYLE_KEY, "t")
+    assert _style_row(cog) == (GUILD, mt.STYLE_KEY, "t")
 
 
 def test_dropdown_is_the_six_styles(posted):
@@ -270,13 +273,13 @@ def test_dropdown_is_the_six_styles(posted):
 
 def test_a_longer_line_stays_inside_the_field(posted):
     cog, _channel = posted
-    block = slot_blocks(day_slots(cog.svs_conn))[0]
+    block = slot_blocks(day_slots(cog.svs_conn, GUILD))[0]
     assert len(block) == 13
     day = _prep_day()
     for index, slot in enumerate(block, start=1):
         _book(cog, index, DAY, slot, 5, tag="T" * 60)
-    mt.save_style(cog.svs_conn, "t")
-    embed = cog.build_day_embed(DAY)
+    mt.save_style(cog.svs_conn, GUILD, "t")
+    embed = cog.build_day_embed(GUILD, DAY)
     title = mp.BLOCK_TITLES[0]
     fields = [field for field in embed.fields
               if field.name == title or field.name == f"{title} (continued)"]
@@ -295,7 +298,7 @@ def test_a_longer_line_stays_inside_the_field(posted):
 def test_non_global_admin_sees_the_line_and_cannot_change_the_style(posted, monkeypatch):
     cog, channel = posted
     _as_admin(monkeypatch, False)
-    mt.save_style(cog.svs_conn, "t")
+    mt.save_style(cog.svs_conn, GUILD, "t")
     menu = _menu(cog)
 
     async def is_admin(user_id):
@@ -318,27 +321,30 @@ def test_non_global_admin_sees_the_line_and_cannot_change_the_style(posted, monk
     assert denied.response.sent[0]["ephemeral"] is True
     assert denied.response.sent[0]["content"] == f"{theme.deniedIcon} {mm.LIST_DENIED}"
     assert not denied.response.edited
-    assert _style_row(cog) == (mt.STYLE_KEY, "t")
+    assert _style_row(cog) == (GUILD, mt.STYLE_KEY, "t")
     assert channel.edited == []
 
 
 @pytest.mark.parametrize("letter", ["d", "D", "x"])
 def test_a_stored_date_only_or_unknown_letter_is_off(posted, letter):
     cog, _channel = posted
-    cog.svs_conn.execute("INSERT INTO reference VALUES (?, ?)", (mt.STYLE_KEY, letter))
+    cog.svs_conn.execute(
+        "INSERT INTO reference (guild_id, context, context_id) VALUES (?, ?, ?)",
+        (GUILD, mt.STYLE_KEY, letter),
+    )
     cog.svs_conn.commit()
-    embed = cog.build_day_embed(DAY)
-    assert mt.read_style(cog.svs_conn) is None
+    embed = cog.build_day_embed(GUILD, DAY)
+    assert mt.read_style(cog.svs_conn, GUILD) is None
     assert "`00:00` open" in embed.fields[0].value
     assert "<t:" not in _fields(embed)
-    assert _style_row(cog) == (mt.STYLE_KEY, letter)
+    assert _style_row(cog) == (GUILD, mt.STYLE_KEY, letter)
 
 
 def test_the_timestamp_follows_the_day_leaders_choose(posted):
     cog, _channel = posted
-    mt.save_style(cog.svs_conn, "t")
-    set_day_number(cog.svs_conn, DAY, 4)
+    mt.save_style(cog.svs_conn, GUILD, "t")
+    set_day_number(cog.svs_conn, GUILD, DAY, 4)
     unix = _instant(prep_date(SATURDAY, 4), "00:00")
-    assert f"`00:00` <t:{unix}:t> open" in cog.build_day_embed(DAY).fields[0].value
-    set_day_number(cog.svs_conn, DAY, None)
-    assert "<t:" not in _fields(cog.build_day_embed(DAY))
+    assert f"`00:00` <t:{unix}:t> open" in cog.build_day_embed(GUILD, DAY).fields[0].value
+    set_day_number(cog.svs_conn, GUILD, DAY, None)
+    assert "<t:" not in _fields(cog.build_day_embed(GUILD, DAY))
