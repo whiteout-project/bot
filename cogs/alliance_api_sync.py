@@ -39,7 +39,7 @@ FIELDS = {
     "avatar": "avatar_url",
     **{column: column for column in TROOP_COLUMNS},
 }
-ROSTER_FIELDS = ("name", "level", "kingdom", "power", "avatar")
+ROSTER_FIELDS = tuple(name for name in FIELDS if name not in TROOP_COLUMNS)
 TROOP_NUMBER_MAX = 99
 PER_MINUTE_MAX = 600
 PER_DAY_MAX = 1_000_000
@@ -517,11 +517,10 @@ def tracks_troops(profile: dict) -> bool:
     return any(profile["fields"][column] for column in TROOP_COLUMNS)
 
 
-def reads_rosters(profile: dict, full_pass, now) -> bool:
+def full_pass_due(profile: dict, full_pass, now) -> bool:
     """Rosters carry no troop tiers, so with tier paths set one sync a week looks everyone up one by one."""
-    if not roster_ready(profile):
-        return False
-    return not tracks_troops(profile) or (full_pass is not None and now - full_pass < timedelta(days=FULL_PASS_DAYS))
+    return (roster_ready(profile) and tracks_troops(profile)
+            and (full_pass is None or now - full_pass >= timedelta(days=FULL_PASS_DAYS)))
 
 
 def clear_sync_channel(alliance_id) -> None:
@@ -632,15 +631,15 @@ def _should_stop(queue, result) -> bool:
     return bool(result.stopped or result.preempted)
 
 
-async def _fetch(fetch, fid, take_slot, sleep, result, queue):
-    """The member's answer after retries, or None when the run has to end."""
+async def _fetch(request, take_slot, sleep, result, queue):
+    """The answer after retries, or None when the run has to end."""
     server_failures = rate_limited = 0
     while True:
         if not await take_slot():
             result.stopped = BUDGET_USED
             return None
         result.requests += 1
-        answer = await fetch(fid)
+        answer = await request()
         if answer.status == 429 and rate_limited < RATE_LIMIT_RETRIES:
             rate_limited += 1
             wait = 60.0 if answer.retry_after is None else answer.retry_after
@@ -657,6 +656,10 @@ async def _fetch(fetch, fid, take_slot, sleep, result, queue):
             server_failures += 1
             await sleep(2.0 ** server_failures)
             continue
+        if answer.status in KEY_ERRORS:
+            result.error = KEY_ERRORS[answer.status]
+            logger.error(f"Player Sync: API answered HTTP {answer.status}, run stopped")
+            return None
         return answer
 
 
@@ -708,23 +711,24 @@ def _no_data(fid, alliance, result):
     result.no_data.setdefault(alliance, []).append((fid, name))
 
 
-def _apply(fid, alliance, values, result):
+def _apply_all(found: dict, alliance, result):
     with closing(sqlite3.connect(USERS_DB, timeout=30.0)) as conn:
-        before = member_snapshot(fid, conn)
-        if before is not None:
-            _write_member(conn, fid, alliance, before, values, result)
-        mark_synced(fid, utc_now(), conn)
+        for fid, values in found.items():
+            before = member_snapshot(fid, conn)
+            if before is not None:
+                _write_member(conn, fid, alliance, before, values, result)
+            mark_synced(fid, utc_now(), conn)
         conn.commit()
+
+
+def _apply(fid, alliance, values, result):
+    _apply_all({fid: values}, alliance, result)
 
 
 async def _sync_member(fetch, profile, fid, alliance, take_slot, sleep, result, queue) -> bool:
     """False when the run has to end."""
-    answer = await _fetch(fetch, fid, take_slot, sleep, result, queue)
+    answer = await _fetch(lambda: fetch(fid), take_slot, sleep, result, queue)
     if answer is None:
-        return False
-    if answer.status in KEY_ERRORS:
-        result.error = KEY_ERRORS[answer.status]
-        logger.error(f"Player Sync: API answered HTTP {answer.status}, run stopped")
         return False
     if answer.status == 200 and answer.payload is None:
         result.error = NOT_JSON
@@ -751,53 +755,6 @@ def _ended(result) -> bool:
     return bool(result.error or result.stopped or result.preempted)
 
 
-async def _sync_roster(fetch_roster, kid, tag, members, alliance, profile, take_slot, sleep, result, queue,
-                       reporter) -> set:
-    """Writes every member the alliance's roster lists; returns their IDs."""
-    answer = await _fetch(lambda _: fetch_roster(kid, tag), None, take_slot, sleep, result, queue)
-    if answer is None:
-        return set()
-    if answer.status in KEY_ERRORS:
-        result.error = KEY_ERRORS[answer.status]
-        logger.error(f"Player Sync: API answered HTTP {answer.status} to a roster request, run stopped")
-        return set()
-    found = read_roster(answer.payload, profile) if answer.status == 200 else {}
-    covered = [fid for fid in members if fid in found]
-    if not covered:
-        logger.warning(f"Player Sync: roster for {tag} in kingdom {kid} listed none of the members "
-                       f"(HTTP {answer.status}), checking them one by one")
-        result.roster_missed.append(alliance)
-        return set()
-    for fid in covered:
-        await asyncio.to_thread(_apply, fid, alliance, found[fid], result)
-        result.checked += 1
-        if reporter:
-            await reporter.advance(alliance)
-    logger.info(f"Player Sync: roster for {tag} covered {len(covered)} of {len(members)} members")
-    return set(covered)
-
-
-async def _sync_rosters(members, fetch_roster, profile, take_slot, sleep, result, queue, reporter) -> list:
-    """Reads each alliance's roster in one request; returns the members still to look up one by one."""
-    by_alliance = {}
-    for fid, alliance in members:
-        by_alliance.setdefault(str(alliance), []).append(fid)
-    covered = set()
-    for alliance, (kid, tag) in (await asyncio.to_thread(roster_targets)).items():
-        if alliance not in by_alliance:
-            continue
-        if _should_stop(queue, result):
-            break
-        try:
-            covered |= await _sync_roster(fetch_roster, kid, tag, by_alliance[alliance], alliance, profile,
-                                          take_slot, sleep, result, queue, reporter)
-        except Exception as e:
-            logger.warning(f"Player Sync: roster for {tag} failed, checking its members one by one: {e}")
-        if _ended(result):
-            break
-    return [(fid, alliance) for fid, alliance in members if fid not in covered]
-
-
 async def run_sync(fetch, profile, *, alliance_id=None, queue=None, started_at=None, reporter=None,
                    sleep=asyncio.sleep, today=utc_today, fetch_roster=None) -> RunResult:
     result = RunResult()
@@ -808,30 +765,68 @@ async def run_sync(fetch, profile, *, alliance_id=None, queue=None, started_at=N
     members = await asyncio.to_thread(members_to_sync, alliance_id, started_at)
     if reporter:
         await reporter.start(Counter(str(alliance) for _, alliance in members))
+    take_slot = lambda: _take_slot(profile, today)
 
-    async def sync_members(batch, reporter=None):
+    async def sync_roster(alliance, kid, tag, fids) -> set:
+        """Writes every member the alliance's roster lists; returns their IDs."""
+        answer = await _fetch(lambda: fetch_roster(kid, tag), take_slot, sleep, result, queue)
+        if answer is None:
+            return set()
+        found = read_roster(answer.payload, profile) if answer.status == 200 else {}
+        covered = {fid: found[fid] for fid in fids if fid in found}
+        if not covered:
+            logger.warning(f"Player Sync: roster for {tag} in kingdom {kid} listed none of the members "
+                           f"(HTTP {answer.status}), checking them one by one")
+            result.roster_missed.append(alliance)
+            return set()
+        await asyncio.to_thread(_apply_all, covered, alliance, result)
+        result.checked += len(covered)
+        if reporter:
+            for _ in covered:
+                await reporter.advance(alliance)
+        logger.info(f"Player Sync: roster for {tag} covered {len(covered)} of {len(fids)} members")
+        return set(covered)
+
+    async def sync_rosters() -> list:
+        """Reads each alliance's roster in one request; returns the members still to look up one by one."""
+        by_alliance = {}
+        for fid, alliance in members:
+            by_alliance.setdefault(str(alliance), []).append(fid)
+        covered = set()
+        for alliance, (kid, tag) in (await asyncio.to_thread(roster_targets)).items():
+            if alliance not in by_alliance:
+                continue
+            if _should_stop(queue, result):
+                break
+            try:
+                covered |= await sync_roster(alliance, kid, tag, by_alliance[alliance])
+            except Exception as e:
+                logger.warning(f"Player Sync: roster for {tag} failed, checking its members one by one: {e}")
+            if _ended(result):
+                break
+        return [(fid, alliance) for fid, alliance in members if fid not in covered]
+
+    async def sync_members(batch, progress=True):
         for fid, alliance in batch:
             if _should_stop(queue, result):
                 return
             checked_before = result.checked
             try:
-                if not await _sync_member(fetch, profile, fid, alliance, lambda: _take_slot(profile, today),
-                                          sleep, result, queue):
+                if not await _sync_member(fetch, profile, fid, alliance, take_slot, sleep, result, queue):
                     return
             except Exception as e:
                 logger.warning(f"Player Sync: {fid} failed, skipped: {e}")
-            if reporter:
+            if reporter and progress:
                 await reporter.advance(str(alliance), checked=result.checked > checked_before)
 
     if fetch_roster is not None:
-        members = await _sync_rosters(members, fetch_roster, profile, lambda: _take_slot(profile, today),
-                                      sleep, result, queue, reporter)
+        members = await sync_rosters()
     if not _ended(result):
-        await sync_members(members, reporter)
+        await sync_members(members)
     if result.pending and not _ended(result):
         pending, result.pending = result.pending, []
         await sleep(min(result.pending_wait, PENDING_MAX_WAIT))
-        await sync_members(pending)
+        await sync_members(pending, progress=False)
     return result
 
 
@@ -1312,9 +1307,10 @@ class AllianceApiSync(commands.Cog):
         alliance_id = (process.get('details') or {}).get('alliance_id')
         queue = self.bot.get_cog('ProcessQueue')
         started_at = _started_at(process, queue)
-        profile, key = await asyncio.to_thread(load_connection)
-        full_pass = await asyncio.to_thread(load_setting, "full_pass")
-        rosters = reads_rosters(profile, full_pass, datetime.now(timezone.utc))
+        settings = await asyncio.to_thread(load_settings, "profile", "key", "full_pass")
+        profile, key = settings["profile"], settings["key"]
+        full_pass = full_pass_due(profile, settings["full_pass"], datetime.now(timezone.utc))
+        rosters = roster_ready(profile) and not full_pass
         names = dict(await asyncio.to_thread(PermissionManager.list_alliances))
         reporter = await asyncio.to_thread(self._sync_log_reporter, names)
         session = self.session()
@@ -1324,7 +1320,7 @@ class AllianceApiSync(commands.Cog):
                                 fetch_roster=roster_fetch)
         scope = names.get(alliance_id, f"Alliance {alliance_id}") if alliance_id else "All alliances"
         await asyncio.to_thread(save_setting, "last_run", summary(result, scope))
-        if roster_ready(profile) and not rosters and alliance_id is None and not _ended(result):
+        if full_pass and alliance_id is None and not _ended(result):
             await asyncio.to_thread(save_setting, "full_pass", datetime.now(timezone.utc))
         removed = await self._remove_transfers(result)
         catchups = [fid for fid in result.kingdom_changed if fid not in removed]

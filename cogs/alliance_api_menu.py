@@ -18,7 +18,7 @@ logger = logging.getLogger('alliance')
 
 FIELD_LABELS = {"name": "Name", "level": "Furnace level", "kingdom": "State", "power": "Power",
                 "avatar": "Avatar picture",
-                "infantry_tier": "Infantry tier", "lancer_tier": "Lancer tier", "marksman_tier": "Marksman tier"}
+                **{f"{troop}_tier": f"{troop.title()} tier" for troop in sync.TROOPS}}
 FIELD_EXAMPLES = {"name": "player.nick_name", "level": "player.furnace_level",
                   "kingdom": "player.state", "power": "player.power", "avatar": "player.avatar_url",
                   **{f"{troop}_tier": f"troops.type={troop}.tier" for troop in sync.TROOPS}}
@@ -195,7 +195,7 @@ def _roster_status(profile, tags) -> str:
 def _fields_text(profile) -> str:
     chosen = [label for field, label in FIELD_LABELS.items()
               if profile["fields"][field] and field not in sync.TROOP_COLUMNS]
-    if any(profile["fields"][column] for column in sync.TROOP_COLUMNS):
+    if sync.tracks_troops(profile):
         chosen.append("Troops")
     return sync.and_list(chosen) if chosen else "None yet, so a sync has nothing to read. Press **Fields** to add one."
 
@@ -716,10 +716,12 @@ class DeleteAfterModal(_NumberModal):
 
 
 class FieldPathModal(_SyncModal):
+    GROUPS = {"fields": (FIELD_EXAMPLES, FieldPickView), "roster_fields": (ROSTER_EXAMPLES, RosterView)}
+
     def __init__(self, cog, user_id, field, current, group="fields"):
         super().__init__(cog, user_id, f"{FIELD_LABELS[field]} Path")
         self.field, self.group = field, group
-        examples = ROSTER_EXAMPLES if group == "roster_fields" else FIELD_EXAMPLES
+        examples, self.view = self.GROUPS[group]
         self.path = _text_input(f"{FIELD_LABELS[field]} path (leave empty to skip)", current, examples[field])
         self.add_item(self.path)
 
@@ -730,8 +732,7 @@ class FieldPathModal(_SyncModal):
         return _outcome(await _save_profile(lambda p: p[self.group].update({self.field: path})), done)
 
     async def show_saved(self, interaction, done):
-        view = RosterView if self.group == "roster_fields" else FieldPickView
-        await view(self.cog, self.user_id, done).show(interaction)
+        await self.view(self.cog, self.user_id, done).show(interaction)
 
 
 class RosterPathModal(_SyncModal):
@@ -807,7 +808,10 @@ class TestModal(_SyncModal):
         profile, key = await asyncio.to_thread(sync.load_connection)
         await asyncio.to_thread(sync.take_request, sync.utc_today())
         answer = await sync.fetch_player(self.cog.session(), profile, key, fid)
-        icon = theme.verifiedIcon if answer.status == 200 and answer.payload is not None else theme.deniedIcon
         if answer.status == 202:
             icon = theme.infoIcon
+        elif answer.status == 200 and answer.payload is not None:
+            icon = theme.verifiedIcon
+        else:
+            icon = theme.deniedIcon
         await show_player_sync(self.cog, interaction, (icon, f"Test with player `{fid}`:\n{test_report(answer, profile)}"))

@@ -140,8 +140,9 @@ def power_text(power, age="") -> str | None:
 
 
 def troops_text(troops: dict) -> str | None:
-    parts = [f"{troop.title()} `T{troops[f'{troop}_tier']}`" for troop in alliance_api_sync.TROOPS
-             if troops.get(f"{troop}_tier") is not None]
+    parts = [f"{troop.title()} `T{troops[column]}`"
+             for troop, column in zip(alliance_api_sync.TROOPS, alliance_api_sync.TROOP_COLUMNS)
+             if troops.get(column) is not None]
     return " · ".join(parts) or None
 
 

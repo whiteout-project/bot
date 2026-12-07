@@ -1745,17 +1745,17 @@ def test_roster_is_ready_only_with_every_path():
 WEEK_NOW = datetime(2026, 12, 6, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("troops, full_pass, expected", [
-    (False, None, True),
-    (True, None, False),
-    (True, WEEK_NOW - timedelta(days=6), True),
-    (True, WEEK_NOW - timedelta(days=7), False),
+@pytest.mark.parametrize("troops, full_pass, due", [
+    (False, None, False),
+    (True, None, True),
+    (True, WEEK_NOW - timedelta(days=6), False),
+    (True, WEEK_NOW - timedelta(days=7), True),
 ])
-def test_troop_tiers_get_a_weekly_one_by_one_sync(troops, full_pass, expected):
+def test_troop_tiers_get_a_weekly_one_by_one_sync(troops, full_pass, due):
     profile = normalise({**ROSTER_PROFILE, "fields": {**ROSTER_PROFILE["fields"],
                                                       "infantry_tier": "troops.infantry.tier" if troops else ""}})
-    assert sync.reads_rosters(profile, full_pass, WEEK_NOW) is expected
-    assert sync.reads_rosters(PROFILE, None, WEEK_NOW) is False
+    assert sync.full_pass_due(profile, full_pass, WEEK_NOW) is due
+    assert sync.full_pass_due(PROFILE, None, WEEK_NOW) is False
 
 
 def test_tags_are_saved_trimmed_and_cleared_when_empty(dbs):
