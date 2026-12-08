@@ -399,10 +399,15 @@ def test_changing_the_prep_day_or_the_slot_drops_the_old_marker():
     assert len(bot.user.sent) == 1
 
     set_setting(svs, GUILD, f"{DAY} number", "2")
+    asyncio.run(mr.run_once(bot, now=instant, svs=svs, users=users))
+    assert (DAY, 1, instant, LEAD, mr.SENT) not in _sent_rows(svs)
+    assert len(bot.user.sent) == 1
+
     new_instant = _instant(NEXT_UNIX)
     asyncio.run(mr.run_once(bot, now=new_instant - 60, svs=svs, users=users))
-    assert (DAY, 1, instant, LEAD, mr.SENT) not in _sent_rows(svs)
     assert (DAY, 1, new_instant, LEAD, mr.SENT) in _sent_rows(svs)
+    assert len(bot.user.sent) == 2
+    asyncio.run(mr.run_once(bot, now=new_instant - 30, svs=svs, users=users))
     assert len(bot.user.sent) == 2
 
     svs.execute("UPDATE appointments SET time=? WHERE fid=1", ("02:00",))
@@ -720,7 +725,7 @@ def test_removing_the_last_lead_queues_nothing():
 
 def test_each_server_keeps_its_own_times_and_its_own_reminders():
     svs, users, bot = _world()
-    _prep_day(svs, UNIX, guild_id=OTHER_GUILD)
+    _prep_day(svs, NEXT_UNIX, number=2, guild_id=OTHER_GUILD)
     _book(svs, 1, "02:00", guild_id=OTHER_GUILD)
     assert mr.list_leads(svs, OTHER_GUILD) == []
     assert mr.add_lead(svs, OTHER_GUILD, 60) is None
@@ -728,11 +733,18 @@ def test_each_server_keeps_its_own_times_and_its_own_reminders():
     assert mr.list_leads(svs, OTHER_GUILD) == [60]
 
     here = _instant()
-    there = _instant(time_slot="02:00")
+    there = _instant(NEXT_UNIX, "02:00")
     asyncio.run(mr.run_once(bot, now=here - LEAD * 60, svs=svs, users=users))
+    assert _dms(bot) == [_sentence(here)]
+
+    # The other server's slot time on this server's prep day sends nothing.
+    asyncio.run(mr.run_once(bot, now=_instant(time_slot="02:00") - 60 * 60, svs=svs, users=users))
+    assert _dms(bot) == [_sentence(here)]
+
     asyncio.run(mr.run_once(bot, now=there - 60 * 60, svs=svs, users=users))
     assert _dms(bot) == [_sentence(here), _sentence(there, "02:00")]
-    assert sorted(row[:4] for row in _sent_rows(svs)) == [(DAY, 1, here, LEAD), (DAY, 1, there, 60)]
+    # Yesterday's marker is dropped once the other server's day comes round.
+    assert [row[:4] for row in _sent_rows(svs)] == [(DAY, 1, there, 60)]
 
 
 def test_a_reminder_names_the_server_it_came_from():
