@@ -1,11 +1,13 @@
 """Reminder leads, opt-out, and a closed DM.
 
-The slot instant is the UTC date stored on that minister day. A marker from
-before today's UTC midnight is dropped and not written back.
+The slot instant is the UTC date of the prep day leaders chose for that
+minister day. A marker from before today's UTC midnight is dropped and not
+written back.
 """
 import asyncio
 import sqlite3
 from calendar import timegm
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import discord
@@ -14,7 +16,13 @@ import cogs.alliance_member_operations as amo
 import cogs.minister_menu as mm
 import cogs.minister_post as mp
 import cogs.minister_reminders as mr
-from cogs.minister_signup import ensure_signup_schema, scope_minister_tables
+from cogs.minister_signup import (
+    BATTLE_DAY_NUMBER,
+    ensure_signup_schema,
+    get_setting,
+    scope_minister_tables,
+    set_setting,
+)
 from cogs.pimp_my_bot import theme
 
 DAY = "Construction Day"
@@ -85,6 +93,14 @@ class _Bot:
         return None
 
 
+def _prep_day(svs, day_unix, number=1, guild_id=GUILD):
+    """Pick prep day ``number`` for DAY in a cycle whose date for it is ``day_unix``."""
+    day = datetime.fromtimestamp(day_unix, timezone.utc).date()
+    saturday = day + timedelta(days=BATTLE_DAY_NUMBER - number)
+    set_setting(svs, guild_id, "cycle_saturday", saturday.isoformat())
+    set_setting(svs, guild_id, f"{DAY} number", str(number))
+
+
 def _schema(svs, *, date=UNIX, log=True):
     assert scope_minister_tables(svs) is True
     ensure_signup_schema(svs)
@@ -94,10 +110,7 @@ def _schema(svs, *, date=UNIX, log=True):
             (GUILD, LOG_ID),
         )
     if date is not None:
-        svs.execute(
-            "INSERT INTO reference (guild_id, context, context_id) VALUES (?, ?, ?)",
-            (GUILD, f"{DAY} date", date),
-        )
+        _prep_day(svs, date)
     mr.ensure_schema(svs)
     mr.add_lead(svs, GUILD, LEAD)
 
@@ -318,7 +331,13 @@ def test_a_started_slot_is_a_skip():
     assert _sent_rows(svs) == [(DAY, 1, instant, LEAD, mr.SKIP)]
 
 
-def test_no_assigned_date_sends_nothing():
+def test_the_reminder_date_matches_the_day_post_date():
+    svs, users, bot = _world()
+    saturday = date.fromisoformat(get_setting(svs, GUILD, "cycle_saturday"))
+    assert mr.read_day_unix(svs, GUILD, DAY) == timegm(mp.day_date(svs, GUILD, DAY, saturday).timetuple()) == UNIX
+
+
+def test_no_prep_day_sends_nothing():
     svs, users, bot = _world(date=None)
     asyncio.run(mr.run_once(bot, now=_instant() - 60, svs=svs, users=users))
     assert bot.user.sent == []
@@ -373,17 +392,13 @@ def test_a_slot_at_todays_midnight_is_kept():
     assert bot.fetches == []
 
 
-def test_changing_the_date_or_the_slot_drops_the_old_marker():
+def test_changing_the_prep_day_or_the_slot_drops_the_old_marker():
     svs, users, bot = _world()
     instant = _instant()
     asyncio.run(mr.run_once(bot, now=instant - 60, svs=svs, users=users))
     assert len(bot.user.sent) == 1
 
-    svs.execute(
-        "UPDATE reference SET context_id=? WHERE context=?",
-        (NEXT_UNIX, f"{DAY} date"),
-    )
-    svs.commit()
+    set_setting(svs, GUILD, f"{DAY} number", "2")
     new_instant = _instant(NEXT_UNIX)
     asyncio.run(mr.run_once(bot, now=new_instant - 60, svs=svs, users=users))
     assert (DAY, 1, instant, LEAD, mr.SENT) not in _sent_rows(svs)
@@ -705,10 +720,7 @@ def test_removing_the_last_lead_queues_nothing():
 
 def test_each_server_keeps_its_own_times_and_its_own_reminders():
     svs, users, bot = _world()
-    svs.execute(
-        "INSERT INTO reference (guild_id, context, context_id) VALUES (?, ?, ?)",
-        (OTHER_GUILD, f"{DAY} date", UNIX),
-    )
+    _prep_day(svs, UNIX, guild_id=OTHER_GUILD)
     _book(svs, 1, "02:00", guild_id=OTHER_GUILD)
     assert mr.list_leads(svs, OTHER_GUILD) == []
     assert mr.add_lead(svs, OTHER_GUILD, 60) is None

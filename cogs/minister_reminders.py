@@ -2,9 +2,9 @@
 
 Leads are whole minutes in ``minister_reminder_leads``, kept per server. The
 table starts empty, so reminders are off until an admin adds a lead. Each lead sends one
-DM. The instant is the UTC date assigned on
-that minister day, stored as ``{day} date`` in ``reference``, plus the slot
-clock. It is not a prep-day offset. One opt-out covers every player linked
+DM. The instant is the UTC date of the prep day leaders chose for that
+minister day in this cycle, plus the slot clock. A day with no prep day sends
+nothing. One opt-out covers every player linked
 to that Discord user. Each closed lead is recorded so it is not retried. The
 minister log hears about that Discord user once for that day and slot. A
 marker whose slot instant is before today's UTC midnight is dropped and not
@@ -13,6 +13,7 @@ reconsidered.
 import logging
 import os
 import sqlite3
+from calendar import timegm
 from contextlib import closing
 from datetime import datetime, timezone
 
@@ -70,56 +71,21 @@ SENT_TABLE = """CREATE TABLE IF NOT EXISTS {name} (
 )"""
 
 _DUE_SQL = """
-SELECT a.guild_id, a.fid, a.appointment_type, a.time, r.context_id, l.minutes
+SELECT a.guild_id, a.fid, a.appointment_type, a.time, l.minutes
 FROM appointments AS a
 JOIN minister_reminder_leads AS l
   ON l.guild_id = a.guild_id
-JOIN reference AS r
-  ON r.guild_id = a.guild_id
- AND r.context = a.appointment_type || ' date'
-LEFT JOIN minister_reminder_sent AS s
-  ON s.guild_id = a.guild_id
- AND s.appointment_type = a.appointment_type
- AND s.fid = a.fid
- AND s.lead_minutes = l.minutes
- AND s.slot_unix = r.context_id
-      + CAST(substr(a.time, 1, 2) AS INTEGER) * 3600
-      + CAST(substr(a.time, 4, 2) AS INTEGER) * 60
-WHERE r.context_id IS NOT NULL
-  AND s.outcome IS NULL
-  AND (
-        r.context_id
-        + CAST(substr(a.time, 1, 2) AS INTEGER) * 3600
-        + CAST(substr(a.time, 4, 2) AS INTEGER) * 60
-      ) >= ?
-  AND (
-        r.context_id
-        + CAST(substr(a.time, 1, 2) AS INTEGER) * 3600
-        + CAST(substr(a.time, 4, 2) AS INTEGER) * 60
-        - l.minutes * 60
-      ) <= ?
 ORDER BY a.guild_id, a.appointment_type, a.fid, l.minutes
 """
 
 
-def date_key(activity_name: str) -> str:
-    return f"{activity_name} date"
+def read_day_unix(conn, guild_id: int, appointment_type: str):
+    """Unix midnight of the prep day chosen for this minister day, or None."""
+    from .minister_signup import _stored_date, day_date
 
-
-def read_day_unix(cursor, guild_id: int, activity_name: str):
-    """Unix midnight assigned on this minister day, or None.
-
-    A miss does not insert a row. This is the stored ``{day} date`` value,
-    not a date derived from battle Saturday.
-    """
-    cursor.execute(
-        "SELECT context_id FROM reference WHERE guild_id=? AND context=?",
-        (guild_id, date_key(activity_name)),
-    )
-    row = cursor.fetchone()
-    if row is None or row[0] is None:
-        return None
-    return int(row[0])
+    saturday = _stored_date(conn, guild_id, "cycle_saturday")
+    day = day_date(conn, guild_id, appointment_type, saturday)
+    return None if day is None else timegm(day.timetuple())
 
 
 def slot_unix(day_unix: int, time_slot: str) -> int:
@@ -382,11 +348,12 @@ def drop_stale(conn) -> None:
         booked = cursor.execute(
             "SELECT guild_id, fid, appointment_type, time FROM appointments"
         ).fetchall()
+        starts = _day_starts(conn, booked)
     except sqlite3.Error:
         return
     live = {}
     for guild_id, fid, day, time_slot in booked:
-        day_unix = read_day_unix(cursor, guild_id, day)
+        day_unix = starts[(guild_id, day)]
         if day_unix is None:
             continue
         try:
@@ -431,19 +398,33 @@ def drop_before_today(conn, now: int) -> None:
         conn.commit()
 
 
+def _day_starts(conn, rows) -> dict:
+    """Unix midnight per (server, minister day) in rows that start with guild_id, fid, day."""
+    return {(row[0], row[2]): read_day_unix(conn, row[0], row[2]) for row in rows}
+
+
 def _due(conn, now: int) -> list[dict]:
     midnight = _utc_midnight(now)
     try:
-        rows = conn.execute(_DUE_SQL, (midnight, int(now))).fetchall()
+        rows = conn.execute(_DUE_SQL).fetchall()
+        starts = _day_starts(conn, rows)
+        marked = set(conn.execute(
+            "SELECT guild_id, appointment_type, fid, slot_unix, lead_minutes FROM minister_reminder_sent"
+        ).fetchall())
     except sqlite3.Error:
         return []
     due = []
-    for guild_id, fid, day, time_slot, day_unix, lead in rows:
+    for guild_id, fid, day, time_slot, lead in rows:
+        day_unix = starts[(guild_id, day)]
+        if day_unix is None:
+            continue
         try:
-            instant = slot_unix(int(day_unix), time_slot)
+            instant = slot_unix(day_unix, time_slot)
         except (TypeError, ValueError):
             continue
-        if instant < midnight:
+        if instant < midnight or instant - int(lead) * 60 > int(now):
+            continue
+        if (guild_id, day, int(fid), instant, int(lead)) in marked:
             continue
         due.append({
             "guild": guild_id,
