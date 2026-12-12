@@ -13,8 +13,10 @@ from .minister_archive import Actor
 from .minister_post import (
     DAY_CODES, DAY_ICONS, TAG_INVALID, UNKNOWN_NAME, WarnOnce, block_select, utc_now, window_text,
 )
+from .minister_points import POINTS_LABEL
 from .minister_schedule import booking_tag
 from .minister_signup import (
+    ADVANCED_DAY,
     CYCLE_LOCK,
     DAYS,
     EVENT_NAME,
@@ -24,6 +26,7 @@ from .minister_signup import (
     RESOURCE_PRESETS,
     SIGNUP_MODE_LABELS,
     _table_columns,
+    advanced_scoring,
     amount_text,
     application_count,
     archive_due,
@@ -36,6 +39,7 @@ from .minister_signup import (
     date_text,
     day_date,
     day_number,
+    field_text,
     following_cycle,
     guild_for_reference,
     reference_ids,
@@ -52,6 +56,7 @@ from .minister_signup import (
     player_name,
     prep_date,
     preset_hint,
+    set_advanced_scoring,
     set_day_number,
     set_fields,
     set_setting,
@@ -89,8 +94,10 @@ FIELDS_HELP = (
     f"{theme.editListIcon} **Add Custom** adds a field with your own name.\n"
     f"{theme.deleteIcon} **Remove** takes a field away.\n"
     f"{theme.starIcon} **Rank By** picks the field that ranks players, biggest first.\n"
-    f"{theme.backIcon} **Back** returns to the day screen."
 )
+ADVANCED_HELP = f"{theme.chartIcon} **Advanced Scoring** ranks players by the {EVENT_NAME} points they will earn.\n"
+BACK_HELP = f"{theme.backIcon} **Back** returns to the day screen."
+ADVANCED_ON = f"Advanced Scoring ranks them by the {EVENT_NAME} points they will earn."
 PANEL_INTRO = "Run minister sign-ups from here. Every button opens a screen only you can see."
 DAY_LAYOUTS = {
     "apply": ("applications", "suggest", "edit", "fill", "publish", "fields", "toggle", "back"),
@@ -217,8 +224,10 @@ def ranked_applications(conn: sqlite3.Connection, guild_id: int, users_conn: sql
 
 def application_line(rank: int, app: dict, fields: list[dict]) -> str:
     details = [f"{app['window_from']:02d}:00-{app['window_until']:02d}:00"]
-    details += [f"{escape_markdown(field['label'])} {amount_text(app['values'][field['label']])}"
+    details += [f"{escape_markdown(field['label'])} {field_text(field['label'], app['values'][field['label']])}"
                 for field in fields if field["label"] in app["values"]]
+    if POINTS_LABEL in app["values"]:
+        details.append(f"{POINTS_LABEL} {amount_text(app['values'][POINTS_LABEL])}")
     if app.get("furnace_lv"):
         details.append(format_furnace_level(app["furnace_lv"]))
     if app.get("power"):
@@ -274,7 +283,7 @@ def panel_embed(sheet: bool, with_back: bool = False, notice: str | None = None,
               "└ Import sign-ups from a Google Form's response sheet every 5 minutes."]
     if sheet:
         lines += [f"{theme.importIcon} **Import Now**",
-                  "└ Reads the sheet right away instead of waiting for the next automatic import.",
+                  "└ Reads the sheet without waiting for the next automatic import.",
                   f"{theme.documentIcon} **Sheet Problems**",
                   "└ Rows from the Google Sheet the bot couldn't import, with the reason."]
     if with_back:
@@ -610,7 +619,7 @@ class FillConfirmView(LeaderConfirmView):
             lines.append(f"{count_text(self.removed, 'player')} on the day now {verb} slot.")
         if self.moved:
             lines.append(f"{count_text(self.moved, 'player')} {'moves' if self.moved == 1 else 'move'} to a new time.")
-        lines.append("The public day post changes right away, and the draft changes to match.")
+        lines.append("The public day post changes too, and the draft changes to match.")
         return discord.Embed(title=f"{theme.warnIcon} Fill {self.appointment_type}?", description="\n\n".join(lines),
                              color=theme.emColor1)
 
@@ -1216,11 +1225,16 @@ class FieldsView(LeaderView):
         self.appointment_type, self.back = appointment_type, back
         self.notice = ""
         self.fields = get_fields(cog.svs_conn, guild_id, appointment_type)
-        full = len(self.fields) >= MAX_FIELDS
+        self.advanced = advanced_scoring(cog.svs_conn, guild_id, appointment_type)
+        full = len(self.fields) >= MAX_FIELDS or self.advanced
         self.add_button("Add Preset", theme.addIcon, self.add_preset, 0, disabled=full or not self.unused_presets())
         self.add_button("Add Custom", theme.editListIcon, self.add_custom, 0, disabled=full)
-        self.add_button("Remove", theme.deleteIcon, self.remove, 0)
-        self.add_button("Rank By", theme.starIcon, self.rank_by, 1)
+        self.add_button("Remove", theme.deleteIcon, self.remove, 0, disabled=self.advanced)
+        self.add_button("Rank By", theme.starIcon, self.rank_by, 1, disabled=self.advanced)
+        if appointment_type == ADVANCED_DAY:
+            self.add_button(f"Advanced Scoring: {'On' if self.advanced else 'Off'}", theme.chartIcon,
+                            self.toggle_advanced, 1,
+                            style=discord.ButtonStyle.success if self.advanced else discord.ButtonStyle.secondary)
         self.add_button("Back", theme.backIcon, self.back_clicked, 1, style=discord.ButtonStyle.primary)
 
     def unused_presets(self) -> list[str]:
@@ -1229,10 +1243,17 @@ class FieldsView(LeaderView):
     def build_embed(self) -> discord.Embed:
         lines = "\n".join(_field_line(field) for field in self.fields)
         notice = f"{theme.warnIcon} {self.notice}\n\n" if self.notice else ""
-        description = (
-            f"{notice}Players fill in these numbers when they apply for **{self.appointment_type}**. "
-            f"You can have up to {MAX_FIELDS}.\n\n{lines}\n\n{FIELDS_HELP}"
-        )
+        shows_toggle = self.appointment_type == ADVANCED_DAY and not self.advanced
+        help_text = FIELDS_HELP + (ADVANCED_HELP if shows_toggle else "") + BACK_HELP
+        if self.advanced:
+            help_text = BACK_HELP
+        intro = f"Players fill in the numbers below when they apply for **{self.appointment_type}**."
+        if self.advanced:
+            intro += f" {ADVANCED_ON}"
+        else:
+            intro += f" You can have up to {MAX_FIELDS}."
+        description = f"{notice}{intro}\n\n{lines}\n\n{help_text}"
+
         return discord.Embed(title=f"{theme.editListIcon} Fields for {self.appointment_type}",
                              description=description, color=theme.emColor1)
 
@@ -1265,6 +1286,11 @@ class FieldsView(LeaderView):
 
     async def rank_by(self, interaction: discord.Interaction):
         await self.pick(interaction, "Pick the field that ranks players…", [f["label"] for f in self.fields], set_rank_by)
+
+    async def toggle_advanced(self, interaction: discord.Interaction):
+        set_advanced_scoring(self.cog.svs_conn, self.guild_id, not self.advanced)
+        self.notice = ""
+        await self.show(interaction)
 
 
 class MinisterLeaders(commands.Cog):

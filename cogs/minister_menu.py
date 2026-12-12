@@ -471,7 +471,7 @@ def list_settings_embed(conn: sqlite3.Connection, guild_id: int) -> discord.Embe
         f"{theme.timeIcon} **Local time**: {choice_name(letter)}",
         "└ Show each reader's local time after the UTC time on the day posts. Needs a date for the day.",
     ]
-    description = (f"{LIST_GUIDE}. Changes show on the day posts right away.\n\n" + "\n".join(lines)
+    description = (f"{LIST_GUIDE}. Changes show on the day posts.\n\n" + "\n".join(lines)
                    + f"\n\n**Preview**\n{clock} {day_list_text('ABC', 'Player', style)}")
     return discord.Embed(title=f"{theme.listIcon} List Display", description=description, color=theme.emColor1)
 

@@ -3,10 +3,11 @@ import re
 import sqlite3
 from typing import NamedTuple
 
+from .minister_points import POINTS_LABEL
 from .minister_schedule import LEADER_SOURCE
 from .minister_signup import (
-    book_slot, booked_time, free_slot, get_fields, known_players, member_alliance, parse_player_id, player_tag,
-    set_draft_time, upsert_player, usual_slot,
+    advanced_scoring, book_slot, booked_time, free_slot, get_fields, known_players, member_alliance, parse_player_id,
+    player_tag, set_draft_time, upsert_player, usual_slot,
 )
 from .minister_suggest import rank_key, suggest
 
@@ -39,6 +40,8 @@ class SlotTaken(Exception):
 
 
 def rank_label(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> str | None:
+    if advanced_scoring(conn, guild_id, appointment_type):
+        return POINTS_LABEL
     return next((field["label"] for field in get_fields(conn, guild_id, appointment_type) if field["rank_by"]), None)
 
 

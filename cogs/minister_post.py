@@ -11,6 +11,7 @@ from discord.utils import escape_markdown
 from .alliance_api_sync import lookup_via_bot
 from .alliance_member_edit import log_avatar_url, placeholder_name
 from . import minister_reminders
+from .minister_points import POINTS_LABEL
 from .minister_schedule import day_slots
 from .minister_signup import (
     DAYS,
@@ -29,6 +30,7 @@ from .minister_signup import (
     date_text,
     day_closes_at,
     day_date,
+    field_text,
     free_slot,
     get_application,
     get_fields,
@@ -44,7 +46,7 @@ from .minister_signup import (
     member_alliance,
     next_battle_saturday,
     normalise_tag,
-    parse_amount,
+    parse_field,
     parse_player_id,
     player_for_discord,
     player_name,
@@ -55,6 +57,7 @@ from .minister_signup import (
     slot_blocks,
     upsert_player,
     usual_slot,
+    with_points,
     withdraw_application,
 )
 from .minister_timestamps import fit_slot_field, read_style, slot_clock
@@ -206,7 +209,7 @@ def preset_window(conn: sqlite3.Connection, guild_id: int, fid: int, appointment
                   ) -> tuple[int | None, int | None, dict[str, str]]:
     application = get_application(conn, guild_id, fid, appointment_type)
     if application is not None:
-        answers = {label: amount_text(value) for label, value in application["values"].items()}
+        answers = {label: field_text(label, value) for label, value in application["values"].items()}
         return application["window_from"], application["window_until"], answers
     usual = usual_slot(conn, guild_id, fid, appointment_type)
     if usual is None:
@@ -218,11 +221,11 @@ def preset_window(conn: sqlite3.Connection, guild_id: int, fid: int, appointment
 def parse_answers(answers: dict[str, str]) -> tuple[dict[str, float], str | None]:
     values = {}
     for label, text in answers.items():
-        amount = parse_amount(text)
+        amount = parse_field(label, text)
         if amount is None:
             return values, label
         values[label] = amount
-    return values, None
+    return with_points(values), None
 
 
 def with_old_value(line: str, value: str, old_value: str | None) -> str:
@@ -992,7 +995,9 @@ class MinisterPost(commands.Cog):
         for field in get_fields(self.svs_conn, guild_id, appointment_type):
             value = application["values"].get(field["label"])
             if value is not None:
-                lines.append(f"**{escape_markdown(field['label'])}:** {amount_text(value)}")
+                lines.append(f"**{escape_markdown(field['label'])}:** {field_text(field['label'], value)}")
+        if POINTS_LABEL in application["values"]:
+            lines.append(f"**{POINTS_LABEL}:** {amount_text(application['values'][POINTS_LABEL])}")
         time = booked_time(self.svs_conn, guild_id, fid, appointment_type)
         lines.append(f"**Your slot:** {time} UTC" if time else NO_SLOT_YET)
         return "\n".join(lines)
@@ -1083,9 +1088,9 @@ class MinisterPost(commands.Cog):
         lines = [self.log_line(fid), with_old_value(f"Online {window}", window, old_window)]
         for label, value in application["values"].items():
             old_value = before and before["values"].get(label)
-            amount = amount_text(value)
+            amount = field_text(label, value)
             lines.append(with_old_value(f"{escape_markdown(label)}: {amount}", amount,
-                                        None if old_value is None else amount_text(old_value)))
+                                        None if old_value is None else field_text(label, old_value)))
         return "\n".join(lines)
 
     async def log_application(self, guild_id: int, user, appointment_type: str, fid: int, action: str,

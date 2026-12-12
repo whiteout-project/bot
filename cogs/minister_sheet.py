@@ -21,9 +21,9 @@ from .minister_signup import (
     CYCLE_LOCK,
     DAYS,
     configured_guilds,
-    amount_text,
     book_slot,
     booked_time,
+    field_text,
     get_application,
     get_fields,
     get_player,
@@ -31,13 +31,14 @@ from .minister_signup import (
     in_window,
     member_alliance,
     normalise_tag,
-    parse_amount,
+    parse_field,
     parse_player_id,
     player_name,
     player_tag,
     save_application,
     set_setting,
     upsert_player,
+    with_points,
 )
 from .pimp_my_bot import count_text, menu_timeout, theme
 
@@ -258,7 +259,7 @@ def _parse_player(cells: dict[str, str], mapping: dict, slots: list[str] | None,
     for label in (mapping.get("fields") or {}):
         text = _cell(cells, mapping, FIELD_PREFIX + label)
         if text:
-            values[label] = parse_amount(text)
+            values[label] = parse_field(label, text)
             if values[label] is None:
                 return {}, "unreadable number"
     return {"fid": fid, "name": _cell(cells, mapping, "name") or None, "tag": tag, "from": hours["from"],
@@ -491,8 +492,8 @@ def _book_row(conn: sqlite3.Connection, found: dict, run: ImportRun) -> bool:
 
 def _day_values(conn: sqlite3.Connection, guild_id: int, day: str, values: dict[str, float]) -> dict[str, float]:
     folded = {label.casefold(): value for label, value in values.items()}
-    return {found["label"]: folded[found["label"].casefold()] for found in get_fields(conn, guild_id, day)
-            if found["label"].casefold() in folded}
+    return with_points({found["label"]: folded[found["label"].casefold()] for found in get_fields(conn, guild_id, day)
+                        if found["label"].casefold() in folded})
 
 
 def _keeps_stored(existing: dict, found: dict, window: tuple[int, int], values: dict[str, float]) -> bool:
@@ -630,7 +631,7 @@ def _preview_line(found: dict) -> str:
         parts.append(f"{found['time']} UTC")
     if found["from"] is not None and found["until"] is not None:
         parts.append(window_text(found["from"], found["until"]))
-    parts += [f"{escape_markdown(label)} {amount_text(value)}" for label, value in found["values"].items()]
+    parts += [f"{escape_markdown(label)} {field_text(label, value)}" for label, value in found["values"].items()]
     return " · ".join(parts)
 
 

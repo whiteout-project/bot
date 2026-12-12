@@ -9,6 +9,9 @@ from typing import NamedTuple
 from discord.utils import escape_markdown
 
 from .alliance_member_edit import is_placeholder_name
+from .minister_points import (
+    ADVANCED_FIELDS, POINTS_LABEL, SPEED_LABEL, TROOPS_LABEL, parse_troops, training_points, troops_text,
+)
 from .minister_reminders import LEADS_TABLE, LINE_OFF, SENT_TABLE
 from .notification_event_types import calculate_next_occurrence
 
@@ -653,6 +656,23 @@ def amount_text(value: float) -> str:
     return f"{value:,.1f}".removesuffix(".0")
 
 
+def parse_field(label: str, text: str) -> float | None:
+    if label == TROOPS_LABEL:
+        return parse_troops(text)
+    if label == SPEED_LABEL:
+        text = text.strip().removeprefix("+").removesuffix("%")
+    return parse_amount(text)
+
+
+def field_text(label: str, value: float) -> str:
+    return troops_text(value) if label == TROOPS_LABEL else amount_text(value)
+
+
+def with_points(values: dict[str, float]) -> dict[str, float]:
+    points = training_points(values)
+    return values if points is None else {**values, POINTS_LABEL: points}
+
+
 def day_number_key(appointment_type: str) -> str:
     return f"{appointment_type} number"
 
@@ -954,11 +974,25 @@ def preset_hint(label: str) -> str:
     return "days" if label.endswith("speedups") else "count"
 
 
+ADVANCED_DAY = "Troops Training Day"
+ADVANCED_KEY = "advanced_scoring"
+
+
+def advanced_scoring(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> bool:
+    return appointment_type == ADVANCED_DAY and get_setting(conn, guild_id, ADVANCED_KEY) == "1"
+
+
+def set_advanced_scoring(conn: sqlite3.Connection, guild_id: int, on: bool) -> None:
+    set_setting(conn, guild_id, ADVANCED_KEY, "1" if on else None)
+
+
 def default_fields(appointment_type: str) -> list[dict]:
     return [{"position": 0, "label": DEFAULT_FIELD_LABELS[appointment_type], "hint": "days", "rank_by": 1}]
 
 
 def get_fields(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> list[dict]:
+    if advanced_scoring(conn, guild_id, appointment_type):
+        return [dict(field) for field in ADVANCED_FIELDS]
     rows = conn.execute(
         """SELECT position, label, hint, rank_by FROM minister_fields
            WHERE guild_id = ? AND appointment_type = ? ORDER BY position""",
