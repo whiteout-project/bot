@@ -20,7 +20,7 @@ from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout
 from .process_queue import MEMBER_ADD, PreemptedException
 from .bot_level_mapping import LEVEL_MAPPING, parse_furnace_level
 from .alliance import resolve_alliance_kid, state_lock_reason, STATE_CHECK_UNAVAILABLE
-from .alliance_api_sync import api_available_async, look_up_new_member, store_new_member
+from .alliance_api_sync import TROOP_COLUMNS, TROOPS, api_available_async, look_up_new_member, store_new_member
 from .alliance_member_edit import (
     BulkMemberEditModal, MemberEditModal, apply_edit_lines, build_prefill,
     edit_result_embed, enqueue_catchups, is_placeholder_name, parse_edit_line,
@@ -34,7 +34,7 @@ logger = logging.getLogger('alliance')
 
 _RELOAD_COLUMNS = (
     "fid", "nickname", "furnace_lv", "kid", "power", "power_updated_at",
-    "combat_power", "combat_power_updated_at", "discord_id",
+    "combat_power", "combat_power_updated_at", "discord_id", *TROOP_COLUMNS,
 )
 
 
@@ -429,6 +429,24 @@ def _ltr_line(text: str) -> str:
     return "\u200e" + text if _has_rtl(text) else text
 
 
+def _troops_cell(member) -> str | None:
+    tiers = [member.get(column) for column in TROOP_COLUMNS]
+    if all(tier is None for tier in tiers):
+        return None
+    return "Troops " + "/".join("?" if tier is None else f"T{tier}" for tier in tiers)
+
+
+def _highest_tier(member) -> int:
+    return max(member.get(column) or 0 for column in TROOP_COLUMNS)
+
+
+def _troops_rank(member):
+    return -_highest_tier(member), -sum(member.get(column) or 0 for column in TROOP_COLUMNS)
+
+
+TROOPS_KEY = f"{' / '.join(troop.title() for troop in TROOPS)} tier, from Player Sync"
+
+
 def _compact_power(n) -> str:
     """Short power display (120.5M / 45.1B) for dense member lists."""
     try:
@@ -473,16 +491,25 @@ class MemberFilterModal(discord.ui.Modal):
             required=False,
             max_length=20,
         )
+        self.tier_input = discord.ui.TextInput(
+            label="Highest troop tier (at least)",
+            default=parent_view.filter_tier,
+            placeholder="Like 10 for members with a T10 troop or better",
+            required=False,
+            max_length=3,
+        )
         self.add_item(self.name_input)
         self.add_item(self.id_input)
         self.add_item(self.state_input)
         self.add_item(self.discord_input)
+        self.add_item(self.tier_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         self.parent_view.filter_name = self.name_input.value.strip()
         self.parent_view.filter_id = self.id_input.value.strip()
         self.parent_view.filter_state = self.state_input.value.strip()
         self.parent_view.filter_discord = self.discord_input.value.strip()
+        self.parent_view.filter_tier = self.tier_input.value.strip().upper().lstrip("T")
         self.parent_view.current_page = 0
         self.parent_view._build_components()
         await interaction.response.edit_message(
@@ -503,6 +530,7 @@ class MemberListView(discord.ui.View):
         ("Name Z→A",  lambda m: m['nickname'].casefold(),                      True),
         ("ID \u2191",      lambda m: m['fid'],                                       False),
         ("State \u2191",   lambda m: (m['kid'] is None, m['kid'] or 0, -m['furnace_lv']), False),
+        ("Troops \u2193",  lambda m: (*_troops_rank(m), m['nickname'].casefold()), False),
     ]
 
     def __init__(self, members, alliance_id, alliance_name, cog, author_id):
@@ -519,6 +547,7 @@ class MemberListView(discord.ui.View):
         self.filter_id = ""
         self.filter_state = ""
         self.filter_discord = ""
+        self.filter_tier = ""
         self.filter_unnamed = False
         self._reload_members()
         self._build_components()
@@ -534,7 +563,7 @@ class MemberListView(discord.ui.View):
 
     def _has_filter(self) -> bool:
         return bool(self.filter_name or self.filter_id or self.filter_state
-                    or self.filter_discord or self.filter_unnamed)
+                    or self.filter_discord or self.filter_tier or self.filter_unnamed)
 
     def _unnamed(self):
         return [m for m in self.all_members if is_placeholder_name(m['nickname'], m['fid'])]
@@ -560,6 +589,9 @@ class MemberListView(discord.ui.View):
             else:
                 out = [m for m in out
                        if m.get('discord_id') is not None and int(m['discord_id']) == target]
+        if self.filter_tier:
+            out = ([m for m in out if _highest_tier(m) >= int(self.filter_tier)]
+                   if self.filter_tier.isdigit() else [])
         if self.filter_unnamed:
             out = [m for m in out if is_placeholder_name(m['nickname'], m['fid'])]
         return out
@@ -663,6 +695,8 @@ class MemberListView(discord.ui.View):
                 hint = ("  ·  select one and press Edit, use Bulk Edit, or let Player Sync fill them in"
                         if self.sync_ready else "  ·  select one and press Edit, or use Bulk Edit")
             header.append(f"{theme.warnIcon} **Still unnamed:** `{unnamed_count}`{hint}")
+        if any(_troops_cell(m) for m in self.all_members):
+            header.append(f"{theme.trainingIcon} **Troops:** {TROOPS_KEY}")
         if self._has_filter():
             parts = []
             if self.filter_name:
@@ -673,6 +707,8 @@ class MemberListView(discord.ui.View):
                 parts.append(f"state=`{self.filter_state}`")
             if self.filter_discord:
                 parts.append(f"discord=`{self.filter_discord}`")
+            if self.filter_tier:
+                parts.append(f"troops≥`T{self.filter_tier}`")
             if self.filter_unnamed:
                 parts.append("unnamed only")
             header.append(
@@ -697,6 +733,8 @@ class MemberListView(discord.ui.View):
                     pwr.append(f"`PWR {_compact_power(m['power'])}`")
                 if m.get('combat_power') is not None:
                     pwr.append(f"`CPWR {int(m['combat_power']):,}`")
+                if troops := _troops_cell(m):
+                    pwr.append(f"`{troops}`")
                 if pwr:
                     row_lines.append("     " + " · ".join(pwr))
                 if m.get('discord_id'):
@@ -741,7 +779,7 @@ class MemberListView(discord.ui.View):
         await interaction.response.send_modal(MemberFilterModal(self))
 
     async def _on_clear(self, interaction: discord.Interaction):
-        self.filter_name = self.filter_id = self.filter_state = self.filter_discord = ""
+        self.filter_name = self.filter_id = self.filter_state = self.filter_discord = self.filter_tier = ""
         self.filter_unnamed = False
         self.current_page = 0
         await self._rerender(interaction)
@@ -755,7 +793,7 @@ class MemberListView(discord.ui.View):
         """Re-read names/levels/state/power so the list shows what is saved."""
         for m in self.all_members:
             m.setdefault('discord_id', None)
-            for key in ('power', 'power_updated_at', 'combat_power', 'combat_power_updated_at'):
+            for key in ('power', 'power_updated_at', 'combat_power', 'combat_power_updated_at', *TROOP_COLUMNS):
                 m.setdefault(key, None)
         try:
             with discord_link.users_db() as db:
@@ -779,7 +817,7 @@ class MemberListView(discord.ui.View):
             if "furnace_lv" in row:
                 m['furnace_lv'] = row['furnace_lv'] or 0
             for key in ('kid', 'power', 'power_updated_at', 'combat_power',
-                        'combat_power_updated_at', 'discord_id'):
+                        'combat_power_updated_at', 'discord_id', *TROOP_COLUMNS):
                 if key in row:
                     m[key] = row[key]
 
@@ -893,7 +931,7 @@ class MemberDiscordLinkView(discord.ui.View):
             description=(
                 f"**Player:** {self.nickname} `{self.fid}`\n"
                 f"**Discord:** {linked}\n\n"
-                "Pick a Discord user. Your choice saves right away.\n"
+                "Pick a Discord user.\n"
                 f"{theme.minusIcon} **Remove Link** unlinks the current user."
             ),
             color=theme.emColor1,
@@ -3320,6 +3358,7 @@ class ExportColumnSelectView(discord.ui.View):
             'power': True,
             'combat_power': True,
             'discord_id': True,
+            'troops': True,
         }
 
         # Add alliance column if needed
@@ -3368,6 +3407,11 @@ class ExportColumnSelectView(discord.ui.View):
         discord_btn.callback = self.toggle_discord_button
         self.add_item(discord_btn)
 
+        troops_btn = discord.ui.Button(label=f"{theme.verifiedIcon} Troop Tiers", style=discord.ButtonStyle.primary,
+                                       custom_id="toggle_troops", row=1)
+        troops_btn.callback = self.toggle_troops_button
+        self.add_item(troops_btn)
+
         next_btn = discord.ui.Button(label="Next", emoji=theme.forwardIcon, style=discord.ButtonStyle.success, custom_id="next_step", row=2)
         next_btn.callback = self.next_button
         self.add_item(next_btn)
@@ -3406,6 +3450,9 @@ class ExportColumnSelectView(discord.ui.View):
                 elif item.custom_id == 'toggle_discord':
                     item.style = discord.ButtonStyle.primary if self.selected_columns['discord_id'] else discord.ButtonStyle.secondary
                     item.label = f"{theme.verifiedIcon} Discord User ID" if self.selected_columns['discord_id'] else f"{theme.deniedIcon} Discord User ID"
+                elif item.custom_id == 'toggle_troops':
+                    item.style = discord.ButtonStyle.primary if self.selected_columns['troops'] else discord.ButtonStyle.secondary
+                    item.label = f"{theme.verifiedIcon if self.selected_columns['troops'] else theme.deniedIcon} Troop Tiers"
 
     async def toggle_alliance_button(self, interaction: discord.Interaction):
         if self.include_alliance:
@@ -3500,6 +3547,9 @@ class ExportColumnSelectView(discord.ui.View):
     async def toggle_discord_button(self, interaction: discord.Interaction):
         await self._toggle(interaction, 'discord_id')
 
+    async def toggle_troops_button(self, interaction: discord.Interaction):
+        await self._toggle(interaction, 'troops')
+
     async def next_button(self, interaction: discord.Interaction):
         # Build selected columns list
         columns = []
@@ -3521,6 +3571,8 @@ class ExportColumnSelectView(discord.ui.View):
             columns.append(('combat_power_updated_at', 'Combat Power Updated'))
         if self.selected_columns.get('discord_id'):
             columns.append(('discord_id', 'Discord User ID'))
+        if self.selected_columns.get('troops'):
+            columns += [(column, f"{troop.title()} Tier") for troop, column in zip(TROOPS, TROOP_COLUMNS)]
         
         # Show format selection
         format_embed = discord.Embed(

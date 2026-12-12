@@ -352,11 +352,13 @@ def test_members_oldest_first_never_synced_first(store_dbs):
 
 def test_members_before_skips_those_synced_since(store_dbs):
     assert sync.members_to_sync(before="2026-10-10T00:00:00+00:00") == [(2, "10"), (1, "10")]
-    assert sync.members_to_sync(10, before="2026-10-09T00:00:00+00:00") == [(2, "10")]
+    assert sync.members_to_sync([10], before="2026-10-09T00:00:00+00:00") == [(2, "10")]
 
 
-def test_members_of_one_alliance(store_dbs):
-    assert sync.members_to_sync(20) == [(3, "20")]
+def test_members_of_chosen_alliances(store_dbs):
+    assert sync.members_to_sync([20]) == [(3, "20")]
+    assert sync.members_to_sync(["10", "20"]) == [(2, "10"), (1, "10"), (3, "20")]
+    assert sync.members_to_sync([]) == []
 
 
 def test_mark_synced_moves_member_to_the_back(store_dbs):
@@ -367,7 +369,8 @@ def test_mark_synced_moves_member_to_the_back(store_dbs):
 def test_snapshot_and_avatar(store_dbs):
     sync.save_avatar(1, "https://img.example.com/a.png")
     assert sync.member_snapshot(1) == {"nickname": "Old", "furnace_lv": 40, "kid": 172,
-                                        "power": 100, "avatar_url": "https://img.example.com/a.png"}
+                                        "power": 100, "avatar_url": "https://img.example.com/a.png",
+                                        **{column: None for column in sync.TROOP_COLUMNS}}
     assert sync.member_snapshot(999) is None
 
 
@@ -481,7 +484,8 @@ def _run(fetch, clock=None, **kwargs):
 
 
 def _user(fid):
-    return sync.member_snapshot(fid)
+    snapshot = sync.member_snapshot(fid)
+    return snapshot and {key: value for key, value in snapshot.items() if key not in sync.TROOP_COLUMNS}
 
 
 def _history(table):
@@ -541,7 +545,7 @@ def test_not_set_up_does_nothing(run_dbs):
 
 def test_one_alliance_only(run_dbs):
     fetch, calls = _fetcher({3: _ok(name="C")})
-    _run(fetch, alliance_id=20)
+    _run(fetch, alliance_ids=[20])
     assert calls == [3]
 
 
@@ -590,8 +594,8 @@ def test_results_list_members_the_api_had_no_data_for_and_still_auto_delete():
     asyncio.run(reporter.start({"10": 2}))
     asyncio.run(reporter.finish(sync.RunResult(checked=2, no_data={"10": [(1, "Alpha"), (2, "Bravo")]})))
     message = found[555].sent[0]
-    assert message.text == (f"Checked `0` of 2 members.\n\n{sync.theme.warnIcon} **No Data from the API (2)**\n"
-                            f"**Alpha** `1`\n**Bravo** `2`")
+    assert message.text == (f"Checked `0/2` members.\n{sync.theme.middleDivider}\n{sync.theme.warnIcon} **No Data from the API (2)**\n"
+                            f"\u200e**\u2068Alpha\u2069** · `1`\n\u200e**\u2068Bravo\u2069** · `2`")
     assert message.deleted_after == 300
 
 
@@ -782,7 +786,7 @@ def test_change_lines_clip_long_names(run_dbs):
     fetch, _ = _fetcher({1: _ok(name="M" * 60), 2: _ok(), 3: _ok()})
     result = _run(fetch)
     change, = result.changes["10"]
-    assert sync.change_entry(change) == f"**{'N' * 40}** `1`  {'N' * 40} {FWD} {'M' * 40}"
+    assert sync.change_entry(change) == f"\u200e**\u2068{'N' * 40}\u2069** renamed to **\u2068{'M' * 40}\u2069** · `1`"
 
 
 # --- Sync Log: the progress message and the results it turns into ----------------------
@@ -829,7 +833,7 @@ def test_progress_message_for_each_alliance_with_a_channel(run_dbs):
     _run(fetch, reporter=reporter)
     message, = found[555].sent
     assert message.embeds[0].title.endswith("Player Sync: Wolves")
-    assert message.embeds[0].description == "Syncing Wolves…\n`0` of 2 members checked so far."
+    assert message.embeds[0].description == "Syncing Wolves…\n`0/2` members checked so far."
 
 
 def test_progress_edits_at_most_every_15_seconds(run_dbs):
@@ -840,7 +844,7 @@ def test_progress_edits_at_most_every_15_seconds(run_dbs):
     for seconds in (5, 5, 6, 1):
         clock.now += seconds
         asyncio.run(reporter.advance("10"))
-    assert [e.description.split("\n")[1] for e in message.embeds[1:]] == ["`3` of 4 members checked so far."]
+    assert [e.description.split("\n")[1] for e in message.embeds[1:]] == ["`3/4` members checked so far."]
     clock.now += 15
     asyncio.run(reporter.advance("20"))
     assert len(message.embeds) == 2
@@ -853,8 +857,8 @@ def test_results_replace_the_progress_message(run_dbs):
     asyncio.run(reporter.finish(result))
     message = found[555].sent[0]
     assert len(found[555].sent) == 1
-    assert message.text.startswith(f"Checked `2` of 2 members.\n\n{sync.theme.editListIcon} **Names (1)**\n"
-                                   f"**Alpha** `1`  Alpha {FWD} Alpha2")
+    assert message.text.startswith(f"Checked `2/2` members.\n{sync.theme.middleDivider}\n{sync.theme.editListIcon} **Names (1)**\n"
+                                   f"\u200e**\u2068Alpha\u2069** renamed to **\u2068Alpha2\u2069** · `1`")
     assert message.deleted_after is None and not message.embeds[-1].footer.text
 
 
@@ -863,7 +867,7 @@ def test_results_without_changes_say_so(run_dbs):
     asyncio.run(reporter.start({"20": 1}))
     asyncio.run(reporter.advance("20"))
     asyncio.run(reporter.finish(sync.RunResult(checked=1)))
-    assert found[555].sent[0].text == f"Checked `1` of 1 member.\n\n{sync.NO_CHANGES}"
+    assert found[555].sent[0].text == f"Checked `1/1` member.\n\n{sync.NO_CHANGES}"
 
 
 def test_pages_split_between_lines():
@@ -879,7 +883,7 @@ def test_power_is_counted_not_listed_and_quiet_results_auto_delete():
     changes = [sync.Change("power", fid, "P", 1, 2) for fid in (1, 2)]
     asyncio.run(reporter.finish(sync.RunResult(checked=2, changes={"10": changes})))
     message = found[555].sent[0]
-    assert message.text == f"Checked `0` of 2 members.\n\n{sync.theme.upIcon} Power updated for 2 members."
+    assert message.text == f"Checked `0/2` members.\n{sync.theme.middleDivider}\n{sync.theme.upIcon} Power updated for 2 members."
     assert message.deleted_after == 300
 
 
@@ -890,7 +894,7 @@ def test_results_with_history_stay_when_auto_delete_is_on():
     asyncio.run(reporter.finish(sync.RunResult(checked=1, changes={"10": changes})))
     message = found[555].sent[0]
     assert message.deleted_after is None and not message.embeds[-1].footer.text
-    assert message.text.endswith(f"Alpha {FWD} Alpha2\n\n{sync.theme.upIcon} Power updated for 1 member.")
+    assert message.text.endswith(f"renamed to **\u2068Alpha2\u2069** · `1`\n{sync.theme.middleDivider}\n{sync.theme.upIcon} Power updated for 1 member.")
 
 
 def test_long_results_continue_in_more_messages():
@@ -901,7 +905,7 @@ def test_long_results_continue_in_more_messages():
     sent = found[555].sent
     titles = [message.embeds[-1].title for message in sent]
     assert len(sent) > 1 and all(t.endswith(f"Wolves ({i}/{len(sent)})") for i, t in enumerate(titles, 1))
-    assert sum(message.text.count("**" + "N" * 40) for message in sent) == 100
+    assert sum(message.text.count("renamed to **\u2068" + "B" * 40) for message in sent) == 100
 
 
 @pytest.mark.parametrize("result", [sync.RunResult(stopped=sync.BUDGET_USED),
@@ -911,7 +915,7 @@ def test_results_name_the_stop_or_error_reason(result):
     asyncio.run(reporter.start({"10": 2}))
     asyncio.run(reporter.finish(result))
     text = found[555].sent[0].text
-    assert text.startswith("Checked `0` of 2 members.") and text.endswith(
+    assert text.startswith("Checked `0/2` members.") and text.endswith(
         f"{sync.theme.warnIcon} {result.stopped or result.error}")
 
 
@@ -921,13 +925,13 @@ def test_preempt_says_paused_and_resume_posts_a_fresh_message(run_dbs):
     started_at = sync.utc_now()
     result = _run(fetch, queue=_PreemptAfter(1), started_at=started_at, reporter=reporter)
     asyncio.run(reporter.finish(result))
-    assert "Paused after `1` of 2 members" in found[555].sent[0].text
+    assert "Paused after `1/2` members" in found[555].sent[0].text
     assert "posts a new message" in found[555].sent[0].text
 
     resumed, _ = _reporter({"10": 555})
     resumed.get_channel = found.get
     _run(fetch, started_at=started_at, reporter=resumed)
-    assert len(found[555].sent) == 2 and "`0` of 1 member checked" in found[555].sent[1].text
+    assert len(found[555].sent) == 2 and "`0/1` member checked" in found[555].sent[1].text
 
 
 def test_keep_none_deletes_results_with_history_too():
@@ -1007,7 +1011,7 @@ def test_paused_message_keeps_the_changes_found_so_far(run_dbs):
     result = _run(fetch, queue=_PreemptAfter(1), reporter=reporter)
     asyncio.run(reporter.finish(result))
     text = found[555].sent[0].text
-    assert text.startswith("Paused after `1` of 2 members") and text.endswith(f"**Alpha** `1`  Alpha {FWD} Alpha2")
+    assert text.startswith("Paused after `1/2` members") and text.endswith(f"\u200e**\u2068Alpha\u2069** renamed to **\u2068Alpha2\u2069** · `1`")
 
 
 @pytest.mark.parametrize("done, result", [(0, sync.RunResult(stopped=sync.STOPPED)),
@@ -1029,7 +1033,7 @@ def test_members_without_a_usable_answer_are_not_counted_as_checked(run_dbs):
     fetch, _ = _fetcher({1: FetchResult(500), 2: FetchResult(0), 3: _ok()})
     asyncio.run(reporter.finish(_run(fetch, reporter=reporter)))
     message = found[555].sent[0]
-    assert message.text == f"Checked `0` of 2 members.\n\n{sync.theme.warnIcon} {sync.not_checked_text(2)}"
+    assert message.text == f"Checked `0/2` members.\n\n{sync.theme.warnIcon} {sync.not_checked_text(2)}"
     assert message.embeds[-1].color.value == sync.theme.emColor2
 
 
@@ -1038,7 +1042,7 @@ def test_partly_answered_run_says_both(run_dbs):
     fetch, _ = _fetcher({1: FetchResult(500), 2: _ok(), 3: _ok()})
     asyncio.run(reporter.finish(_run(fetch, reporter=reporter)))
     message = found[555].sent[0]
-    assert message.text == (f"Checked `1` of 2 members.\n\n{sync.NO_CHANGES}\n\n"
+    assert message.text == (f"Checked `1/2` members.\n\n{sync.NO_CHANGES}\n\n"
                             f"{sync.theme.warnIcon} {sync.not_checked_text(1)}")
     assert message.embeds[-1].color.value == sync.theme.emColor3
 
@@ -1047,7 +1051,7 @@ def test_paused_message_does_not_count_unanswered_members(run_dbs):
     reporter, found = _reporter({"10": 555})
     fetch, _ = _fetcher({1: FetchResult(500), 2: _ok(), 3: _ok()})
     asyncio.run(reporter.finish(_run(fetch, queue=_PreemptAfter(1), reporter=reporter)))
-    assert found[555].sent[0].text.startswith("Paused after `0` of 2 members")
+    assert found[555].sent[0].text.startswith("Paused after `0/2` members")
 
 
 def test_preempted_run_requeues_even_when_finish_fails(dbs, monkeypatch, caplog):
@@ -1477,7 +1481,7 @@ def test_moving_to_another_state_is_a_transfer(run_dbs):
     assert result.transfers == [sync.Transfer("10", 1, "Alpha", 456, old_kid=172)]
     assert "10" not in result.changes and result.kingdom_changed == [1]
     assert sync.history_sections(result, "10") == [[f"{sync.theme.transferIcon} **Transfers (1)**",
-                                                     f"**Alpha** `1`  State 172 {FWD} 456"]]
+                                                     f"\u200e**\u2068Alpha\u2069** · State 172 {FWD} 456 · `1`"]]
     assert sync.summary(result, "All")["changes"] == 1
 
 
@@ -1497,17 +1501,17 @@ def test_transfer_notes_come_first_in_the_sync_log(run_dbs):
     result = _run(fetch, reporter=reporter)
     result.transfers[0].removed = True
     asyncio.run(reporter.finish(result))
-    assert found[555].sent[0].text == (f"Checked `2` of 2 members.\n\n"
+    assert found[555].sent[0].text == (f"Checked `2/2` members.\n{sync.theme.middleDivider}\n"
                                        f"{sync.theme.transferIcon} **Transfers (1)**, removed from the alliance\n"
-                                       f"**Alpha** `1`  State 172 {FWD} 456\n\n"
+                                       f"\u200e**\u2068Alpha\u2069** · State 172 {FWD} 456 · `1`\n{sync.theme.middleDivider}\n"
                                        f"{sync.theme.editListIcon} **Names (1)**\n"
-                                       f"**Bravo** `2`  Bravo {FWD} Bravo2")
+                                       f"\u200e**\u2068Bravo\u2069** renamed to **\u2068Bravo2\u2069** · `2`")
 
 
 def test_transfers_heading_has_no_note_when_nobody_was_removed():
     result = sync.RunResult(transfers=[sync.Transfer("10", 1, "Alpha", 456)])
     assert sync.history_sections(result, "10") == [[f"{sync.theme.transferIcon} **Transfers (1)**",
-                                                     "**Alpha** `1`  moved to State 456"]]
+                                                     "\u200e**\u2068Alpha\u2069** · moved to State 456 · `1`"]]
 
 
 def _removals(monkeypatch, removed=None):
@@ -1635,9 +1639,9 @@ def test_pending_transfer_gets_its_state_when_auto_remove_was_switched_off(run_d
 
 def test_first_value_reads_set_to_and_changed_value_keeps_arrow():
     entry = lambda label, old, new: sync.change_entry(sync.Change(label, 10001, "Frosty", old, new))
-    assert entry("power", None, 12345678) == "**Frosty** `10001`  set to 12,345,678"
-    assert entry("state", None, 172) == "**Frosty** `10001`  set to 172"
-    assert entry("power", 5, 12345678) == f"**Frosty** `10001`  5 {sync.theme.forwardIcon} 12,345,678"
+    assert entry("power", None, 12345678) == "\u200e**\u2068Frosty\u2069** · set to 12,345,678 · `10001`"
+    assert entry("state", None, 172) == "\u200e**\u2068Frosty\u2069** · set to 172 · `10001`"
+    assert entry("power", 5, 12345678) == f"\u200e**\u2068Frosty\u2069** · 5 {sync.theme.forwardIcon} 12,345,678 · `10001`"
 
 
 # --- Rosters: one request per alliance, members it misses looked up one by one ------------
@@ -1742,22 +1746,6 @@ def test_roster_is_ready_only_with_every_path():
     assert not sync.roster_ready(PROFILE)
 
 
-WEEK_NOW = datetime(2026, 12, 6, tzinfo=timezone.utc)
-
-
-@pytest.mark.parametrize("troops, full_pass, due", [
-    (False, None, False),
-    (True, None, True),
-    (True, WEEK_NOW - timedelta(days=6), False),
-    (True, WEEK_NOW - timedelta(days=7), True),
-])
-def test_troop_tiers_get_a_weekly_one_by_one_sync(troops, full_pass, due):
-    profile = normalise({**ROSTER_PROFILE, "fields": {**ROSTER_PROFILE["fields"],
-                                                      "infantry_tier": "troops.infantry.tier" if troops else ""}})
-    assert sync.full_pass_due(profile, full_pass, WEEK_NOW) is due
-    assert sync.full_pass_due(PROFILE, None, WEEK_NOW) is False
-
-
 def test_tags_are_saved_trimmed_and_cleared_when_empty(dbs):
     sync.save_tag(10, " WLF ")
     sync.save_tag(20, "BRS")
@@ -1772,13 +1760,210 @@ def test_sync_log_explains_a_missed_roster():
     assert sync.ROSTER_MISSED in found[555].sent[0].text
 
 
-def test_handler_reads_rosters_and_runs_a_weekly_one_by_one_sync_for_troop_tiers(dbs, monkeypatch):
+def test_handler_always_reads_rosters_for_a_sync(dbs, monkeypatch):
     seen = _capture_run(monkeypatch)
-    sync.save_setting("profile", ROSTER_PROFILE)
-    asyncio.run(_cog(FakeQueue()).handle_api_sync({"id": 7, "details": {"alliance_id": None}}))
-    assert seen["fetch_roster"] is not None and sync.load_setting("full_pass") is None
     sync.save_setting("profile", {**ROSTER_PROFILE, "fields": {**ROSTER_PROFILE["fields"], "infantry_tier": "t"}})
-    asyncio.run(_cog(FakeQueue()).handle_api_sync({"id": 8, "details": {"alliance_id": None}}))
-    assert seen["fetch_roster"] is None and sync.load_setting("full_pass") is not None
-    asyncio.run(_cog(FakeQueue()).handle_api_sync({"id": 9, "details": {"alliance_id": None}}))
-    assert seen["fetch_roster"] is not None
+    asyncio.run(_cog(FakeQueue()).handle_api_sync({"id": 7, "details": {"alliance_id": None}}))
+    assert seen["fetch_roster"] is not None and seen["alliance_ids"] is None
+    assert sync.load_setting("troops_checked") is None
+
+
+# --- Troop checks: schedule, targets, cost guard and runs -------------------------------
+
+TROOP_ROSTER_PROFILE = normalise({**ROSTER_PROFILE, "fields": {**ROSTER_PROFILE["fields"],
+                                                               "infantry_tier": "troops.infantry.tier"}})
+
+
+@pytest.mark.parametrize("text, hours", [
+    ("24", 24), ("12h", 12), ("3d", 72), ("2d5h", 53), ("2D 5H", 53), ("1w", 168), ("1w1d", 192),
+    ("", None), ("abc", None), ("2d5", None), ("5m", None), ("-1h", None), ("h", None),
+])
+def test_parse_hours(text, hours):
+    assert sync.parse_hours(text) == hours
+
+
+@pytest.mark.parametrize("hours, short, every", [
+    (1, "1h", "every hour"), (24, "1d", "every day"), (53, "2d5h", "every 2 days and 5 hours"),
+    (168, "7d", "every week"), (336, "14d", "every 14 days"), (5, "5h", "every 5 hours"),
+])
+def test_hours_are_shown_in_days_and_hours(hours, short, every):
+    assert sync.short_hours(hours) == short and sync.every_text(hours) == every
+
+
+@pytest.mark.parametrize("seconds, text", [(30, "a minute"), (360, "6 minutes"), (7200, "2 hours")])
+def test_duration_text(seconds, text):
+    assert sync.duration_text(seconds) == text
+
+
+def _usage(**overrides):
+    values = dict(sync_requests=3, sync_hours=24, troop_requests=160, troop_hours=168, per_day=5000,
+                  seconds_per_request=2.0)
+    return sync.Usage(**{**values, **overrides})
+
+
+def test_weekly_troop_check_is_fine():
+    usage = _usage()
+    assert usage.daily(sync.TROOP_CHECK) == 23 and usage.daily(sync.SYNC) == 3
+    assert usage.warnings(sync.TROOP_CHECK) == [] and usage.warnings(sync.SYNC) == []
+
+
+def test_hourly_check_of_a_big_alliance_warns_about_the_limit_and_the_run_time():
+    usage = _usage(troop_requests=250, troop_hours=1, seconds_per_request=10.0)
+    over, slow = usage.warnings(sync.TROOP_CHECK)
+    assert "Together with Auto Sync, that's 6,003 requests a day" in over and "5,000" in over
+    assert "about 42 minutes, more than half the time between runs" in slow
+
+
+def test_check_using_most_of_the_limit_says_what_is_left():
+    warnings = _usage(troop_hours=1).warnings(sync.TROOP_CHECK)
+    assert warnings == ["That's 77% of your daily limit, which leaves 1,157 requests for everything else, "
+                        "like new members."]
+
+
+def test_turned_off_schedules_never_warn():
+    usage = _usage(troop_requests=10_000, troop_hours=0)
+    assert usage.warnings(sync.TROOP_CHECK) == [] and usage.daily(sync.TROOP_CHECK) == 0
+
+
+def test_with_hours_changes_only_that_schedule():
+    usage = _usage().with_hours(sync.SYNC, 1)
+    assert usage.sync_hours == 1 and usage.troop_hours == 168
+
+
+def test_usage_counts_one_request_per_roster_and_per_member_elsewhere(run_dbs):
+    sync.save_setting("profile", TROOP_ROSTER_PROFILE)
+    sync.save_setting("enabled", True)
+    _tagged(10, "WLF")
+    _alliance(20)
+    usage = sync.load_usage()
+    assert (usage.sync_requests, usage.sync_hours) == (2, 24)
+    assert (usage.troop_requests, usage.troop_hours) == (2, 168)
+    assert usage.per_day == 100 and usage.seconds_per_request == 1.0
+
+
+def test_usage_uses_the_measured_pace(run_dbs):
+    sync.save_setting("pace", 4.5)
+    assert sync.load_usage().seconds_per_request == 4.5
+
+
+def test_troop_targets_are_the_chosen_roster_alliances(run_dbs):
+    _tagged(10, "WLF")
+    _tagged(20, "BRS")
+    assert sync.troop_targets() == ["10", "20"]
+    sync.save_setting("troop_alliances", ["20", "30"])
+    assert sync.troop_targets() == ["20"]
+
+
+def _troop_state(**overrides):
+    state = {"profile": TROOP_ROSTER_PROFILE, "troop_interval": 168, "troop_queued": None, "troops_checked": None}
+    return {**state, **overrides}
+
+
+@pytest.mark.parametrize("overrides, due", [
+    ({}, True),
+    ({"troop_interval": 0}, False),
+    ({"profile": ROSTER_PROFILE}, False),
+    ({"profile": TROOP_PROFILE}, False),
+    ({"troop_queued": NOW - timedelta(days=6)}, False),
+    ({"troop_queued": NOW - timedelta(days=7)}, True),
+    ({"troops_checked": NOW - timedelta(days=1)}, False),
+])
+def test_troop_due(overrides, due):
+    assert sync.troop_due(_troop_state(**overrides), NOW) is due
+
+
+def test_troop_schedule_defaults_to_weekly(dbs):
+    assert sync.load_setting("troop_interval") == 168
+    sync.save_setting("troop_interval", 0)
+    assert sync.load_setting("troop_interval") == 0
+    with pytest.raises(ValueError):
+        sync.save_setting("troop_interval", 721)
+
+
+def test_queue_troop_check_marks_only_full_checks(dbs):
+    queue = FakeQueue()
+    assert _cog(queue).queue_troop_check(10) == "queued" and sync.load_setting("troop_queued") is None
+    queue = FakeQueue()
+    assert _cog(queue).queue_troop_check() == "queued" and sync.load_setting("troop_queued") is not None
+    assert queue.enqueued == [("api_sync", pq.PLAYER_SYNC, None, {"alliance_id": None, "troops": True})]
+    assert sync.load_setting("last_queued") is None
+
+
+def _schedule_tick(queue):
+    asyncio.run(_cog(queue).schedule_loop.coro(_cog(queue)))
+
+
+def test_schedule_runs_a_troop_check_even_with_auto_sync_off(dbs):
+    sync.save_setting("profile", TROOP_ROSTER_PROFILE)
+    _tagged(10, "WLF")
+    queue = FakeQueue()
+    _schedule_tick(queue)
+    assert [details for *_, details in queue.enqueued] == [{"alliance_id": None, "troops": True}]
+
+
+def test_schedule_skips_troop_checks_without_a_roster_tag(dbs):
+    sync.save_setting("profile", TROOP_ROSTER_PROFILE)
+    queue = FakeQueue()
+    _schedule_tick(queue)
+    assert queue.enqueued == []
+
+
+def test_schedule_runs_the_sync_first_when_both_are_due(dbs):
+    sync.save_setting("profile", TROOP_ROSTER_PROFILE)
+    sync.save_setting("enabled", True)
+    queue = FakeQueue()
+    _schedule_tick(queue)
+    assert [details for *_, details in queue.enqueued] == [{"alliance_id": None}]
+
+
+def test_troop_check_looks_up_the_targets_one_by_one(dbs, monkeypatch):
+    seen = _capture_run(monkeypatch)
+    sync.save_setting("profile", TROOP_ROSTER_PROFILE)
+    _tagged(10, "WLF")
+    asyncio.run(_cog(FakeQueue()).handle_api_sync({"id": 7, "details": {"alliance_id": None, "troops": True}}))
+    assert seen["fetch_roster"] is None and seen["alliance_ids"] == ["10"]
+    assert sync.load_setting("troops_checked") is not None and sync.load_setting("troop_last")["scope"] == "All alliances"
+    assert sync.load_setting("last_run") == {}
+
+
+def test_one_alliance_troop_check_leaves_the_schedule_alone(dbs, monkeypatch):
+    seen = _capture_run(monkeypatch)
+    sync.save_setting("profile", TROOP_ROSTER_PROFILE)
+    asyncio.run(_cog(FakeQueue()).handle_api_sync({"id": 7, "details": {"alliance_id": 20, "troops": True}}))
+    assert seen["alliance_ids"] == [20] and sync.load_setting("troops_checked") is None
+
+
+def test_save_run_measures_the_pace_on_big_enough_runs(dbs):
+    sync.save_run(sync.RunResult(requests=5), "All alliances", False, False, 50.0)
+    assert sync.load_setting("pace") is None
+    sync.save_run(sync.RunResult(requests=20), "All alliances", False, False, 50.0)
+    assert sync.load_setting("pace") == 2.5
+
+
+def test_stopped_troop_check_doesnt_count_as_done(dbs):
+    sync.save_run(sync.RunResult(stopped=sync.STOPPED), "All alliances", True, True, 1.0)
+    assert sync.load_setting("troops_checked") is None
+
+
+def test_tier_upgrades_go_to_the_sync_log_but_first_tiers_stay_quiet(run_dbs):
+    with closing(sqlite3.connect("db/users.sqlite")) as conn:
+        conn.execute("UPDATE users SET infantry_tier = 9 WHERE fid = 1")
+        conn.commit()
+    fetch, _ = _fetcher({1: _ok(troops={"infantry": {"tier": 10}}), 2: _ok(troops={"infantry": {"tier": 8}}),
+                         3: _ok()})
+    result = _run(fetch, profile=TROOP_PROFILE)
+    assert result.changes == {"10": [sync.Change("infantry_tier", 1, "Alpha", 9, 10)]}
+    sections = sync.history_sections(result, "10")
+    assert sections[-1][0] == f"{sync.theme.trainingIcon} **Troops (1)**"
+    assert sections[-1][1] == f"\u200e**\u2068Alpha\u2069** · Infantry T9 {sync.theme.forwardIcon} T10 · `1`"
+
+
+def test_running_now_names_troop_checks():
+    assert describe_job({"action": "api_sync", "details": {"alliance_id": None, "troops": True}}, {}) == "Troop tier check"
+    assert describe_job({"action": "api_sync", "alliance_id": 10, "details": {"alliance_id": 10, "troops": True}},
+                        {10: "Wolves"}) == "Troop tier check for Wolves"
+
+
+def test_sync_log_lines_keep_right_to_left_names_from_flipping_the_line():
+    line = sync.transfer_entry(sync.Transfer("10", 7, "\u0639\u0632\u064a\u0647", 361, old_kid=340))
+    assert line.startswith("\u200e**\u2068\u0639\u0632\u064a\u0647\u2069** · ") and line.endswith(" · `7`")

@@ -1871,7 +1871,7 @@ class HealthMenuView(discord.ui.View):
         else:
             tail = "The bot will reconnect automatically."
         busy_note = (
-            f"\n\n{theme.warnIcon} **{busy} right now.** Restarting interrupts it; "
+            f"\n\n{theme.warnIcon} **{busy}.** Restarting interrupts it; "
             f"interrupted queue work is re-queued and resumes on next start "
             f"(re-run it if it was stuck)."
             if busy else ""
@@ -2083,6 +2083,8 @@ def describe_job(process: dict, alliance_names: dict) -> str:
         name = "State auto-scan" if details.get('mode') == 'auto' else "State scan"
         return f"{name} ({checked}/{total} members)"
     if action == 'api_sync':
+        if details.get('troops'):
+            return f"Troop tier check for {alliance}" if details.get('alliance_id') else "Troop tier check"
         return f"Player sync for {alliance}" if details.get('alliance_id') else "Player sync, all alliances"
     return action
 
@@ -2150,7 +2152,7 @@ class RunningNowView(MenuView):
             else:
                 lines.append(f"└ Running for {minutes} min. This one can't be stopped and finishes on its own.")
         else:
-            lines.append(f"{theme.boltIcon} **Running:** nothing right now.")
+            lines.append(f"{theme.boltIcon} **Running:** nothing.")
         lines.append(f"{theme.hourglassIcon} **Waiting in the queue:** `{len(queued)}`")
         lines += [f"└ {describe_job(p, names)}" for p in queued[:self.MAX_LISTED]]
         if len(queued) > self.MAX_LISTED:
@@ -2369,7 +2371,7 @@ class ServersView(MenuView):
                              color=theme.emColor1)
 
     def confirm_embed(self, guild: discord.Guild) -> discord.Embed:
-        text = (f"The bot leaves **{discord.utils.escape_markdown(guild.name)}** right away.\n\n"
+        text = (f"The bot leaves **{discord.utils.escape_markdown(guild.name)}**.\n\n"
                 f"Its alliances and member data stay in the bot's database. Scheduled notifications "
                 f"for that server are paused. To bring the bot back, someone with Manage Server "
                 f"permission there has to invite it again.")

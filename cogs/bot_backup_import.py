@@ -634,7 +634,7 @@ class ConfirmImportView(discord.ui.View):
                     f"{_stats_lines(stats)}\n"
                     f"{theme.lowerDivider}\n\n"
                     f"{theme.saveIcon} Pre-import backup: `{backup_file}`\n"
-                    f"The imported data is live right away - no restart needed. "
+                    f"The imported data is live without a restart. "
                     f"Reopen any open menus to see it."
                 ),
                 color=theme.emColor3,

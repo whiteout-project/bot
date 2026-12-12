@@ -92,7 +92,7 @@ def _queue_result_text(queued, api_on=False):
     if queued is None:
         return "A state scan is already running."
     if queued == 0:
-        return "Nobody needs a scan right now."
+        return "Nobody needs a scan."
     if api_on:
         return (f"Looking up {count_text(queued, 'member')} through your API now. Anyone it doesn't know "
                 f"is scanned in the background, which can take a while.")
@@ -273,12 +273,12 @@ class MembersToFixView(_PagedView):
             f"{theme.stateIcon} **Wrong state:** `{wrong}`",
             f"{theme.membersIcon} **No state:** `{missing}`\n",
             f"{theme.userIcon} **Pick a member**",
-            ("└ Type their state if your API doesn't know it. They get the codes they missed right away."
-             if api_on else "└ Type their state. They get the codes they missed right away."),
+            ("└ Type their state if your API doesn't know it. They get the codes they missed."
+             if api_on else "└ Type their state. They get the codes they missed."),
             f"{theme.membersIcon} **Set All to State**",
             "└ Put every member with a wrong state in one state, for a group that transferred together.",
             f"{theme.allianceIcon} **Use Alliance State**",
-            "└ Give members with no state their alliance's state right away.",
+            "└ Give members with no state their alliance's state.",
             f"{theme.searchIcon} **Scan These Now**",
             ("└ Look each member up through your API. Anyone it doesn't know is "
              "scanned in the background, which can take hours."
@@ -290,7 +290,7 @@ class MembersToFixView(_PagedView):
         lines.extend(_scan_lines(self.cog))
         lines.extend(_catchup_lines(self.cog))
         if not self.rows:
-            lines.append(f"\n{theme.verifiedIcon} Every member has a working state right now.")
+            lines.append(f"\n{theme.verifiedIcon} Every member has a working state.")
         if self.last_result:
             lines.append(f"\n{theme.verifiedIcon} {self.last_result}")
         lines.append(f"{theme.lowerDivider}")

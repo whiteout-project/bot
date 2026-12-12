@@ -266,6 +266,7 @@ def test_filter_by_discord_user_id(roster):
     labels = [child.label for child in modal.children]
     assert labels == [
         "Name contains", "ID contains", "State (exact match)", "Discord user ID",
+        "Highest troop tier (at least)",
     ]
     assert modal.discord_input.default == "100"
     assert modal.id_input.label == "ID contains"

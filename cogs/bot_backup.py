@@ -482,7 +482,7 @@ class BackupView(discord.ui.View):
             description=(
                 f"Choose how you want to receive your backup:\n\n"
                 f"**{theme.messageIcon} Direct Message**\n"
-                f"• Sent to your DMs immediately\n"
+                f"• Sent to your DMs\n"
                 f"• Limited to 24MB (Discord limit)\n"
                 f"• Expires in 30 days\n\n"
                 f"**{theme.saveIcon} Save Locally**\n"

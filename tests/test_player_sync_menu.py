@@ -1,6 +1,8 @@
 """Player Sync menu: hub layout, gating until set up, Test report and the Alliances entry."""
 import asyncio
+import sqlite3
 import types
+from contextlib import closing
 from datetime import datetime, timezone
 
 import pytest
@@ -37,8 +39,8 @@ def test_hub_rows_are_even(dbs):
     view, _ = _build()
     assert _rows(view) == [
         ["Auto Sync: Off", "Sync Now", "Sync Alliance", "Interval", "Channels"],
-        ["Connection", "API Key", "Fields", "Roster", "Limits"],
-        ["Test", "Import", "Export", "Back"],
+        ["Connection", "API Key", "Fields", "Roster", "Troop Tiers"],
+        ["Limits", "Test", "Import", "Export", "Back"],
     ]
 
 
@@ -74,7 +76,7 @@ def test_hub_text_names_no_site_and_mentions_backups(dbs):
 
 def test_hub_shows_running_job(dbs):
     _, embed = _build({"status": "active", "details": {}})
-    assert "Syncing right now" in embed.description
+    assert "**Syncing**" in embed.description
 
 
 def test_test_report_reads_each_field():
@@ -319,10 +321,11 @@ def test_opening_the_hub_needs_a_global_admin(monkeypatch, is_global):
     assert (rendered == [None]) is is_global and bool(denied) is not is_global
 
 
-def test_interval_modal_shows_the_given_hours():
+@pytest.mark.parametrize("hours, shown", [(6, "6h"), (24, "1d"), (53, "2d5h")])
+def test_interval_modal_shows_the_given_hours(hours, shown):
     async def build():
-        return menu.IntervalModal(_cog(), 1, 6).number.default
-    assert asyncio.run(build()) == "6"
+        return menu.ScheduleModal(_cog(), 1, sync.SYNC, hours).when.default
+    assert asyncio.run(build()) == shown
 
 
 def test_rendering_the_hub_skips_the_admin_check(dbs, monkeypatch):
@@ -359,7 +362,7 @@ def test_hub_guide_lines_follow_the_button_order(dbs):
     _, embed = _build()
     text = embed.description[embed.description.rindex(theme.lowerDivider):]
     order = ["**Interval**", "**Channels**", "**Connection**", "**API Key**", "**Fields**", "**Roster**",
-             "**Limits**", "**Test**"]
+             "**Troop Tiers**", "**Limits**", "**Test**"]
     assert [text.index(name) for name in order] == sorted(text.index(name) for name in order)
 
 
@@ -573,7 +576,7 @@ def test_tag_modal_saves_and_clears(dbs):
     make = lambda: menu.TagModal(_cog(), 1, "10", "Wolves", None)
     assert _apply(make, tag=" WLF ")[1][1] == "Tag for Wolves saved."
     assert sync.load_setting("tags") == {"10": "WLF"}
-    assert _apply(make, tag="")[1][1] == "Wolves has no tag now."
+    assert _apply(make, tag="")[1][1] == "Wolves has no tag."
     assert sync.load_setting("tags") == {}
 
 
@@ -592,3 +595,242 @@ def test_roster_modals_fit_discord_limits(dbs):
     for title, components in asyncio.run(build()):
         assert len(title) <= 45
         assert all(len(c["label"]) <= 45 and len(c.get("placeholder") or "") <= 100 for c in components)
+
+
+# --- Troop Tiers: schedule, alliances and the cost guard ---------------------------------
+
+TROOP_ROSTER = normalise({**ROSTER, "fields": {**ROSTER["fields"], "infantry_tier": "troops.infantry.tier"}})
+
+
+def _set_alliance(alliance_id, name, tag, members):
+    with closing(sqlite3.connect("db/alliance.sqlite")) as conn:
+        conn.execute("INSERT INTO alliance_list (alliance_id, name, kid, multistate) VALUES (?, ?, 172, 0)",
+                     (alliance_id, name))
+        conn.commit()
+    with closing(sqlite3.connect("db/users.sqlite")) as conn:
+        conn.executemany("INSERT INTO users (fid, nickname, furnace_lv, kid, alliance) VALUES (?, ?, 40, 172, ?)",
+                         [(alliance_id * 1000 + n, f"P{n}", str(alliance_id)) for n in range(members)])
+        conn.commit()
+    if tag:
+        sync.save_tag(alliance_id, tag)
+
+
+@pytest.fixture
+def troops(alliances):
+    sync.save_setting("profile", TROOP_ROSTER)
+    _set_alliance(10, "Wolves", "WLF", 160)
+    _set_alliance(20, "Bears", "BRS", 40)
+    return alliances
+
+
+def _troop_view(cog=None, last_result=None):
+    async def build():
+        view = menu.TroopTiersView(cog or _cog(), 1, last_result)
+        return view, await view.build_embed()
+    return asyncio.run(build())
+
+
+@pytest.mark.parametrize("profile, note", [(PROFILE, menu.TROOPS_NEED_FIELDS),
+                                           (normalise({**PROFILE, "fields": {**PROFILE["fields"], "infantry_tier": "t"}}),
+                                            menu.TROOPS_WITH_SYNC)])
+def test_troop_tiers_explains_when_checks_arent_needed(dbs, profile, note):
+    sync.save_setting("profile", profile)
+    view, embed = _troop_view()
+    assert note in embed.description and [item.label for item in view.children] == ["Back"]
+
+
+def test_troop_tiers_waits_for_a_roster_tag(alliances):
+    sync.save_setting("profile", TROOP_ROSTER)
+    _set_alliance(10, "Wolves", None, 160)
+    view, embed = _troop_view()
+    assert menu.TROOPS_WITH_SYNC in embed.description and [item.label for item in view.children] == ["Back"]
+    assert "**Troop checks:** Updated with every sync" in _build()[1].description
+
+
+def test_troop_tiers_shows_schedule_cost_and_alliances(troops):
+    view, embed = _troop_view()
+    text = embed.description
+    assert "**Schedule:** Every week" in text and "All 2 alliances with a roster tag" in text
+    assert "**Each check:** `200` requests, about 7 minutes" in text
+    assert "About `29` for troop checks, of your `1,000` limit" in text
+    assert "**Next check:** within 5 minutes" in text and theme.warnIcon not in text
+    schedule, picked = view.children[0], view.children[1]
+    assert schedule.placeholder == "Schedule: Every week" and schedule.options[-1].value == menu.CUSTOM
+    assert [o.default for o in picked.options] == [True, True] and picked.max_values == 2
+    assert [item.label for item in view.children[2:]] == ["Check Now", "Check Alliance", "Back"]
+
+
+def test_troop_tiers_warns_when_the_schedule_asks_too_much(troops):
+    sync.save_setting("troop_interval", 1)
+    _, embed = _troop_view()
+    assert f"{theme.warnIcon} That's 4,800 requests a day, more than your daily limit of 1,000." in embed.description
+
+
+def _select(values):
+    return types.SimpleNamespace(data={"values": values}, user=types.SimpleNamespace(id=1))
+
+
+def _no_edit(monkeypatch):
+    shown = []
+
+    async def edit(interaction, **kwargs):
+        shown.append(kwargs)
+    monkeypatch.setattr(menu, "safe_edit_message", edit)
+    return shown
+
+
+@pytest.mark.parametrize("picked, stored", [(["10", "20"], []), (["20"], ["20"])])
+def test_picking_alliances_saves_them(troops, monkeypatch, picked, stored):
+    shown = _no_edit(monkeypatch)
+    view, _ = _troop_view()
+    asyncio.run(view._on_alliances(_select(picked)))
+    assert sync.load_setting("troop_alliances") == stored and "Saved." in shown[0]["embed"].description
+    if stored:
+        assert "Bears (1 of 2 with a roster tag)" in shown[0]["embed"].description
+
+
+class FakeResponse:
+    def __init__(self):
+        self.sent, self.modal, self.edited, self.deferred = None, None, None, False
+
+    async def send_message(self, content=None, **kwargs):
+        self.sent = {"content": content, **kwargs}
+
+    async def send_modal(self, modal):
+        self.modal = modal
+
+    async def edit_message(self, **kwargs):
+        self.edited = kwargs
+
+    async def defer(self):
+        self.deferred = True
+
+
+class FakeMessage:
+    def __init__(self):
+        self.edits = []
+
+    async def edit(self, **kwargs):
+        self.edits.append(kwargs)
+
+
+class FakeInteraction:
+    def __init__(self, message=None):
+        self.response, self.message = FakeResponse(), message or FakeMessage()
+        self.user = types.SimpleNamespace(id=1)
+        self.deleted = False
+
+    async def original_response(self):
+        return "dialog"
+
+    async def delete_original_response(self):
+        self.deleted = True
+
+
+def test_a_preset_that_fits_is_saved_at_once(troops, monkeypatch):
+    shown = _no_edit(monkeypatch)
+    view, _ = _troop_view()
+    asyncio.run(view._on_schedule(types.SimpleNamespace(**vars(FakeInteraction()), data={"values": ["24"]})))
+    assert sync.load_setting("troop_interval") == 24
+    assert "Troop tiers are checked every day." in shown[0]["embed"].description
+
+
+def test_custom_opens_the_box_with_the_current_schedule(troops):
+    sync.save_setting("troop_interval", 53)
+    view, _ = _troop_view()
+    inter = FakeInteraction()
+    inter.data = {"values": [menu.CUSTOM]}
+    asyncio.run(view._on_schedule(inter))
+    assert isinstance(inter.response.modal, menu.ScheduleModal) and inter.response.modal.when.default == "2d5h"
+
+
+def _submit(modal, text, inter=None):
+    modal.when._value = text
+    inter = inter or FakeInteraction()
+
+    async def allow(*args):
+        return True
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(menu, "require_global_admin", allow)
+        patch.setattr(menu, "check_interaction_user", allow)
+        asyncio.run(modal.on_submit(inter))
+    return inter
+
+
+@pytest.mark.parametrize("text", ["soon", "0h", "31d", "5m"])
+def test_schedule_box_refuses_bad_times(troops, text):
+    inter = _submit(menu.ScheduleModal(_cog(), 1, sync.TROOP_CHECK, 168), text)
+    assert menu.SCHEDULE_FORMAT in inter.response.sent["content"] and inter.response.sent["ephemeral"]
+    assert sync.load_setting("troop_interval") == 168
+
+
+def test_a_costly_schedule_asks_first(troops):
+    parent = FakeMessage()
+    inter = _submit(menu.ScheduleModal(_cog(), 1, sync.TROOP_CHECK, 168), "1h", FakeInteraction(parent))
+    sent = inter.response.sent
+    assert sent["ephemeral"] and isinstance(sent["view"], menu.ScheduleConfirmView)
+    text = sent["embed"].description
+    assert text.startswith("Checking troop tiers every hour takes 200 requests and about 7 minutes each time. "
+                           "That's 4,800 requests a day.")
+    assert text.endswith("Save it anyway?") and sync.load_setting("troop_interval") == 168
+    assert sent["view"].parent_message is parent and sent["view"].message == "dialog"
+    assert [b.label for b in sent["view"].children] == ["Save Anyway", "Change It"]
+
+
+def test_save_anyway_saves_and_updates_the_menu(troops):
+    parent = FakeMessage()
+    confirm = asyncio.run(_confirm(parent))
+    inter = FakeInteraction()
+    asyncio.run(confirm._on_save(inter))
+    assert sync.load_setting("troop_interval") == 1 and inter.deleted
+    assert "Troop tiers are checked every hour." in parent.edits[0]["embed"].description
+
+
+async def _confirm(parent, kind=sync.TROOP_CHECK, hours=1):
+    return menu.ScheduleConfirmView(_cog(), 1, kind, hours, parent)
+
+
+def test_change_it_reopens_the_box_and_a_fitting_answer_closes_the_dialog(troops):
+    parent = FakeMessage()
+    confirm = asyncio.run(_confirm(parent))
+    confirm.message = "dialog"
+    inter = FakeInteraction(FakeMessage())
+    asyncio.run(confirm._on_change(inter))
+    modal = inter.response.modal
+    assert modal.when.default == "1h" and modal.confirm is confirm
+    answer = _submit(modal, "3d", FakeInteraction(FakeMessage()))
+    assert sync.load_setting("troop_interval") == 72 and answer.deleted and confirm.is_finished()
+    assert "every 3 days" in parent.edits[0]["embed"].description
+
+
+def test_change_it_to_another_costly_time_updates_the_dialog(troops):
+    confirm = asyncio.run(_confirm(FakeMessage()))
+    confirm.message = "dialog"
+    answer = _submit(menu.ScheduleModal(_cog(), 1, sync.TROOP_CHECK, 1, confirm), "2h")
+    view = answer.response.edited["view"]
+    assert isinstance(view, menu.ScheduleConfirmView) and view.hours == 2 and view.message == "dialog"
+    assert sync.load_setting("troop_interval") == 168
+
+
+def test_sync_interval_uses_the_same_box_and_guard(troops):
+    sync.save_setting("profile", {**TROOP_ROSTER, "per_day": 10})
+    inter = _submit(menu.ScheduleModal(_cog(), 1, sync.SYNC, 24), "1h")
+    assert inter.response.sent["embed"].description.startswith("Syncing every hour takes 2 requests")
+    assert sync.load_setting("interval") == 24
+
+
+def test_hub_shows_the_troop_check_schedule(troops):
+    assert "**Troop checks:** Every week" in _build()[1].description
+    sync.save_setting("troop_interval", 0)
+    assert "**Troop checks:** Off" in _build()[1].description
+
+
+def test_troop_alliance_pick_lists_only_roster_alliances(troops, monkeypatch):
+    _set_alliance(30, "Owls", None, 5)
+    monkeypatch.setattr(menu.PermissionManager, "list_alliances", staticmethod(lambda: [*ALLIANCES, (30, "Owls")]))
+
+    async def build():
+        view = menu.TroopAlliancePickView(_cog(), 1)
+        await view.build_embed()
+        return view
+    assert [o.label for o in asyncio.run(build()).children[0].options] == ["Wolves", "Bears"]

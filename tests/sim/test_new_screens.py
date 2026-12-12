@@ -388,12 +388,61 @@ async def test_player_sync_limits_and_interval(sim):
     hub = await _player_sync(sim)
     hub = await _saved(sim, hub, "Limits", {"Requests per minute": "60", "Requests per day": "5000"})
     assert "up to 60 requests a minute and 5000 a day." in _description(hub)
-    hub = await _saved(sim, hub, "Interval", {"Hours between syncs (at least 1)": "12"})
+    hub = await _saved(sim, hub, "Interval", {"Time between syncs": "12h"})
     assert "every 12 hours" in _description(hub)
-    refused = await _submit(sim, hub, "Interval", {"Hours between syncs (at least 1)": "0"})
+    hub = await _saved(sim, hub, "Interval", {"Time between syncs": "2d5h"})
+    assert "every 2 days and 5 hours" in _description(hub)
+    refused = await _submit(sim, hub, "Interval", {"Time between syncs": "0h"})
     message, ephemeral = refused.screen
-    assert ephemeral and "Enter a whole number of hours" in message.content
-    assert sync.load_setting("interval") == 12
+    assert ephemeral and "Type the time in days and hours" in message.content
+    assert sync.load_setting("interval") == 53
+
+
+def _troop_setup(per_day=1000):
+    from cogs import alliance_api_sync as sync
+    fields = {"name": "player.nick_name", "infantry_tier": "troops.infantry.tier"}
+    sync.save_setting("profile", sync.normalise({
+        "base_url": "http://127.0.0.1:9", "player_path": "/v1/players/{id}", "per_day": per_day,
+        "fields": fields, "roster_path": "/v1/alliances/{kingdom}/{tag}", "roster_list": "members",
+        "roster_id": "id", "roster_fields": {"name": "nick_name"}}))
+    with closing(sqlite3.connect("db/alliance.sqlite")) as db, db:
+        db.execute("UPDATE alliance_list SET kid = 1 WHERE alliance_id = ?", (ALLIANCE_ID,))
+    sync.save_tag(ALLIANCE_ID, "TST")
+
+
+async def test_troop_tiers_shows_the_schedule_and_cost(sim):
+    _troop_setup()
+    troops = await sim.walk("Alliances", "Player Sync", "Troop Tiers")
+    text = _description(troops)
+    assert title(troops).endswith("Troop Tiers") and "**Schedule:** Every week" in text
+    assert "**Each check:** `3` requests" in text
+    assert labels(troops) == ["Check Now", "Check Alliance", "Back"]
+
+
+async def test_troop_tiers_preset_saves_in_place(sim):
+    from cogs import alliance_api_sync as sync
+    _troop_setup()
+    troops = await sim.walk("Alliances", "Player Sync", "Troop Tiers")
+    picked = await sim.select(troops, "Schedule: Every week", "Every day")
+    assert not picked.problems(), picked.problems()
+    assert sync.load_setting("troop_interval") == 24
+    assert "Troop tiers are checked every day." in _description(sim.current(troops))
+
+
+async def test_troop_tiers_costly_custom_schedule_asks_first(sim):
+    from cogs import alliance_api_sync as sync
+    _troop_setup(per_day=20)
+    troops = await sim.walk("Alliances", "Player Sync", "Troop Tiers")
+    shown = await sim.select(troops, "Schedule: Every week", "Custom...")
+    assert list(modal_fields(shown)) == ["Time between troop checks"]
+    asked = await sim.submit_modal(shown, {"Time between troop checks": "1h"})
+    dialog, ephemeral = asked.screen
+    assert ephemeral and "more than your daily limit of 20" in _description(dialog)
+    assert sync.load_setting("troop_interval") == 168
+    saved = await sim.click(dialog, "Save Anyway")
+    assert not saved.problems(), saved.problems()
+    assert sync.load_setting("troop_interval") == 1
+    assert "**Schedule:** Every hour" in _description(sim.current(troops))
 
 
 async def test_player_sync_import_and_export(sim):
@@ -462,7 +511,7 @@ async def test_player_sync_one_alliance(sim, fake_api):
     assert not back.problems() and title(back.screen[0]).endswith("Player Sync")
 
     picker = await sim.click(back.screen[0], "Sync Alliance")
-    picked = await sim.select(picker.screen[0], "Pick an alliance to sync now", "Test Alliance")
+    picked = await sim.select(picker.screen[0], "Pick an alliance to sync", "Test Alliance")
     assert not picked.problems(), picked.problems()
     assert "The sync is queued" in _description(picked.screen[0])
     jobs = sim.bot.get_cog("ProcessQueue").get_queued_processes_by_action("api_sync")
@@ -621,14 +670,14 @@ async def test_sync_run_posts_progress_then_results_in_the_sync_log(sim, fake_ap
         db.execute("UPDATE alliance_list SET kid = 1 WHERE alliance_id = ?", (ALLIANCE_ID,))
     sync.set_sync_channel(ALLIANCE_ID, sim.channel.id)
     picker = await sim.click(sim.current(hub), "Sync Alliance")
-    queued = await sim.select(picker.screen[0], "Pick an alliance to sync now", "Test Alliance")
+    queued = await sim.select(picker.screen[0], "Pick an alliance to sync", "Test Alliance")
     assert not queued.problems(), queued.problems()
 
     post = await _wait_for_sync_results(sim, "Player Sync: Test Alliance")
     assert post is not None, "the sync didn't finish within 30 seconds"
     text = _description(post)
-    assert text.startswith("Checked `3` of 3 members.") and "Synced001" in text
-    assert f"**Blizzard** `10003`  State 1 {sync.theme.forwardIcon} 456" in text
+    assert text.startswith("Checked `3/3` members.") and "Synced001" in text
+    assert f"\u200e**\u2068Blizzard\u2069** · State 1 {sync.theme.forwardIcon} 456 · `10003`" in text
     assert not post.embeds[0].footer.text
 
 
@@ -1121,10 +1170,10 @@ async def test_roster_sync_reads_the_alliance_in_one_request(sim, fake_api):
     from cogs import alliance_api_sync as sync
     sync.set_sync_channel(ALLIANCE_ID, sim.channel.id)
     picker = await sim.click(sim.current(hub), "Sync Alliance")
-    await sim.select(picker.screen[0], "Pick an alliance to sync now", "Test Alliance")
+    await sim.select(picker.screen[0], "Pick an alliance to sync", "Test Alliance")
     post = await _wait_for_sync_results(sim, "Player Sync: Test Alliance")
     assert post is not None, "the sync didn't finish within 30 seconds"
-    assert _description(post).startswith("Checked `3` of 3 members.")
+    assert _description(post).startswith("Checked `3/3` members.")
     assert ROSTER_HITS == ["/v1/alliances/1/TA"]
     with closing(sqlite3.connect("db/users.sqlite")) as db:
         names = dict(db.execute("SELECT fid, nickname FROM users").fetchall())

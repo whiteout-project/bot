@@ -545,7 +545,7 @@ class BotPresenceView(discord.ui.View):
             title=f"{theme.robotIcon} Bot Presence",
             description=(
                 f"Set the activity status shown next to the bot's name in "
-                f"Discord. Picking a type from the dropdown applies immediately.\n\n"
+                f"Discord.\n\n"
                 f"{theme.upperDivider}\n"
                 f"**Currently:** {current}\n"
                 f"{theme.lowerDivider}\n"

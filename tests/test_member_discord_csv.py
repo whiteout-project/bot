@@ -38,7 +38,10 @@ _SCHEMA = """CREATE TABLE users (
     combat_power_updated_at TEXT,
     discord_id INTEGER,
     discord_server_id INTEGER,
-    discord_id_updated_at TEXT
+    discord_id_updated_at TEXT,
+    infantry_tier INTEGER,
+    lancer_tier INTEGER,
+    marksman_tier INTEGER
 )"""
 
 _SIGNUP = """CREATE TABLE minister_players (
@@ -389,8 +392,9 @@ def test_export_includes_the_discord_user_id_column(members):
     exported.fp.seek(0)
     text = exported.fp.read().decode()
     rows = list(csv.reader(io.StringIO(text)))
-    assert rows[0][-1] == "Discord User ID"
-    by_fid = {row[0]: row[-1] for row in rows[1:]}
+    column = rows[0].index("Discord User ID")
+    assert rows[0][-3:] == ["Infantry Tier", "Lancer Tier", "Marksman Tier"]
+    by_fid = {row[0]: row[column] for row in rows[1:]}
     assert by_fid["1"] == SNOW_A
     assert by_fid["2"] == ""
 
