@@ -211,3 +211,25 @@ async def test_minister_apply_window_then_form_confirms(sim):
     assert "**Research speedups:** 1,500" in _description(message)
     assert labels(message) == ["Edit Application", "Withdraw", "Change Tag"]
     assert "1 applied" in _description(sim.current(post))
+
+
+async def test_selected_members_are_named_up_to_the_removal_prompt(sim):
+    from cogs.pimp_my_bot import theme
+    alliances = await sim.walk("Alliances")
+    hub = await sim.select(alliances, f"{theme.allianceIcon} Pick an alliance to manage…", "Test Alliance")
+    members = (await sim.click(hub.screen[0], "Manage Members")).screen[0]
+    form = await sim.click(members, "Select IDs")
+    picked = await sim.submit_modal(form, {"Enter IDs (one per line, comma, or CSV/TSV)": "10001"})
+    assert not picked.problems(), picked.problems()
+    assert "Selected: 1 member**\n• Frosty (`10001`)" in sim.current(members).embeds[0].description
+
+    confirm = await sim.click(sim.current(members), "Remove (1)")
+    prompt = confirm.screen[0].embeds[0].description
+    assert "Remove **1 member** from **Test Alliance**?\n• Frosty (`10001`)" in prompt
+
+
+async def test_large_selections_are_counted_not_listed():
+    from cogs.alliance_member_operations import selected_members_text
+    members = [(fid, f"P{fid}", 30) for fid in range(1, 13)]
+    lines = selected_members_text(members, set(range(1, 13))).splitlines()
+    assert len(lines) == 11 and lines[-1] == "... and 2 more"

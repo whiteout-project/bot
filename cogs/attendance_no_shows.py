@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 import discord
 
+from .alliance_discipline import DisciplineLogView, active_counts
 from .attendance_ocr_parsers import MANUAL_EVENT_KEYS
 from .bear_track import _isolate_rtl, _ltr_line
 from .pimp_my_bot import theme, check_interaction_user, safe_edit_message, menu_timeout
@@ -346,6 +347,17 @@ class NoShowsView(discord.ui.View):
 
 # ── excuse drill-down ──────────────────────────────────────────────────────
 
+def _incident_label(incident: dict, separator: str = " ") -> str:
+    event = _EVENT_LABEL_BY_KEY.get(incident["event_type"], incident["event_type"])
+    return f"{event}{separator}{incident['event_date']}"
+
+
+def _incident_status(incident: dict) -> str:
+    if not incident["excused"]:
+        return "Counted as a no-show"
+    return f"Excused - {incident['reason']}" if incident["reason"] else "Excused"
+
+
 class ExcuseReasonModal(discord.ui.Modal, title="Excuse No-Show"):
     def __init__(self, parent_view, session_id):
         super().__init__()
@@ -365,8 +377,8 @@ class ExcuseReasonModal(discord.ui.Modal, title="Excuse No-Show"):
 
 
 class PlayerExcuseView(discord.ui.View):
-    """One player's absences for a set of filters, with per-incident excuse
-    toggles. Back reloads the parent list so its counts reflect any changes."""
+    """One player's absences for a set of filters; pick one to excuse or count it again.
+    Back reloads the parent list so its counts reflect any changes."""
 
     PAGE_SIZE = 20
 
@@ -382,6 +394,8 @@ class PlayerExcuseView(discord.ui.View):
         self.parent_view = parent_view
         self.changed = False
         self.incidents = []
+        self.discipline_notes = 0
+        self.picked = None
         self.page = 0
         self.message = None
         self._build_components()
@@ -396,79 +410,116 @@ class PlayerExcuseView(discord.ui.View):
         since = None if self.window_days is None else (date.today() - timedelta(days=self.window_days)).isoformat()
         self.incidents = await asyncio.to_thread(
             player_no_show_incidents, self.alliance_id, self.fid, self.event_types, since)
+        counts = await asyncio.to_thread(active_counts, self.alliance_id, [self.fid])
+        self.discipline_notes = counts.get(self.fid, 0)
         self.page = min(self.page, self._total_pages() - 1)
         self._build_components()
 
-    def build_embed(self) -> discord.Embed:
-        total_pages = self._total_pages()
+    def _page_items(self) -> list[dict]:
         start = self.page * self.PAGE_SIZE
-        page_items = self.incidents[start:start + self.PAGE_SIZE]
+        return self.incidents[start:start + self.PAGE_SIZE]
 
-        lines = [f"{theme.upperDivider}"]
+    def _picked_incident(self) -> dict | None:
+        return next((inc for inc in self._page_items() if str(inc["session_id"]) == self.picked), None)
+
+    def build_embed(self) -> discord.Embed:
+        lines = [
+            "**Actions**",
+            theme.upperDivider,
+            f"{theme.verifiedIcon} **Excuse** / {theme.deniedIcon} **Un-excuse**",
+            "└ Excuse the picked date, or count it again",
+            f"{theme.warnIcon} **Discipline**",
+            "└ Log a warning or kick for this player",
+            theme.middleDivider,
+        ]
+        page_items = self._page_items()
         if not page_items:
             lines.append(f"{theme.warnIcon} No absences recorded for this player under the current filters.")
-        else:
-            for inc in page_items:
-                icon = theme.verifiedIcon if inc["excused"] else theme.deniedIcon
-                reason_suffix = f" - _{inc['reason']}_" if inc["excused"] and inc["reason"] else ""
-                event_label = _EVENT_LABEL_BY_KEY.get(inc['event_type'], inc['event_type'])
-                lines.append(f"{icon} {event_label} - {inc['event_date']}{reason_suffix}")
-        lines.append(f"{theme.lowerDivider}")
+        for inc in page_items:
+            icon = theme.verifiedIcon if inc["excused"] else theme.deniedIcon
+            reason_suffix = f" - _{inc['reason']}_" if inc["excused"] and inc["reason"] else ""
+            lines.append(f"{icon} {_incident_label(inc, ' - ')}{reason_suffix}")
+        lines.append(theme.lowerDivider)
 
         embed = discord.Embed(
             title=f"{theme.deniedIcon} No-Shows - {_isolate_rtl(self.name)}",
             description="\n".join(lines),
             color=theme.emColor1,
         )
-        embed.set_footer(text=f"ID {self.fid} · Page {self.page + 1}/{total_pages} · "
-                               f"Click an incident to toggle excused")
+        embed.set_footer(text=f"ID {self.fid} · Page {self.page + 1}/{self._total_pages()}")
         return embed
 
     def _build_components(self):
         self.clear_items()
-        start = self.page * self.PAGE_SIZE
-        page_items = self.incidents[start:start + self.PAGE_SIZE]
+        page_items = self._page_items()
+        if page_items:
+            options = [discord.SelectOption(
+                label=_incident_label(inc)[:100], value=str(inc["session_id"]),
+                description=_incident_status(inc)[:100],
+                emoji=theme.verifiedIcon if inc["excused"] else theme.deniedIcon,
+                default=str(inc["session_id"]) == self.picked) for inc in page_items]
+            picker = discord.ui.Select(placeholder="Pick a no-show date...", options=options, row=0)
+            picker.callback = self._on_pick
+            self.add_item(picker)
 
-        for idx, inc in enumerate(page_items):
-            row = idx // 5
-            label = f"{_EVENT_LABEL_BY_KEY.get(inc['event_type'], inc['event_type'])} {inc['event_date']}"[:80]
-            if inc["excused"]:
-                btn = discord.ui.Button(
-                    label=f"Un-excuse: {label}", emoji=theme.verifiedIcon,
-                    style=discord.ButtonStyle.success, row=row)
-            else:
-                btn = discord.ui.Button(
-                    label=f"Excuse: {label}", emoji=theme.deniedIcon,
-                    style=discord.ButtonStyle.secondary, row=row)
-            btn.callback = self._make_toggle_callback(inc["session_id"], inc["excused"])
-            self.add_item(btn)
+        picked = self._picked_incident()
+        if picked and picked["excused"]:
+            excuse_btn = discord.ui.Button(label="Un-excuse", emoji=theme.deniedIcon,
+                                           style=discord.ButtonStyle.secondary, row=1)
+        else:
+            excuse_btn = discord.ui.Button(label="Excuse", emoji=theme.verifiedIcon,
+                                           style=discord.ButtonStyle.success, row=1, disabled=picked is None)
+        excuse_btn.callback = self._on_excuse
+        self.add_item(excuse_btn)
 
-        nav_row = 4
+        discipline_label = f"Discipline ({self.discipline_notes})" if self.discipline_notes else "Discipline"
+        discipline_btn = discord.ui.Button(label=discipline_label, emoji=theme.warnIcon,
+                                           style=discord.ButtonStyle.primary, row=1)
+        discipline_btn.callback = self._on_discipline
+        self.add_item(discipline_btn)
+
         total_pages = self._total_pages()
         if total_pages > 1:
             prev_btn = discord.ui.Button(emoji=theme.prevIcon, style=discord.ButtonStyle.secondary,
-                                         row=nav_row, disabled=self.page == 0)
+                                         row=1, disabled=self.page == 0)
             prev_btn.callback = self._on_prev
             self.add_item(prev_btn)
             next_btn = discord.ui.Button(emoji=theme.nextIcon, style=discord.ButtonStyle.secondary,
-                                         row=nav_row, disabled=self.page >= total_pages - 1)
+                                         row=1, disabled=self.page >= total_pages - 1)
             next_btn.callback = self._on_next
             self.add_item(next_btn)
 
         back_btn = discord.ui.Button(label="Back", emoji=theme.backIcon,
-                                     style=discord.ButtonStyle.secondary, row=nav_row)
+                                     style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._on_back
         self.add_item(back_btn)
 
-    def _make_toggle_callback(self, session_id, currently_excused):
-        async def callback(interaction: discord.Interaction):
-            if currently_excused:
-                await asyncio.to_thread(set_excused, session_id, self.fid, False)
-                self.changed = True
-                await self.refresh(interaction)
-            else:
-                await interaction.response.send_modal(ExcuseReasonModal(self, session_id))
-        return callback
+    def _discipline_prefill(self) -> dict:
+        latest = next((inc for inc in self.incidents if not inc["excused"]), None)
+        if latest is None:
+            return {"reason": "No Show"}
+        return {"reason": "No Show", "event": _incident_label(latest)}
+
+    async def _on_discipline(self, interaction: discord.Interaction):
+        view = DisciplineLogView(self.user_id, self.alliance_id, self.fid, self.name,
+                                 on_back=self.refresh, prefill=self._discipline_prefill())
+        await view.show(interaction)
+
+    async def _on_pick(self, interaction: discord.Interaction):
+        self.picked = interaction.data["values"][0]
+        self._build_components()
+        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
+
+    async def _on_excuse(self, interaction: discord.Interaction):
+        picked = self._picked_incident()
+        if picked is None:
+            await interaction.response.defer()
+        elif picked["excused"]:
+            await asyncio.to_thread(set_excused, picked["session_id"], self.fid, False)
+            self.changed = True
+            await self.refresh(interaction)
+        else:
+            await interaction.response.send_modal(ExcuseReasonModal(self, picked["session_id"]))
 
     async def refresh(self, interaction: discord.Interaction):
         await self._load()

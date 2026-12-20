@@ -86,3 +86,27 @@ def test_export_offers_troop_tier_columns(users):
     view = asyncio.run(build())
     assert view.selected_columns["troops"] is True
     assert any(item.custom_id == "toggle_troops" for item in view.children)
+
+
+def _manage_view(conn):
+    rows = conn.execute("SELECT fid, nickname, furnace_lv, kid, discord_id FROM users ORDER BY fid").fetchall()
+    view = amo.ManageMembersView(rows, 5, "North", SimpleNamespace(level_mapping={}), 7)
+    view.pending_selections = {row[0] for row in rows}
+    return view
+
+
+def test_manage_members_explains_its_buttons(users):
+    text = _manage_view(users).build_embed().description
+    assert text.startswith("**Actions**") and f"{theme.warnIcon} **Discipline**" in text
+
+
+def test_a_full_page_of_busy_members_fits_the_embed_limit(users, monkeypatch):
+    users.executemany(f"INSERT INTO users (fid, nickname, furnace_lv, kid, alliance, power, discord_id, "
+                      f"{', '.join(TROOP_COLUMNS)}) VALUES (?, ?, 30, 1234, '5', 123456789012, ?, 10, 10, 10)",
+                      [(100000000 + i, f"ﺍﻟﻤﺤﺎﺭﺏ_الكبير_{i}", 123456789012345678) for i in range(30)])
+    monkeypatch.setattr(amo.minister_reminders, "stopped_member_fids", lambda fids: {int(f) for f in fids})
+    monkeypatch.setattr(amo.alliance_discipline, "active_counts", lambda alliance, fids: {int(f): 12 for f in fids})
+    view = _manage_view(users)
+    view.filter_name = "_"
+    text = view.build_embed().description
+    assert len(text) <= amo.EMBED_DESCRIPTION_LIMIT and text.count("active discipline notes") == view.PAGE_SIZE

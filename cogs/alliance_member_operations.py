@@ -16,7 +16,7 @@ import io
 import re
 from contextlib import closing
 from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout, plural
+from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout, plural, count_text
 from .process_queue import MEMBER_ADD, PreemptedException
 from .bot_level_mapping import LEVEL_MAPPING, parse_furnace_level
 from .alliance import resolve_alliance_kid, state_lock_reason, STATE_CHECK_UNAVAILABLE
@@ -26,6 +26,7 @@ from .alliance_member_edit import (
     edit_result_embed, enqueue_catchups, is_placeholder_name, parse_edit_line,
     parse_power,
 )
+from . import alliance_discipline
 from . import alliance_power_changes
 from . import discord_link
 from . import minister_reminders
@@ -444,6 +445,8 @@ def _troops_rank(member):
     return -_highest_tier(member), -sum(member.get(column) or 0 for column in TROOP_COLUMNS)
 
 
+EMBED_DESCRIPTION_LIMIT = 4096
+SELECTION_PREVIEW_LIMIT = 10
 TROOPS_KEY = f"{' / '.join(troop.title() for troop in TROOPS)} tier, from Player Sync"
 
 
@@ -516,6 +519,19 @@ class MemberFilterModal(discord.ui.Modal):
             embed=self.parent_view.build_embed(),
             view=self.parent_view,
         )
+
+
+def selected_members_text(members, selected) -> str:
+    picked = [(fid, name) for fid, name, _ in members if int(fid) in selected]
+    lines = [f"• {name or '(no name)'} (`{fid}`)" for fid, name in picked[:SELECTION_PREVIEW_LIMIT]]
+    if len(picked) > SELECTION_PREVIEW_LIMIT:
+        lines.append(f"... and {len(picked) - SELECTION_PREVIEW_LIMIT} more")
+    return "\n".join(lines)
+
+
+def selection_summary(members, selected) -> str:
+    return (f"**{theme.pinIcon} Selected: {count_text(len(selected), 'member')}**\n"
+            f"{selected_members_text(members, selected)}")
 
 
 class MemberListView(discord.ui.View):
@@ -678,7 +694,7 @@ class MemberListView(discord.ui.View):
             max_label = avg_label = "-"
 
         header = [
-            f"{theme.upperDivider}",
+            *self._intro_lines(),
             (f"{theme.chartIcon} **Total:** `{all_count}`  ·  "
              f"**Highest:** `{max_label}`  ·  **Avg:** `{avg_label}`"),
             f"{theme.listIcon} **Sort:** `{self.SORTS[self.sort_idx][0]}`",
@@ -720,6 +736,7 @@ class MemberListView(discord.ui.View):
             body = f"\n{theme.deniedIcon} No members match the current filter."
         else:
             off_fids = minister_reminders.stopped_member_fids(m["fid"] for m in page_items)
+            discipline = self._discipline_counts(page_items)
             rows = []
             for offset, m in enumerate(page_items, start=start + 1):
                 level = self.cog.level_mapping.get(m['furnace_lv'], str(m['furnace_lv']))
@@ -741,6 +758,8 @@ class MemberListView(discord.ui.View):
                     row_lines.append(f"     {theme.linkIcon} <@{int(m['discord_id'])}>")
                 if int(m["fid"]) in off_fids:
                     row_lines.append(f"     {theme.muteIcon} {minister_reminders.MEMBER_OFF}")
+                if notes := discipline.get(int(m["fid"])):
+                    row_lines.append(f"     {theme.warnIcon} {count_text(notes, 'active discipline note')}")
                 rows.append("\n".join(row_lines))
             body = "\n".join(rows)
 
@@ -751,6 +770,14 @@ class MemberListView(discord.ui.View):
         )
         embed.set_footer(text=f"Page {self.current_page + 1}/{total_pages}")
         return embed
+
+    def _intro_lines(self) -> list[str]:
+        return [theme.upperDivider]
+
+    def _discipline_counts(self, page_items) -> dict:
+        if not self.CAN_EDIT:
+            return {}
+        return alliance_discipline.active_counts(self.alliance_id, (m["fid"] for m in page_items))
 
     async def _rerender(self, interaction: discord.Interaction):
         self._build_components()
@@ -1010,6 +1037,7 @@ class ManageMembersView(MemberListView):
     """
 
     CAN_EDIT = True
+    PAGE_SIZE = 15  # the Actions block plus 20 fully synced rows passes Discord's 4,096-character embed limit
 
     def __init__(self, members, alliance_id, alliance_name, cog, author_id,
                  alliances=None):
@@ -1033,13 +1061,35 @@ class ManageMembersView(MemberListView):
     def update_action_buttons(self):
         """IDMultiSelectModal compatibility — covered by _build_components."""
 
+    def _intro_lines(self) -> list[str]:
+        return [
+            "**Actions**",
+            theme.upperDivider,
+            f"{theme.searchIcon} **Filter** / {theme.searchIcon} **Select IDs**",
+            "└ Narrow the list, or pick members by ID",
+            f"{theme.addIcon} **Add Members** / {theme.minusIcon} **Remove**",
+            "└ Add players by ID, or remove the picked members",
+            f"{theme.transferIcon} **Transfer**",
+            "└ Move the picked members to another alliance",
+            f"{theme.editListIcon} **Edit** / {theme.linkIcon} **Discord**",
+            "└ Change one member's details or Discord",
+            f"{theme.warnIcon} **Discipline**",
+            "└ Warnings and kicks noted for one member",
+            f"{theme.editListIcon} **Bulk Edit** / {theme.importIcon} **Import** / {theme.exportIcon} **Export**",
+            "└ Edit many members, or load and save a CSV file",
+            theme.middleDivider,
+        ]
+
     def build_embed(self) -> discord.Embed:
         embed = super().build_embed()
         if self.pending_selections:
             embed.description = (
                 f"{embed.description}\n\n"
-                f"**{theme.pinIcon} Selected: {len(self.pending_selections)} member(s)**"
+                f"{selection_summary(self.members, self.pending_selections)}"
             )
+        if len(embed.description) > EMBED_DESCRIPTION_LIMIT:
+            embed.description = embed.description.replace(
+                "\n".join(self._intro_lines()), theme.upperDivider, 1)
         return embed
 
     def _build_components(self):
@@ -1103,18 +1153,10 @@ class ManageMembersView(MemberListView):
         next_btn.callback = self._on_next
         self.add_item(next_btn)
 
-        # Row 2: filter / [clear filter] / add / select IDs
-        filter_btn = discord.ui.Button(
-            label="Filter", emoji=theme.searchIcon,
-            style=discord.ButtonStyle.primary, row=2,
-        )
-        filter_btn.callback = self._on_filter
-        self.add_item(filter_btn)
-
         if self._has_filter():
             clear_btn = discord.ui.Button(
                 label="Clear Filter", emoji=theme.deniedIcon,
-                style=discord.ButtonStyle.secondary, row=2,
+                style=discord.ButtonStyle.secondary, row=1,
             )
             clear_btn.callback = self._on_clear
             self.add_item(clear_btn)
@@ -1125,17 +1167,18 @@ class ManageMembersView(MemberListView):
                 label=f"Unnamed ({unnamed_count})", emoji=theme.warnIcon,
                 style=discord.ButtonStyle.success if self.filter_unnamed
                 else discord.ButtonStyle.secondary,
-                row=2,
+                row=1,
             )
             unnamed_btn.callback = self._on_toggle_unnamed
             self.add_item(unnamed_btn)
 
-        add_btn = discord.ui.Button(
-            label="Add Members", emoji=theme.addIcon,
-            style=discord.ButtonStyle.success, row=2,
+        # Row 2: find, add and remove members
+        filter_btn = discord.ui.Button(
+            label="Filter", emoji=theme.searchIcon,
+            style=discord.ButtonStyle.primary, row=2,
         )
-        add_btn.callback = self._on_add_members
-        self.add_item(add_btn)
+        filter_btn.callback = self._on_filter
+        self.add_item(filter_btn)
 
         select_ids_btn = discord.ui.Button(
             label="Select IDs", emoji=theme.searchIcon,
@@ -1144,18 +1187,25 @@ class ManageMembersView(MemberListView):
         select_ids_btn.callback = self._on_select_ids
         self.add_item(select_ids_btn)
 
-        # Row 3: action buttons (gated on selection)
-        has_selection = bool(self.pending_selections)
+        add_btn = discord.ui.Button(
+            label="Add Members", emoji=theme.addIcon,
+            style=discord.ButtonStyle.success, row=2,
+        )
+        add_btn.callback = self._on_add_members
+        self.add_item(add_btn)
 
+        has_selection = bool(self.pending_selections)
         remove_btn = discord.ui.Button(
             label=f"Remove ({len(self.pending_selections)})" if has_selection else "Remove",
             emoji=theme.minusIcon,
             style=discord.ButtonStyle.danger,
             disabled=not has_selection,
-            row=3,
+            row=2,
         )
         remove_btn.callback = self._on_remove_selected
         self.add_item(remove_btn)
+
+        # Row 3: act on the picked members
 
         # Need 2+ alliances to transfer
         can_transfer = has_selection and len(self.alliances) >= 2
@@ -1190,14 +1240,24 @@ class ManageMembersView(MemberListView):
             discord_btn.callback = self._on_discord_link
             self.add_item(discord_btn)
 
+            discipline_btn = discord.ui.Button(
+                label="Discipline",
+                emoji=theme.warnIcon,
+                style=discord.ButtonStyle.primary,
+                disabled=len(self.pending_selections) != 1,
+                row=3,
+            )
+            discipline_btn.callback = self._on_discipline
+            self.add_item(discipline_btn)
+
+        # Row 4: bulk changes, file transfer + back to alliance hub
         bulk_btn = discord.ui.Button(
             label="Bulk Edit", emoji=theme.editListIcon,
-            style=discord.ButtonStyle.primary, row=3,
+            style=discord.ButtonStyle.primary, row=4,
         )
         bulk_btn.callback = self._on_bulk_edit
         self.add_item(bulk_btn)
 
-        # Row 4: file transfer + back to alliance hub
         import_btn = discord.ui.Button(
             label="Import", emoji=theme.importIcon,
             style=discord.ButtonStyle.success, row=4,
@@ -1231,7 +1291,8 @@ class ManageMembersView(MemberListView):
             self.pending_selections.add(int(value))
         await self._rerender(interaction)
 
-    async def _on_discord_link(self, interaction: discord.Interaction):
+    async def _single_editable_member(self, interaction: discord.Interaction, purpose: str):
+        """The one selected member, or None after telling the user why not."""
         guild_id = getattr(interaction, "guild_id", None)
         if (interaction.user.id != self.author_id or not self.CAN_EDIT
                 or not await asyncio.to_thread(
@@ -1240,13 +1301,13 @@ class ManageMembersView(MemberListView):
                 f"{theme.deniedIcon} You don't have permission to edit members.",
                 ephemeral=True,
             )
-            return
+            return None
         if len(self.pending_selections) != 1:
             await interaction.response.send_message(
-                f"{theme.deniedIcon} Select one member to link a Discord user.",
+                f"{theme.deniedIcon} Select one member to {purpose}.",
                 ephemeral=True,
             )
-            return
+            return None
         fid = next(iter(self.pending_selections))
         member = next((m for m in self.all_members if m['fid'] == fid), None)
         if member is None:
@@ -1254,11 +1315,33 @@ class ManageMembersView(MemberListView):
                 f"{theme.deniedIcon} That member is no longer in this alliance.",
                 ephemeral=True,
             )
+        return member
+
+    async def _on_discord_link(self, interaction: discord.Interaction):
+        member = await self._single_editable_member(interaction, "link a Discord user")
+        if member is None:
             return
         view = MemberDiscordLinkView(self, member)
         await interaction.response.send_message(
             embed=view.build_embed(), view=view, ephemeral=True,
         )
+
+    async def _on_discipline(self, interaction: discord.Interaction):
+        member = await self._single_editable_member(interaction, "open its Discipline Log")
+        if member is None:
+            return
+        view = alliance_discipline.DisciplineLogView(
+            interaction.user.id, self.alliance_id, member['fid'], member['nickname'] or "Unnamed",
+            on_change=self._refresh_message)
+        await view.show(interaction, ephemeral=True)
+
+    async def _refresh_message(self):
+        self._build_components()
+        if self.message is not None:
+            try:
+                await self.message.edit(embed=self.build_embed(), view=self)
+            except discord.HTTPException as e:
+                logger.warning(f"Member list: could not refresh after a discipline change: {e}")
 
     async def _on_add_members(self, interaction: discord.Interaction):
         await interaction.response.send_modal(AddMemberModal(self.alliance_id))
@@ -1385,8 +1468,9 @@ class ManageMembersView(MemberListView):
             embed=discord.Embed(
                 title=f"{theme.warnIcon} Confirm Removal",
                 description=(
-                    f"Remove **{len(self.pending_selections)}** member(s) "
-                    f"from **{self.alliance_name}**?\n\n"
+                    f"Remove **{count_text(len(self.pending_selections), 'member')}** "
+                    f"from **{self.alliance_name}**?\n"
+                    f"{selected_members_text(self.members, self.pending_selections)}\n\n"
                     f"This is permanent and cannot be undone."
                 ),
                 color=theme.emColor2,
@@ -1517,8 +1601,10 @@ class ManageMembersView(MemberListView):
             embed=discord.Embed(
                 title=f"{theme.pinIcon} Target Alliance",
                 description=(
-                    f"Transferring **{len(self.pending_selections)}** member(s) "
-                    f"out of **{self.alliance_name}**.\n\nPick a target alliance below."
+                    f"Transferring **{count_text(len(self.pending_selections), 'member')}** "
+                    f"out of **{self.alliance_name}**:\n"
+                    f"{selected_members_text(self.members, self.pending_selections)}\n\n"
+                    f"Pick a target alliance below."
                 ),
                 color=theme.emColor1,
             ),
@@ -3913,7 +3999,7 @@ class MemberSelectView(discord.ui.View):
 
         selection_text = ""
         if self.pending_selections:
-            selection_text = f"\n\n**{theme.pinIcon} Selected: {len(self.pending_selections)} member(s)**"
+            selection_text = f"\n\n{selection_summary(self.members, self.pending_selections)}"
 
         return discord.Embed(
             title=f"{theme.membersIcon} {self.source_alliance_name} - Member Selection",
