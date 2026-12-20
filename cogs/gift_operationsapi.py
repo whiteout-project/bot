@@ -19,6 +19,8 @@ logger = logging.getLogger('gift')
 
 # The API refuses a delete when its own check says the code is still valid
 REFUSED_DELETE_RETRY_SECONDS = 6 * 60 * 60
+# A push the API couldn't check (busy, rate limited) waits this long before the next try
+FAILED_PUSH_RETRY_SECONDS = 60 * 60
 
 class GiftCodeAPI:
     def __init__(self, bot):
@@ -39,6 +41,7 @@ class GiftCodeAPI:
         self.max_backoff_time = 300
         self.current_backoff = self.error_backoff_time
         self.refused_deletes = {}
+        self.failed_pushes = {}
 
         if hasattr(bot, 'conn'):
             self.conn = bot.conn
@@ -158,9 +161,9 @@ class GiftCodeAPI:
             backoff = self.current_backoff * random.uniform(0.75, 1.25)
             self.current_backoff = min(self.current_backoff * 2, self.max_backoff_time)
             return backoff
-        elif response.status == 400 and "previously marked invalid" in response_text:
-            # Expected behavior for expired/invalid codes - log at debug level
-            self.logger.info(f"Code already marked invalid on API: {response_text[:100]}")
+        elif response.status == 400:
+            # Expected answer for an expired or invalid code
+            self.logger.info(f"Code marked invalid on API: {response_text[:100]}")
             return 0  # No backoff needed for expected invalid codes
         else: # Other errors - standard backoff
             self.logger.error(f"API error: {response.status}, {response_text[:200]}")
@@ -438,7 +441,7 @@ class GiftCodeAPI:
                             codes_to_push = []
                             for db_code, (db_date, db_status) in db_codes.items(): # Push our valid codes to the API if they're not already there
                                 if db_status != 'invalid' and db_status != 'pending':
-                                    if db_code not in api_code_set:
+                                    if db_code not in api_code_set and not self.push_recently_failed(db_code):
                                         codes_to_push.append((db_code, db_date))
                             
                             if codes_to_push:
@@ -446,46 +449,7 @@ class GiftCodeAPI:
                                 
                                 for db_code, db_date in codes_to_push:
                                     try:
-                                        exists_in_api = await self.check_giftcode(db_code)
-                                        if exists_in_api:
-                                            self.logger.info(f"Code {db_code} already exists in API (verified via check)")
-                                            continue
-
-                                        date_obj = datetime.strptime(db_date, "%Y-%m-%d")
-                                        formatted_date = date_obj.strftime("%d.%m.%Y")
-                                        
-                                        data = {
-                                            'code': db_code,
-                                            'date': formatted_date
-                                        }
-                                        
-                                        await self._wait_for_rate_limit()
-                                        
-                                        async with session.post(self.api_url, json=data, headers=headers) as post_response:
-                                            if post_response.status == 409:
-                                                self.logger.info(f"Code {db_code} already exists in API")
-                                            elif post_response.status == 200:
-                                                self.logger.info(f"Successfully pushed code {db_code} to API")
-                                            else:
-                                                response_text = await post_response.text()
-
-                                                # Check if this is an expected "previously marked invalid" response
-                                                if post_response.status == 400 and "previously marked invalid" in response_text:
-                                                    self.logger.info(f"Code {db_code} already expired/invalid on API - updating local status")
-                                                    self.cursor.execute("UPDATE gift_codes SET validation_status = 'invalid' WHERE giftcode = ?", (db_code,))
-                                                    await self._safe_commit(self.conn, "mark code invalid")
-                                                elif "invalid" in response_text.lower():
-                                                    # Other invalid code responses
-                                                    self.logger.info(f"Code {db_code} rejected as invalid by API - updating local status")
-                                                    self.cursor.execute("UPDATE gift_codes SET validation_status = 'invalid' WHERE giftcode = ?", (db_code,))
-                                                    await self._safe_commit(self.conn, "mark code invalid")
-                                                else:
-                                                    # Unexpected error - log as warning
-                                                    self.logger.warning(f"Failed to push code {db_code}: {post_response.status}, {response_text[:200]}")
-
-                                                backoff_time = await self._handle_api_error(post_response, response_text)
-                                                if backoff_time > 0:
-                                                    await asyncio.sleep(backoff_time)
+                                        await self._push_code(session, headers, db_code, db_date)
                                     except Exception as e:
                                         self.logger.exception(f"Error pushing code {db_code} to API: {e}")
                                         await asyncio.sleep(self.error_backoff_time)
@@ -506,6 +470,44 @@ class GiftCodeAPI:
             self.logger.exception(f"Unexpected error in sync_with_api: {e}")
             return False
             
+    async def _push_code(self, session, headers, db_code, db_date):
+        """Push one of our validated codes to the API."""
+        exists_in_api = await self.check_giftcode(db_code)
+        if exists_in_api:
+            self.logger.info(f"Code {db_code} already exists in API (verified via check)")
+            return
+
+        date_obj = datetime.strptime(db_date, "%Y-%m-%d")
+        data = {'code': db_code, 'date': date_obj.strftime("%d.%m.%Y")}
+
+        await self._wait_for_rate_limit()
+
+        async with session.post(self.api_url, json=data, headers=headers) as post_response:
+            if post_response.status == 409:
+                self.logger.info(f"Code {db_code} already exists in API")
+            elif post_response.status == 200:
+                self.logger.info(f"Successfully pushed code {db_code} to API")
+            else:
+                response_text = await post_response.text()
+                if post_response.status == 400:
+                    # 400 is the API's answer for a code it holds invalid
+                    self.logger.info(f"Code {db_code} rejected as invalid by API - updating local status: {response_text[:200]}")
+                    self.cursor.execute("UPDATE gift_codes SET validation_status = 'invalid' WHERE giftcode = ?", (db_code,))
+                    await self._safe_commit(self.conn, "mark code invalid")
+                else:
+                    # The API couldn't check it (busy, rate limited, down): don't push it again every sync
+                    self.failed_pushes[db_code] = time.monotonic()
+                    self.logger.warning(f"Failed to push code {db_code}: {post_response.status}, {response_text[:200]}. "
+                                        f"Next try in {FAILED_PUSH_RETRY_SECONDS // 60} minutes")
+
+                backoff_time = await self._handle_api_error(post_response, response_text)
+                if backoff_time > 0:
+                    await asyncio.sleep(backoff_time)
+
+    def push_recently_failed(self, giftcode: str) -> bool:
+        failed_at = self.failed_pushes.get(giftcode)
+        return failed_at is not None and time.monotonic() - failed_at < FAILED_PUSH_RETRY_SECONDS
+
     async def add_giftcode(self, giftcode: str) -> bool:
         """Add a gift code to the API."""
         try: # Check if code already exists in our database
@@ -561,7 +563,7 @@ class GiftCodeAPI:
                             return True
                         else:
                             self.logger.warning(f"Failed to add code {giftcode} to API: {response.status}, {response_text[:200]}")
-                            if "invalid" in response_text.lower(): # Code was rejected as invalid by API, mark it as invalid locally
+                            if response.status == 400: # 400 is the API's answer for a code it holds invalid
                                 self.logger.warning(f"Code {giftcode} marked invalid by API")
                                 self.cursor.execute("UPDATE gift_codes SET validation_status = 'invalid' WHERE giftcode = ?", (giftcode,))
                                 await self._safe_commit(self.conn, "mark code invalid")
