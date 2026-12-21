@@ -253,3 +253,43 @@ def test_preempt_without_the_api_keeps_the_immediate_removal(monkeypatch):
     monkeypatch.setattr(sync, "api_available_async", api_off)
     _drive(monkeypatch, None, claim=claim, queue=queue, members=2)
     assert applied == [[("5", 1, "member")]]
+
+
+# --- error breakdown in the final embed ---
+
+def _failed(count, first=1):
+    return [(f"Player{n}", n) for n in range(first, first + count)]
+
+
+def test_breakdown_names_the_members_of_a_short_group():
+    text = gr.error_breakdown({"STATE_MISMATCH": [("Snow_Fox_", 111)], "TOO_SMALL_SPEND_MORE": _failed(2)}, 4000)
+    lines = text.splitlines()
+    assert lines[3].endswith("**1** members are hiding out in the wrong state.")
+    assert "Snow\\_Fox\\_" in lines[4] and "(`111`)" in lines[4]
+    assert "Player1" in lines[1] and "Player2" in lines[2]
+
+
+def test_breakdown_shows_only_the_count_for_a_long_group():
+    text = gr.error_breakdown({"STATE_MISMATCH": _failed(1, 500),
+                               "TOO_SMALL_SPEND_MORE": _failed(gr.BREAKDOWN_NAMES_MAX + 1)}, 4000)
+    assert f"**{gr.BREAKDOWN_NAMES_MAX + 1}**" in text and "Player1\u2069" not in text
+    assert "Player500" in text
+
+
+def test_breakdown_drops_names_that_do_not_fit():
+    text = gr.error_breakdown({"STATE_MISMATCH": _failed(5)}, 80)
+    assert "**5**" in text and "Player" not in text
+
+
+def test_failed_members_reach_the_final_embed(monkeypatch):
+    shown = {}
+
+    async def keep_embed(cog, channel, embed, process):
+        async def edit(embed):
+            shown["text"] = embed.description
+        return types.SimpleNamespace(edit=edit)
+
+    monkeypatch.setattr(gr, "_resume_or_post_progress", keep_embed)
+    _drive(monkeypatch, "STATE_MISMATCH", members=2)
+    assert "**2** members are hiding out in the wrong state." in shown["text"]
+    assert "(`1`)" in shown["text"] and "(`2`)" in shown["text"]

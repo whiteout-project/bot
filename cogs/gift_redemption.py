@@ -1424,6 +1424,9 @@ _LRI = chr(0x2066)
 _PDI = chr(0x2069)
 _LRM = chr(0x200E)  # strong LTR mark; left-aligns a line that contains RTL text
 
+BREAKDOWN_NAMES_MAX = 10  # a longer group in the error breakdown shows only its count
+EMBED_TEXT_MAX = 4096
+
 
 def _iso(text) -> str:
     return f"{_LRI}{text}{_PDI}"
@@ -1854,16 +1857,37 @@ async def finish_removals(cog, api_checks, removals, *, confirm):
         await apply_removals(cog, removals, api_confirmed=all(fid in confirmed for _, fid, _ in removals))
 
 
-def state_mismatch_note(api_on):
-    """The redemption summary's line for members whose state was rejected; `{count}` is filled in later."""
-    fix = "Alliance Management -> Member States -> Members to Fix"
-    if api_on:
-        return (f"{theme.globeIcon} **" + "{count}" + "** members are no longer in the state on file. "
-                f"Members your API finds in a new state are updated, and anyone still in this alliance "
-                f"gets the code shortly. "
-                f"Fix the rest under {fix}.")
-    return (f"{theme.globeIcon} **" + "{count}" + "** members are no longer in the state on file. "
-            f"Fix them under {fix} and they redeem again.")
+def _error_line(status, count):
+    descriptions = {
+        "TOO_POOR_SPEND_MORE": f"{theme.warnIcon} **{count}** members failed to spend enough to reach VIP12.",
+        "TOO_SMALL_SPEND_MORE": f"{theme.warnIcon} **{count}** members failed due to insufficient furnace level.",
+        "TIMEOUT_RETRY": f"{theme.timeIcon} **{count}** members were staring into the void, until the void finally timed out on them.",
+        "LOGIN_EXPIRED_MID_PROCESS": f"{theme.lockIcon} **{count}** members login failed mid-process. How'd that even happen?",
+        "ROLE_NOT_EXIST": f"{theme.membersIcon} **{count}** members no longer exist in the game. Ghosts don't redeem codes. Remove them from the alliance!",
+        "NO_STATE": f"{theme.globeIcon} **{count}** members have no state on file. Point them at their state so the codes can redeem themselves!",
+        "STATE_MISMATCH": f"{theme.globeIcon} **{count}** members are hiding out in the wrong state.",
+        "SIGN_ERROR": f"{theme.lockIcon} **{count}** members failed due to a signature error. Something went wrong.",
+        "ERROR": f"{theme.deniedIcon} **{count}** members failed due to a general error. Might want to check the logs.",
+        "UNKNOWN_API_RESPONSE": f"{theme.infoIcon} **{count}** members failed with an unknown API response. Say what?",
+        "CONNECTION_ERROR": f"{theme.globeIcon} **{count}** members failed due to bot connection issues. Did the admin trip over the cable again?",
+        "DB_UNAVAILABLE": f"{theme.warnIcon} **{count}** members couldn't be checked because the bot couldn't open its database. This is a limit on this computer, not a missing state. Restart the bot and re-run; if it keeps happening, raise the host's open-file limit (macOS: ulimit -n 4096)."
+    }
+    return descriptions.get(status, f"❗ **{count}** members failed with status: {status}")
+
+
+def error_breakdown(failed_by_status, room):
+    """The final embed's failure lines, naming the members of a short group while the text fits in `room`."""
+    groups = [(_error_line(status, len(members)), members) for status, members in
+              sorted(failed_by_status.items(), key=lambda item: len(item[1]), reverse=True)]
+    room -= sum(len(line) + 1 for line, _ in groups)
+    text = ""
+    for line, members in groups:
+        text += line + "\n"
+        names = "".join(f"{_LRM}• {_iso(discord.utils.escape_markdown(nick))} (`{fid}`)\n" for nick, fid in members)
+        if len(members) <= BREAKDOWN_NAMES_MAX and len(names) <= room:
+            text += names
+            room -= len(names)
+    return text
 
 
 def _roster_size(alliance_id):
@@ -2618,9 +2642,6 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
     cog.logger.info(f"\nGiftOps: Starting use_giftcode_for_alliance for Alliance {alliance_id}, Code {giftcode}")
 
     try:
-        # Initialize error tracking for summary
-        error_summary = {}
-
         # Initial Setup (Get channel, alliance name)
         cog.alliance_cursor.execute("SELECT redemption_channel_id FROM alliancesettings WHERE alliance_id = ?", (alliance_id,))
         channel_result = cog.alliance_cursor.fetchone()
@@ -2711,6 +2732,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
         successful_users = []
         already_used_users = []
         failed_users_dict = {}
+        failed_by_status = {}
 
         retry_queue = []
         active_members_to_process = []
@@ -2736,9 +2758,6 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
                 active_members_to_process.append((fid, nickname, 0))
         cog.logger.info(f"GiftOps: Pre-processed {len(cached_member_statuses)} members from cache. {len(active_members_to_process)} remaining.")
 
-        from . import alliance_api_sync
-        mismatch_note = state_mismatch_note(await alliance_api_sync.api_available_async())
-
         # Progress Embed
         embed = discord.Embed(title=f"{theme.giftIcon} Gift Code Redemption: {giftcode}", color=theme.emColor1)
         def update_embed_description(include_errors=False):
@@ -2754,34 +2773,9 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
                 f"{theme.lowerDivider}\n"
             )
 
-            if include_errors and failed_count > 0:
-                non_success_errors = {k: v for k, v in error_summary.items() if k != "SUCCESS"}
-                if non_success_errors:
-                    # Define user-friendly messages for each error type
-                    error_descriptions = {
-                        "TOO_POOR_SPEND_MORE": f"{theme.warnIcon} **" + "{count}" + "** members failed to spend enough to reach VIP12.",
-                        "TOO_SMALL_SPEND_MORE": f"{theme.warnIcon} **" + "{count}" + "** members failed due to insufficient furnace level.",
-                        "TIMEOUT_RETRY": f"{theme.timeIcon} **" + "{count}" + "** members were staring into the void, until the void finally timed out on them.",
-                        "LOGIN_EXPIRED_MID_PROCESS": f"{theme.lockIcon} **" + "{count}" + "** members login failed mid-process. How'd that even happen?",
-                        "ROLE_NOT_EXIST": f"{theme.membersIcon} **" + "{count}" + "** members no longer exist in the game. Ghosts don't redeem codes. Remove them from the alliance!",
-                        "NO_STATE": f"{theme.globeIcon} **" + "{count}" + "** members have no state on file. Point them at their state so the codes can redeem themselves!",
-                        "STATE_MISMATCH": mismatch_note,
-                        "SIGN_ERROR": f"{theme.lockIcon} **" + "{count}" + "** members failed due to a signature error. Something went wrong.",
-                        "ERROR": f"{theme.deniedIcon} **" + "{count}" + "** members failed due to a general error. Might want to check the logs.",
-                        "UNKNOWN_API_RESPONSE": f"{theme.infoIcon} **" + "{count}" + "** members failed with an unknown API response. Say what?",
-                        "CONNECTION_ERROR": f"{theme.globeIcon} **" + "{count}" + "** members failed due to bot connection issues. Did the admin trip over the cable again?",
-                        "DB_UNAVAILABLE": f"{theme.warnIcon} **" + "{count}" + "** members couldn't be checked because the bot couldn't open its database. This is a limit on this computer, not a missing state. Restart the bot and re-run; if it keeps happening, raise the host's open-file limit (macOS: ulimit -n 4096)."
-                    }
-
-                    base_description += "\n**Error Breakdown:**\n"
-
-                    # Build message for each error type
-                    for error_type, count in sorted(non_success_errors.items(), key=lambda x: x[1], reverse=True):
-                        if error_type in error_descriptions:
-                            base_description += error_descriptions[error_type].format(count=count) + "\n"
-                        else:
-                            # Handle any unexpected error types
-                            base_description += f"❗ **{count}** members failed with status: {error_type}\n"
+            if include_errors and failed_by_status:
+                base_description += "\n**Error Breakdown:**\n"
+                base_description += error_breakdown(failed_by_status, EMBED_TEXT_MAX - len(base_description))
 
             return base_description
         embed.description = update_embed_description()
@@ -2946,12 +2940,10 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
                 add_to_failed = True
                 mark_processed = True
                 fail_reason = "Account no longer exists"
-                error_summary["ROLE_NOT_EXIST"] = error_summary.get("ROLE_NOT_EXIST", 0) + 1
             elif response_status in ["LOGIN_EXPIRED_MID_PROCESS", "ERROR", "UNKNOWN_API_RESPONSE"]:
                 add_to_failed = True
                 mark_processed = True
                 fail_reason = f"Processing Error ({response_status})"
-                error_summary[response_status] = error_summary.get(response_status, 0) + 1
             elif response_status == "TIMEOUT_RETRY":
                 if current_cycle_count + 1 < MAX_RETRY_CYCLES:
                     queue_for_retry = True
@@ -2961,7 +2953,6 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
                     add_to_failed = True
                     mark_processed = True
                     fail_reason = f"API rate limited after {MAX_RETRY_CYCLES} attempts"
-                    error_summary["TIMEOUT_RETRY"] = error_summary.get("TIMEOUT_RETRY", 0) + 1
             elif response_status == "CONNECTION_ERROR":
                 if current_cycle_count + 1 < MAX_RETRY_CYCLES:
                     queue_for_retry = True
@@ -2971,37 +2962,30 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
                     add_to_failed = True
                     mark_processed = True
                     fail_reason = f"Couldn't reach the WOS API after {MAX_RETRY_CYCLES} attempts"
-                    error_summary["CONNECTION_ERROR"] = error_summary.get("CONNECTION_ERROR", 0) + 1
             elif response_status == "TOO_POOR_SPEND_MORE":
                 add_to_failed = True
                 mark_processed = True
                 fail_reason = "VIP level too low"
-                error_summary["TOO_POOR_SPEND_MORE"] = error_summary.get("TOO_POOR_SPEND_MORE", 0) + 1
             elif response_status == "TOO_SMALL_SPEND_MORE":
                 add_to_failed = True
                 mark_processed = True
                 fail_reason = "Furnace level too low"
-                error_summary["TOO_SMALL_SPEND_MORE"] = error_summary.get("TOO_SMALL_SPEND_MORE", 0) + 1
             elif response_status == "STATE_MISMATCH":
                 add_to_failed = True
                 mark_processed = True
                 fail_reason = "Wrong state on file"
-                error_summary["STATE_MISMATCH"] = error_summary.get("STATE_MISMATCH", 0) + 1
             elif response_status == "NO_STATE":
                 add_to_failed = True
                 mark_processed = True
                 fail_reason = "No state on file"
-                error_summary["NO_STATE"] = error_summary.get("NO_STATE", 0) + 1
             elif response_status == "DB_UNAVAILABLE":
                 add_to_failed = True
                 mark_processed = True
                 fail_reason = "Bot couldn't read its database"
-                error_summary["DB_UNAVAILABLE"] = error_summary.get("DB_UNAVAILABLE", 0) + 1
             else:
                 add_to_failed = True
                 mark_processed = True
                 fail_reason = f"Unhandled status: {response_status}"
-                error_summary[response_status] = error_summary.get(response_status, 0) + 1
 
             # Update State Based on Outcome
             if mark_processed:
@@ -3009,6 +2993,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
                 if add_to_failed:
                     failed_count += 1
                     failed_users_dict[fid] = (nickname, fail_reason, current_cycle_count + 1)
+                    failed_by_status.setdefault(response_status, []).append((nickname, fid))
                     # Persist the failure so Redeem History has the full picture.
                     batch_results.append((fid, giftcode, response_status))
 

@@ -257,11 +257,6 @@ def test_a_member_is_checked_once_per_run(mismatch):
     assert checks == [(1, 100)]
 
 
-def test_mismatch_note_points_to_the_api_when_it_is_set_up():
-    assert "API" in gr.state_mismatch_note(True) and "Members to Fix" in gr.state_mismatch_note(True)
-    assert "API" not in gr.state_mismatch_note(False)
-
-
 def _three_of_ten_transfer(state):
     """Members 1-3 of a ten-member alliance rejected by the game, then confirmed elsewhere by the API."""
     with sqlite3.connect("db/users.sqlite") as c:
