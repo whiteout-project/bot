@@ -8,8 +8,9 @@ import sqlite3
 import asyncio
 import logging
 from contextlib import closing
-from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout
+from . import ui_v2
+from .alliance_menu import may_manage
+from .pimp_my_bot import count_text, theme
 
 logger = logging.getLogger('alliance')
 
@@ -74,6 +75,45 @@ def rename_alliance(alliance_id: int, name: str) -> None:
         conn.commit()
 
 
+def create_alliance(name: str, server_id: int, kid: int | None) -> int:
+    with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as conn, conn:
+        alliance_id = conn.execute(
+            "INSERT INTO alliance_list (name, discord_server_id, kid, state_locked) VALUES (?, ?, ?, 0)",
+            (name, server_id, kid)).lastrowid
+        conn.execute("INSERT INTO alliancesettings (alliance_id, channel_id, interval) VALUES (?, NULL, 0)",
+                     (alliance_id,))
+    with closing(sqlite3.connect('db/giftcode.sqlite', timeout=30.0)) as conn, conn:
+        conn.execute("INSERT INTO giftcodecontrol (alliance_id, status) VALUES (?, 1)", (alliance_id,))
+    return alliance_id
+
+
+def set_home_state(alliance_id: int, kid: int | None) -> None:
+    with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as conn, conn:
+        if kid is None:  # a lock can't point at nothing
+            conn.execute("UPDATE alliance_list SET kid = NULL, state_locked = 0 WHERE alliance_id = ?", (alliance_id,))
+        else:
+            conn.execute("UPDATE alliance_list SET kid = ?, multistate = 0 WHERE alliance_id = ?", (kid, alliance_id))
+
+
+def delete_alliance_data(alliance_id: int) -> tuple[int, list]:
+    """(members deleted, its ID channels with their info messages). The alliance goes last: when a step fails,
+    it still exists and its members aren't left without one."""
+    def delete(database: str, *tables) -> int:
+        with closing(sqlite3.connect(f'db/{database}.sqlite', timeout=30.0)) as conn, conn:
+            return [conn.execute(f"DELETE FROM {table} WHERE {column} = ?", (alliance_id,)).rowcount
+                    for table, column in tables][0]
+
+    members = delete("users", ("users", "alliance"))
+    delete("settings", ("adminserver", "alliances_id"), ("alliance_logs", "alliance_id"))
+    delete("giftcode", ("giftcode_channel", "alliance_id"), ("giftcodecontrol", "alliance_id"))
+    with closing(sqlite3.connect('db/id_channel.sqlite', timeout=30.0)) as conn:
+        id_channels = conn.execute("SELECT channel_id, info_message_id FROM id_channels WHERE alliance_id = ?",
+                                   (alliance_id,)).fetchall()
+    delete("id_channel", ("id_channels", "alliance_id"))
+    delete("alliance", ("alliancesettings", "alliance_id"), ("alliance_list", "alliance_id"))
+    return members, id_channels
+
+
 class Alliance(commands.Cog):
     def __init__(self, bot, conn):
         self.bot = bot
@@ -116,84 +156,6 @@ class Alliance(commands.Cog):
             except Exception:
                 pass
 
-    async def view_alliances(self, interaction: discord.Interaction):
-        
-        if interaction.guild is None:
-            await interaction.response.send_message(f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
-            return
-
-        user_id = interaction.user.id
-        guild_id = interaction.guild.id
-
-        # Use centralized permission check
-        is_admin, is_global = PermissionManager.is_admin(user_id)
-        if not is_admin:
-            await interaction.response.send_message("You do not have permission to view alliances.", ephemeral=True)
-            return
-
-        try:
-            with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                if is_global:
-                    # Global admin - show all alliances
-                    query = """
-                        SELECT a.alliance_id, a.name, COALESCE(s.interval, 0) as interval
-                        FROM alliance_list a
-                        LEFT JOIN alliancesettings s ON a.alliance_id = s.alliance_id
-                        ORDER BY a.alliance_id ASC
-                    """
-                    cursor.execute(query)
-                else:
-                    # Get alliance IDs using centralized permission manager
-                    alliance_ids, _ = PermissionManager.get_admin_alliance_ids(user_id, guild_id)
-
-                    if not alliance_ids:
-                        embed = discord.Embed(
-                            title="Existing Alliances",
-                            description="No alliances found for your permissions.",
-                            color=theme.emColor1
-                        )
-                        await interaction.response.send_message(embed=embed, ephemeral=True)
-                        return
-
-                    placeholders = ','.join('?' * len(alliance_ids))
-                    query = f"""
-                        SELECT a.alliance_id, a.name, COALESCE(s.interval, 0) as interval
-                        FROM alliance_list a
-                        LEFT JOIN alliancesettings s ON a.alliance_id = s.alliance_id
-                        WHERE a.alliance_id IN ({placeholders})
-                        ORDER BY a.alliance_id ASC
-                    """
-                    cursor.execute(query, alliance_ids)
-
-                alliances = cursor.fetchall()
-
-            alliance_list = ""
-            for alliance_id, name, interval in alliances:
-
-                with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT COUNT(*) FROM users WHERE alliance = ?", (alliance_id,))
-                    member_count = cursor.fetchone()[0]
-
-                alliance_list += f"{theme.allianceIcon} **{alliance_id}: {name}**\n{theme.userIcon} Members: {member_count}\n\n"
-
-            if not alliance_list:
-                alliance_list = "No alliances found."
-
-            embed = discord.Embed(
-                title="Existing Alliances",
-                description=alliance_list,
-                color=theme.emColor1
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-
-        except Exception as e:
-            await interaction.response.send_message(
-                "An error occurred while fetching alliances.", 
-                ephemeral=True
-            )
-
     @app_commands.command(name="settings", description="Open settings menu.")
     async def settings(self, interaction: discord.Interaction):
         try:
@@ -223,16 +185,10 @@ class Alliance(commands.Cog):
                     """, (user_id,))
                     conn.commit()
 
-                first_use_embed = discord.Embed(
-                    title=f"{theme.newIcon} First Time Setup",
-                    description=(
-                        "This command has been used for the first time and no administrators were found.\n\n"
-                        f"**{interaction.user.name}** has been added as the Global Administrator.\n\n"
-                        "You can now access all administrative functions."
-                    ),
-                    color=theme.emColor3
-                )
-                await interaction.response.send_message(embed=first_use_embed, ephemeral=True)
+                await interaction.response.send_message(view=ui_v2.post(
+                    f"{theme.newIcon} First Time Setup",
+                    f"The bot had no admins yet, so **{interaction.user.name}** is now its Global Admin.\n"
+                    "The Settings Menu opens in a moment."), ephemeral=True)
                 
                 await asyncio.sleep(3)
                 
@@ -275,1143 +231,169 @@ class Alliance(commands.Cog):
 
     async def _send_initial_main_menu(self, interaction: discord.Interaction, main_menu_cog):
         """Send the main menu as the initial response (for /settings command)."""
-        from .bot_main_menu import MainMenuView
+        menu = await main_menu_cog.main_menu(interaction.user.id, interaction.guild_id)
+        await interaction.response.send_message(view=menu, allowed_mentions=ui_v2.NO_PINGS)
 
-        embed = main_menu_cog.build_main_menu_embed()
-        view = MainMenuView(main_menu_cog)
-        await interaction.response.send_message(embed=embed, view=view)
+    def _alliance(self, alliance_id: int):
+        """(name, kid) of an alliance, or None."""
+        with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as conn:
+            return conn.execute("SELECT name, kid FROM alliance_list WHERE alliance_id = ?", (alliance_id,)).fetchone()
 
-    async def show_alliance_operations(self, interaction: discord.Interaction):
-        """Display the Alliance Operations menu (Add/Edit/Delete/View alliances)."""
-        try:
-            embed = discord.Embed(
-                title=f"{theme.allianceIcon} Alliance Operations",
-                description=(
-                    f"Please select an operation:\n\n"
-                    f"**Available Operations**\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.addIcon} **Add Alliance**\n"
-                    f"└ Create a new alliance\n\n"
-                    f"{theme.editListIcon} **Edit Alliance**\n"
-                    f"└ Modify existing alliance settings\n\n"
-                    f"{theme.trashIcon} **Delete Alliance**\n"
-                    f"└ Remove an existing alliance\n\n"
-                    f"{theme.eyesIcon} **View Alliances**\n"
-                    f"└ List all available alliances\n"
-                    f"{theme.lowerDivider}"
-                ),
-                color=theme.emColor1
-            )
+    async def show_alliance(self, interaction: discord.Interaction, alliance_id: int, notice: str = ""):
+        await self.bot.get_cog("MainMenu").show_alliance_hub(interaction, alliance_id, notice)
 
-            view = discord.ui.View(timeout=menu_timeout())
-            view.add_item(discord.ui.Button(
-                label="Add Alliance",
-                emoji=theme.addIcon,
-                style=discord.ButtonStyle.success,
-                custom_id="add_alliance"
-            ))
-            view.add_item(discord.ui.Button(
-                label="Edit Alliance",
-                emoji=theme.editListIcon,
-                style=discord.ButtonStyle.primary,
-                custom_id="edit_alliance"
-            ))
-            view.add_item(discord.ui.Button(
-                label="Delete Alliance",
-                emoji=theme.trashIcon,
-                style=discord.ButtonStyle.danger,
-                custom_id="delete_alliance"
-            ))
-            view.add_item(discord.ui.Button(
-                label="View Alliances",
-                emoji=theme.eyesIcon,
-                style=discord.ButtonStyle.primary,
-                custom_id="view_alliances"
-            ))
-            view.add_item(discord.ui.Button(
-                label="Back",
-                emoji=theme.backIcon,
-                style=discord.ButtonStyle.secondary,
-                custom_id="back_to_alliance_management"
-            ))
-
-            await safe_edit_message(interaction, embed=embed, view=view, content=None)
-
-        except Exception as e:
-            logger.error(f"Error in show_alliance_operations: {e}")
-            print(f"Error in show_alliance_operations: {e}")
+    async def show_alliances(self, interaction: discord.Interaction, notice: str = ""):
+        await self.bot.get_cog("MainMenu").show_alliance_management(interaction, notice)
 
     async def show_add_alliance_for(self, interaction: discord.Interaction):
-        """Direct entry to Add Alliance flow (no operations sub-menu)."""
-        await self.add_alliance(interaction)
-
-    async def show_edit_name_for(self, interaction: discord.Interaction, alliance_id: int):
-        """Direct entry: rename a single alliance (no other settings)."""
-        with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,)
-            )
-            row = cursor.fetchone()
-        if not row:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Alliance not found.", ephemeral=True
-            )
-            return
-        await interaction.response.send_modal(
-            EditNameModal(alliance_id, row[0])
-        )
-
-    async def show_edit_state_for(self, interaction: discord.Interaction, alliance_id: int):
-        """Open the per-alliance state-lock modal. Empty clears the lock."""
-        with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT name, kid, COALESCE(state_locked, 0) FROM alliance_list WHERE alliance_id = ?",
-                (alliance_id,),
-            )
-            row = cursor.fetchone()
-        if not row:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Alliance not found.", ephemeral=True
-            )
-            return
-        alliance_name, kid, locked = row
-        current_lock = kid if locked else None
-        await interaction.response.send_modal(
-            EditStateModal(alliance_id, alliance_name, current_lock, self.conn, self.bot)
-        )
-
-    async def show_delete_alliance_for(self, interaction: discord.Interaction, alliance_id: int):
-        """Hub-context entry: delete a known alliance (skip the picker)."""
-        await self.alliance_delete_callback(interaction, alliance_id=alliance_id)
-
-    @commands.Cog.listener()
-    async def on_interaction(self, interaction: discord.Interaction):
-        if interaction.type == discord.InteractionType.component:
-            custom_id = interaction.data.get("custom_id")
-
-            # Only handle custom_ids that belong to this cog
-            handled_ids = {
-                "alliance_operations", "back_to_alliance_management", "edit_alliance",
-                "add_alliance", "delete_alliance", "view_alliances",
-            }
-            if custom_id not in handled_ids:
-                return
-
-            user_id = interaction.user.id
-            with sqlite3.connect('db/settings.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT id, is_initial FROM admin WHERE id = ?", (user_id,))
-                admin = cursor.fetchone()
-
-            if admin is None:
-                await interaction.response.send_message("You do not have permission to perform this action.", ephemeral=True)
-                return
-
-            try:
-                if custom_id == "alliance_operations":
-                    await self.show_alliance_operations(interaction)
-
-                elif custom_id == "back_to_alliance_management":
-                    main_menu_cog = self.bot.get_cog("MainMenu")
-                    if main_menu_cog:
-                        await main_menu_cog.show_alliance_management(interaction)
-
-                elif custom_id == "edit_alliance":
-                    await self.edit_alliance(interaction)
-
-                elif custom_id == "add_alliance":
-                    await self.add_alliance(interaction)
-
-                elif custom_id == "delete_alliance":
-                    await self.delete_alliance(interaction)
-
-                elif custom_id == "view_alliances":
-                    await self.view_alliances(interaction)
-
-                elif custom_id == "main_menu":
-                    # Delegate to MainMenu cog
-                    main_menu_cog = self.bot.get_cog("MainMenu")
-                    if main_menu_cog:
-                        await main_menu_cog.show_main_menu(interaction)
-
-            except Exception as e:
-                if not any(error_code in str(e) for error_code in ["10062", "40060"]):
-                    logger.error(f"Error processing interaction with custom_id '{custom_id}': {e}")
-                    print(f"Error processing interaction with custom_id '{custom_id}': {e}")
-                if not interaction.response.is_done():
-                    await interaction.response.send_message(
-                        "An error occurred while processing your request. Please try again.",
-                        ephemeral=True
-                    )
-
-    async def add_alliance(self, interaction: discord.Interaction):
         if interaction.guild is None:
-            await interaction.response.send_message(
-                "Please perform this action in a Discord channel.", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Alliances can only be added in a server.")
             return
         await interaction.response.send_modal(AddAllianceModal(self))
 
-    async def edit_alliance(self, interaction: discord.Interaction):
-        if interaction.guild is None:
-            await interaction.response.send_message(f"{theme.deniedIcon} This command must be used in a server.", ephemeral=True)
-            return
+    async def show_edit_name_for(self, interaction: discord.Interaction, alliance_id: int):
+        name, _ = self._alliance(alliance_id)
+        await interaction.response.send_modal(EditNameModal(self, alliance_id, name))
 
-        user_id = interaction.user.id
-        guild_id = interaction.guild.id
+    async def show_edit_state_for(self, interaction: discord.Interaction, alliance_id: int):
+        _, kid = self._alliance(alliance_id)
+        await interaction.response.send_modal(EditStateModal(self, alliance_id, kid))
 
-        # Get alliances this admin can access
-        admin_alliances, is_global = PermissionManager.get_admin_alliances(user_id, guild_id)
+    async def show_delete_alliance_for(self, interaction: discord.Interaction, alliance_id: int):
+        name, _ = self._alliance(alliance_id)
+        with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
+            members = conn.execute("SELECT COUNT(*) FROM users WHERE alliance = ?", (alliance_id,)).fetchone()[0]
 
-        if not admin_alliances:
-            no_alliance_embed = discord.Embed(
-                title=f"{theme.deniedIcon}No Alliances Found",
-                description="You don't have access to any alliances.",
-                color=theme.emColor2
-            )
-            return await interaction.response.send_message(embed=no_alliance_embed, ephemeral=True)
-
-        # Fetch full alliance details for the ones admin can access
-        alliance_ids = [a[0] for a in admin_alliances]
-        placeholders = ','.join('?' * len(alliance_ids))
-        with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-            cursor = conn.cursor()
-            cursor.execute(f"""
-                SELECT alliance_id, name
-                FROM alliance_list
-                WHERE alliance_id IN ({placeholders})
-                ORDER BY alliance_id ASC
-            """, alliance_ids)
-            alliances = cursor.fetchall()
-
-        if not alliances:
-            no_alliance_embed = discord.Embed(
-                title=f"{theme.deniedIcon}No Alliances Found",
-                description=(
-                    "There are no alliances registered in the database.\n"
-                    "Please create an alliance first using the `/alliance create` command."
-                ),
-                color=theme.emColor2
-            )
-            no_alliance_embed.set_footer(text="Use /alliance create to add a new alliance")
-            return await interaction.response.send_message(embed=no_alliance_embed, ephemeral=True)
-
-        alliance_options = [
-            discord.SelectOption(
-                label=f"{name} (ID: {alliance_id})",
-                value=f"{alliance_id}",
-            ) for alliance_id, name in alliances
-        ]
-        
-        items_per_page = 25
-        option_pages = [alliance_options[i:i + items_per_page] for i in range(0, len(alliance_options), items_per_page)]
-        total_pages = len(option_pages)
-
-        class PaginatedAllianceView(discord.ui.View):
-            def __init__(self, pages, original_callback):
-                super().__init__(timeout=menu_timeout())
-                self.current_page = 0
-                self.pages = pages
-                self.original_callback = original_callback
-                self.total_pages = len(pages)
-                self.update_view()
-
-            def update_view(self):
-                self.clear_items()
-                
-                select = discord.ui.Select(
-                    placeholder=f"Select alliance ({self.current_page + 1}/{self.total_pages})",
-                    options=self.pages[self.current_page]
-                )
-                select.callback = self.original_callback
-                self.add_item(select)
-                
-                previous_button = discord.ui.Button(
-                    label="",
-                    emoji=f"{theme.prevIcon}",
-                    style=discord.ButtonStyle.grey,
-                    custom_id="previous",
-                    disabled=(self.current_page == 0)
-                )
-                previous_button.callback = self.previous_callback
-                self.add_item(previous_button)
-
-                next_button = discord.ui.Button(
-                    label="",
-                    emoji=f"{theme.nextIcon}",
-                    style=discord.ButtonStyle.grey,
-                    custom_id="next",
-                    disabled=(self.current_page == len(self.pages) - 1)
-                )
-                next_button.callback = self.next_callback
-                self.add_item(next_button)
-
-            async def previous_callback(self, interaction: discord.Interaction):
-                self.current_page = (self.current_page - 1) % len(self.pages)
-                self.update_view()
-                
-                embed = interaction.message.embeds[0]
-                embed.description = (
-                    f"**Instructions:**\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.num1Icon} Select an alliance from the dropdown menu\n"
-                    f"{theme.num2Icon} Use {theme.prevIcon} {theme.nextIcon} buttons to navigate between pages\n\n"
-                    f"**Current Page:** {self.current_page + 1}/{self.total_pages}\n"
-                    f"**Total Alliances:** {sum(len(page) for page in self.pages)}\n"
-                    f"{theme.lowerDivider}"
-                )
-                await interaction.response.edit_message(embed=embed, view=self)
-
-            async def next_callback(self, interaction: discord.Interaction):
-                self.current_page = (self.current_page + 1) % len(self.pages)
-                self.update_view()
-
-                embed = interaction.message.embeds[0]
-                embed.description = (
-                    f"**Instructions:**\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.num1Icon} Select an alliance from the dropdown menu\n"
-                    f"{theme.num2Icon} Use {theme.prevIcon} {theme.nextIcon} buttons to navigate between pages\n\n"
-                    f"**Current Page:** {self.current_page + 1}/{self.total_pages}\n"
-                    f"**Total Alliances:** {sum(len(page) for page in self.pages)}\n"
-                    f"{theme.lowerDivider}"
-                )
-                await interaction.response.edit_message(embed=embed, view=self)
-
-        async def select_callback(select_interaction: discord.Interaction):
+        async def confirm(click: discord.Interaction):
+            if not await may_manage(click, alliance_id):
+                return
+            await click.response.defer()
             try:
-                alliance_id = int(select_interaction.data["values"][0])
-                alliance_data = next(a for a in alliances if a[0] == alliance_id)
-
-                modal = AllianceModal(
-                    title="Edit Alliance",
-                    default_name=alliance_data[1],
-                )
-                await select_interaction.response.send_modal(modal)
-                await modal.wait()
-
-                try:
-                    alliance_name = modal.name.value.strip()
-                    await asyncio.to_thread(rename_alliance, alliance_id, alliance_name)
-
-                    result_embed = discord.Embed(
-                        title=f"{theme.verifiedIcon} Alliance Successfully Updated",
-                        description="The alliance details have been updated as follows:",
-                        color=theme.emColor3
-                    )
-                    info_section = (
-                        f"**🛡️ Alliance Name**\n{alliance_name}\n\n"
-                        f"**🔢 Alliance ID**\n{alliance_id}"
-                    )
-                    result_embed.add_field(name="Alliance Details", value=info_section, inline=False)
-                    result_embed.set_footer(text="Alliance settings have been successfully saved")
-                    result_embed.timestamp = discord.utils.utcnow()
-                    await modal.interaction.response.edit_message(embed=result_embed, view=None)
-
-                except Exception as e:
-                    error_embed = discord.Embed(
-                        title="Error",
-                        description=f"Error: {str(e)}",
-                        color=theme.emColor2
-                    )
-                    await modal.interaction.response.send_message(embed=error_embed, ephemeral=True)
-
+                deleted = await self.delete_alliance(alliance_id)
             except Exception as e:
-                error_embed = discord.Embed(
-                    title=f"{theme.deniedIcon}Error",
-                    description=f"An error occurred: {str(e)}",
-                    color=theme.emColor2
-                )
-                if not select_interaction.response.is_done():
-                    await select_interaction.response.send_message(embed=error_embed, ephemeral=True)
-                else:
-                    await select_interaction.followup.send(embed=error_embed, ephemeral=True)
-
-        view = PaginatedAllianceView(option_pages, select_callback)
-        embed = discord.Embed(
-            title=f"{theme.shieldIcon} Alliance Edit Menu",
-            description=(
-                f"**Instructions:**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.num1Icon} Select an alliance from the dropdown menu\n"
-                f"{theme.num2Icon} Use {theme.prevIcon} {theme.nextIcon} buttons to navigate between pages\n\n"
-                f"**Current Page:** {1}/{total_pages}\n"
-                f"**Total Alliances:** {len(alliances)}\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
-        embed.set_footer(text="Use the dropdown menu below to select an alliance")
-        embed.timestamp = discord.utils.utcnow()
-        
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-
-    async def delete_alliance(self, interaction: discord.Interaction):
-        try:
-            if interaction.guild is None:
-                await interaction.response.send_message(f"{theme.deniedIcon} This command must be used in a server.", ephemeral=True)
+                logger.error(f"Error deleting alliance {alliance_id}: {e}")
+                print(f"Error deleting alliance {alliance_id}: {e}")
+                await self.show_alliance(click, alliance_id, f"{theme.deniedIcon} The alliance couldn't be deleted. "
+                                                             "The error was written to the bot log.")
                 return
+            await self.show_alliances(
+                click, f"{theme.verifiedIcon} Deleted **{name}** and its {count_text(deleted, 'member')}.")
 
-            user_id = interaction.user.id
-            guild_id = interaction.guild.id
+        async def back(click: discord.Interaction):
+            await self.show_alliance(click, alliance_id)
 
-            # Get alliances this admin can access
-            admin_alliances, is_global = PermissionManager.get_admin_alliances(user_id, guild_id)
+        await ui_v2.ConfirmPage(
+            f"Delete {name}?",
+            f"This deletes the alliance, its {count_text(members, 'member')}, its channels, its gift code settings "
+            "and its admin assignments.\nIt can't be undone.",
+            "Delete", confirm, back, user_id=interaction.user.id).display(interaction)
 
-            if not admin_alliances:
-                no_alliance_embed = discord.Embed(
-                    title=f"{theme.deniedIcon}No Alliances Found",
-                    description="You don't have access to any alliances.",
-                    color=theme.emColor2
-                )
-                await interaction.response.send_message(embed=no_alliance_embed, ephemeral=True)
-                return
-
-            # Use the alliances from permission manager (already has id, name)
-            alliances = admin_alliances
-
-            if not alliances:
-                no_alliance_embed = discord.Embed(
-                    title=f"{theme.deniedIcon}No Alliances Found",
-                    description="There are no alliances to delete.",
-                    color=theme.emColor2
-                )
-                await interaction.response.send_message(embed=no_alliance_embed, ephemeral=True)
-                return
-
-            alliance_members = {}
-            for alliance_id, _ in alliances:
-                with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT COUNT(*) FROM users WHERE alliance = ?", (alliance_id,))
-                    member_count = cursor.fetchone()[0]
-                alliance_members[alliance_id] = member_count
-
-            items_per_page = 25
-            all_options = [
-                discord.SelectOption(
-                    label=f"{name[:40]} (ID: {alliance_id})",
-                    value=f"{alliance_id}",
-                    description=f"{theme.membersIcon} Members: {alliance_members[alliance_id]} | Click to delete",
-                    emoji=theme.trashIcon
-                ) for alliance_id, name in alliances
-            ]
-            
-            option_pages = [all_options[i:i + items_per_page] for i in range(0, len(all_options), items_per_page)]
-            
-            embed = discord.Embed(
-                title=f"{theme.trashIcon} Delete Alliance",
-                description=(
-                    f"**{theme.warnIcon} Warning: This action cannot be undone!**\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.num1Icon} Select an alliance from the dropdown menu\n"
-                    f"{theme.num2Icon} Use {theme.prevIcon} {theme.nextIcon} buttons to navigate between pages\n\n"
-                    f"**Current Page:** 1/{len(option_pages)}\n"
-                    f"**Total Alliances:** {len(alliances)}\n"
-                    f"{theme.lowerDivider}"
-                ),
-                color=theme.emColor2
-            )
-            embed.set_footer(text=f"{theme.warnIcon} Warning: Deleting an alliance will remove all its data!")
-            embed.timestamp = discord.utils.utcnow()
-
-            view = PaginatedDeleteView(option_pages, self.alliance_delete_callback)
-            
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-
-        except Exception as e:
-            logger.error(f"Error in delete_alliance: {e}")
-            print(f"Error in delete_alliance: {e}")
-            error_embed = discord.Embed(
-                title=f"{theme.deniedIcon}Error",
-                description="An error occurred while loading the delete menu.",
-                color=theme.emColor2
-            )
-            await interaction.response.send_message(embed=error_embed, ephemeral=True)
-
-    async def alliance_delete_callback(self, interaction: discord.Interaction, alliance_id: int | None = None):
-        try:
-            if alliance_id is None:
-                alliance_id = int(interaction.data["values"][0])
-
-            with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
-                alliance_data = cursor.fetchone()
-
-            if not alliance_data:
-                await interaction.response.send_message("Alliance not found.", ephemeral=True)
-                return
-
-            alliance_name = alliance_data[0]
-
-            with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM alliancesettings WHERE alliance_id = ?", (alliance_id,))
-                settings_count = cursor.fetchone()[0]
-
-            with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM users WHERE alliance = ?", (alliance_id,))
-                users_count = cursor.fetchone()[0]
-
-            with sqlite3.connect('db/settings.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM adminserver WHERE alliances_id = ?", (alliance_id,))
-                admin_server_count = cursor.fetchone()[0]
-
-            with sqlite3.connect('db/giftcode.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM giftcode_channel WHERE alliance_id = ?", (alliance_id,))
-                gift_channels_count = cursor.fetchone()[0]
-
-            with sqlite3.connect('db/giftcode.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM giftcodecontrol WHERE alliance_id = ?", (alliance_id,))
-                gift_code_control_count = cursor.fetchone()[0]
-
-            with sqlite3.connect('db/settings.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM alliance_logs WHERE alliance_id = ?", (alliance_id,))
-                alliance_logs_count = cursor.fetchone()[0]
-
-            confirm_embed = discord.Embed(
-                title=f"{theme.warnIcon} Confirm Alliance Deletion",
-                description=(
-                    f"Are you sure you want to delete this alliance?\n\n"
-                    f"**Alliance Details:**\n"
-                    f"{theme.allianceIcon} **Name:** {alliance_name}\n"
-                    f"{theme.levelIcon} **ID:** {alliance_id}\n"
-                    f"{theme.membersIcon} **Members:** {users_count}\n\n"
-                    f"**Data to be Deleted:**\n"
-                    f"{theme.settingsIcon} Alliance Settings: {settings_count}\n"
-                    f"{theme.membersIcon} User Records: {users_count}\n"
-                    f"{theme.allianceIcon} Admin Server Records: {admin_server_count}\n"
-                    f"{theme.announceIcon} Gift Channels: {gift_channels_count}\n"
-                    f"{theme.chartIcon} Gift Code Controls: {gift_code_control_count}\n"
-                    f"{theme.listIcon} Alliance Logs: {alliance_logs_count}\n\n"
-                    f"**{theme.warnIcon} WARNING: This action cannot be undone!**"
-                ),
-                color=theme.emColor2
-            )
-            
-            confirm_view = discord.ui.View(timeout=confirm_timeout())
-            
-            async def confirm_callback(button_interaction: discord.Interaction):
-                try:
-                    # Delete dependents first and the alliance row LAST. The DBs
-                    # aren't a single transaction, so if a step fails the alliance
-                    # still exists and its members stay valid instead of orphaned.
-                    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-                        cursor = conn.cursor()
-                        cursor.execute("DELETE FROM users WHERE alliance = ?", (alliance_id,))
-                        users_count_deleted = cursor.rowcount
-                        conn.commit()
-
-                    with sqlite3.connect('db/settings.sqlite', timeout=30.0) as conn:
-                        cursor = conn.cursor()
-                        cursor.execute("DELETE FROM adminserver WHERE alliances_id = ?", (alliance_id,))
-                        admin_server_count = cursor.rowcount
-
-                        cursor.execute("DELETE FROM alliance_logs WHERE alliance_id = ?", (alliance_id,))
-                        alliance_logs_deleted = cursor.rowcount
-
-                        conn.commit()
-
-                    with sqlite3.connect('db/giftcode.sqlite', timeout=30.0) as conn:
-                        cursor = conn.cursor()
-                        cursor.execute("DELETE FROM giftcode_channel WHERE alliance_id = ?", (alliance_id,))
-                        gift_channels_count = cursor.rowcount
-
-                        cursor.execute("DELETE FROM giftcodecontrol WHERE alliance_id = ?", (alliance_id,))
-                        gift_code_control_count = cursor.rowcount
-
-                        conn.commit()
-
-                    with closing(sqlite3.connect('db/id_channel.sqlite', timeout=30.0)) as conn, conn:
-                        id_channel_rows = conn.execute(
-                            "SELECT channel_id, info_message_id FROM id_channels WHERE alliance_id = ?",
-                            (alliance_id,)).fetchall()
-                        conn.execute("DELETE FROM id_channels WHERE alliance_id = ?", (alliance_id,))
-
-                    with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-                        cursor = conn.cursor()
-                        cursor.execute("DELETE FROM alliancesettings WHERE alliance_id = ?", (alliance_id,))
-                        admin_settings_count = cursor.rowcount
-
-                        cursor.execute("DELETE FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
-                        alliance_count = cursor.rowcount
-
-                        conn.commit()
-
-                    cleanup_embed = discord.Embed(
-                        title=f"{theme.verifiedIcon} Alliance Successfully Deleted",
-                        description=(
-                            f"Alliance **{alliance_name}** has been deleted.\n\n"
-                            "**Cleaned Up Data:**\n"
-                            f"{theme.allianceIcon} Alliance Records: {alliance_count}\n"
-                            f"{theme.membersIcon} Users Removed: {users_count_deleted}\n"
-                            f"{theme.settingsIcon} Alliance Settings: {admin_settings_count}\n"
-                            f"{theme.allianceIcon} Admin Server Records: {admin_server_count}\n"
-                            f"{theme.announceIcon} Gift Channels: {gift_channels_count}\n"
-                            f"{theme.chartIcon} Gift Code Controls: {gift_code_control_count}\n"
-                            f"{theme.listIcon} Alliance Logs: {alliance_logs_deleted}"
-                        ),
-                        color=theme.emColor3
-                    )
-                    cleanup_embed.set_footer(text="All related data has been successfully removed")
-                    cleanup_embed.timestamp = discord.utils.utcnow()
-                    
-                    cleanup_view = discord.ui.View(timeout=confirm_timeout())
-                    back_btn = discord.ui.Button(
-                        label="Back to Alliances",
-                        emoji=theme.backIcon,
-                        style=discord.ButtonStyle.secondary,
-                    )
-
-                    async def _back_to_alliances(back_interaction: discord.Interaction):
-                        main_menu = self.bot.get_cog("MainMenu")
-                        if main_menu:
-                            await main_menu.show_alliance_management(back_interaction)
-                    back_btn.callback = _back_to_alliances
-                    cleanup_view.add_item(back_btn)
-                    await button_interaction.response.edit_message(embed=cleanup_embed, view=cleanup_view)
-
-                    id_channel_cog = self.bot.get_cog("AllianceIDChannel")
-                    if id_channel_cog:
-                        for channel_id, info_message_id in id_channel_rows:
-                            try:
-                                await id_channel_cog.remove_info_message(channel_id, info_message_id)
-                            except Exception as e:
-                                logger.warning(f"Could not remove ID channel info message in {channel_id}: {e}")
-
-                except Exception as e:
-                    error_embed = discord.Embed(
-                        title=f"{theme.deniedIcon}Error",
-                        description=f"An error occurred while deleting the alliance: {str(e)}",
-                        color=theme.emColor2
-                    )
-                    error_view = discord.ui.View(timeout=confirm_timeout())
-                    err_back = discord.ui.Button(
-                        label="Back",
-                        emoji=theme.backIcon,
-                        style=discord.ButtonStyle.secondary,
-                    )
-
-                    async def _back_to_hub(back_interaction: discord.Interaction):
-                        main_menu = self.bot.get_cog("MainMenu")
-                        if main_menu:
-                            await main_menu.show_alliance_hub(back_interaction, alliance_id)
-                    err_back.callback = _back_to_hub
-                    error_view.add_item(err_back)
-                    await button_interaction.response.edit_message(embed=error_embed, view=error_view)
-
-            async def cancel_callback(button_interaction: discord.Interaction):
-                # Silent return to the alliance hub — user clicked Cancel,
-                # no need for a separate "Cancelled" dead-end screen.
-                main_menu = self.bot.get_cog("MainMenu")
-                if main_menu:
-                    await main_menu.show_alliance_hub(button_interaction, alliance_id)
-                else:
-                    await button_interaction.response.edit_message(
-                        embed=discord.Embed(
-                            title=f"{theme.deniedIcon} Deletion Cancelled",
-                            description="Alliance deletion has been cancelled.",
-                            color=theme.emColor4,
-                        ),
-                        view=None,
-                    )
-
-            confirm_button = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.danger)
-            cancel_button = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.grey)
-            confirm_button.callback = confirm_callback
-            cancel_button.callback = cancel_callback
-            confirm_view.add_item(confirm_button)
-            confirm_view.add_item(cancel_button)
-
-            await interaction.response.edit_message(embed=confirm_embed, view=confirm_view)
-
-        except Exception as e:
-            logger.error(f"Error in alliance_delete_callback: {e}")
-            print(f"Error in alliance_delete_callback: {e}")
-            error_embed = discord.Embed(
-                title=f"{theme.deniedIcon}Error",
-                description="An error occurred while processing the deletion.",
-                color=theme.emColor2
-            )
-            if not interaction.response.is_done():
-                await interaction.response.send_message(embed=error_embed, ephemeral=True)
-            else:
-                await interaction.followup.send(embed=error_embed, ephemeral=True)
-
-class AllianceModal(discord.ui.Modal):
-    def __init__(self, title: str, default_name: str = ""):
-        super().__init__(title=title)
-
-        self.name = discord.ui.TextInput(
-            label="Alliance Name",
-            placeholder="Enter alliance name",
-            default=default_name,
-            required=True
-        )
-        self.add_item(self.name)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        self.interaction = interaction
+    async def delete_alliance(self, alliance_id: int) -> int:
+        """Deletes an alliance with everything saved about it. Returns how many members went with it."""
+        members, id_channels = await asyncio.to_thread(delete_alliance_data, alliance_id)
+        id_channel_cog = self.bot.get_cog("AllianceIDChannel")
+        for channel_id, info_message_id in id_channels if id_channel_cog else ():
+            try:
+                await id_channel_cog.remove_info_message(channel_id, info_message_id)
+            except Exception as e:
+                logger.warning(f"Could not remove ID channel info message in {channel_id}: {e}")
+        return members
 
 
-class PostCreateChannelPromptView(discord.ui.View):
-    """One-shot prompt after Add Alliance: set up channels now, or skip to the hub."""
-
-    def __init__(self, cog, alliance_id: int, alliance_name: str):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.alliance_id = alliance_id
-        self.alliance_name = alliance_name
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Admins only.", ephemeral=True
-            )
-        return is_admin
-
-    def build_embed(self) -> discord.Embed:
-        return discord.Embed(
-            title=f"{theme.verifiedIcon} Alliance Created: {self.alliance_name}",
-            description=(
-                f"{theme.upperDivider}\n"
-                f"Set up this alliance's channels now. A Redemption Log is recommended "
-                f"so gift code results get logged.\n\n"
-                f"**Controls**\n"
-                f"{theme.settingsIcon} **Set Up Channels**\n"
-                f"└ Configure the ID, Activity Log, Redemption Log, and Sync Log channels\n\n"
-                f"{theme.forwardIcon} **Skip for Now**\n"
-                f"└ Go to the alliance hub (Channel Setup stays available there)\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1,
-        )
-
-    @discord.ui.button(label="Set Up Channels", emoji=theme.settingsIcon, style=discord.ButtonStyle.primary)
-    async def setup_channels(self, interaction: discord.Interaction, button: discord.ui.Button):
-        channels_cog = self.cog.bot.get_cog("AllianceChannels")
-        if not channels_cog:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Channel Setup module not found.", ephemeral=True
-            )
-            return
-        self.stop()
-        await channels_cog.show_channel_setup_for(interaction, self.alliance_id)
-
-    @discord.ui.button(label="Skip for Now", emoji=theme.forwardIcon, style=discord.ButtonStyle.secondary)
-    async def skip(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.stop()
-        main_menu = self.cog.bot.get_cog("MainMenu")
-        if main_menu:
-            await main_menu.show_alliance_hub(interaction, self.alliance_id)
+def parse_state_number(text: str) -> int | None:
+    """The state from an optional field, None when it's empty. Raises ValueError for anything else."""
+    text = text.strip()
+    if not text:
+        return None
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError(text)
+    return int(text)
 
 
-class AddAllianceModal(discord.ui.Modal):
-    """Two-field alliance creator. The optional State (#) field sets the alliance's home
-    state for redemption and member backfill; locking is a separate toggle on the hub.
-    Creation ends on a prompt encouraging Channel Setup for the new alliance."""
+class AddAllianceModal(discord.ui.Modal, title="Add Alliance"):
+    """The optional state is the alliance's home state. Locking it is a separate setting on the alliance's page."""
 
     def __init__(self, cog):
-        super().__init__(title="Add Alliance")
+        super().__init__()
         self.cog = cog
         self.name_input = discord.ui.TextInput(
-            label="Alliance Name",
-            placeholder="Enter the new alliance name",
-            required=True,
-            max_length=50,
-        )
-        self.add_item(self.name_input)
+            label="Alliance Name", placeholder="Enter the new alliance name", max_length=50)
         self.kid_input = discord.ui.TextInput(
-            label="State # (optional)",
-            placeholder="The alliance's home state number",
-            required=False,
-            max_length=10,
-        )
+            label="State # (optional)", placeholder="The alliance's home state number", required=False, max_length=10)
+        self.add_item(self.name_input)
         self.add_item(self.kid_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        alliance_name = self.name_input.value.strip()
-        if not alliance_name:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Alliance name cannot be empty.", ephemeral=True
-            )
+        name = self.name_input.value.strip()
+        if not name:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} The alliance needs a name.")
             return
-
-        kid_raw = (self.kid_input.value or "").strip()
-        parsed_kid = None
-        if kid_raw:
-            try:
-                parsed_kid = int(kid_raw)
-                if parsed_kid <= 0:
-                    raise ValueError
-            except ValueError:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} State must be a positive whole number "
-                    f"(or leave blank for no restriction).",
-                    ephemeral=True,
-                )
-                return
-
         try:
-            with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT alliance_id FROM alliance_list WHERE name = ?", (alliance_name,)
-                )
-                if cursor.fetchone():
-                    await interaction.response.send_message(
-                        f"{theme.deniedIcon} An alliance named **{alliance_name}** already exists.",
-                        ephemeral=True,
-                    )
-                    return
-
-                cursor.execute(
-                    "INSERT INTO alliance_list (name, discord_server_id, kid, state_locked) "
-                    "VALUES (?, ?, ?, 0)",
-                    (alliance_name,
-                     interaction.guild.id if interaction.guild else None,
-                     parsed_kid),
-                )
-                alliance_id = cursor.lastrowid
-                cursor.execute(
-                    "INSERT INTO alliancesettings (alliance_id, channel_id, interval) "
-                    "VALUES (?, NULL, 0)",
-                    (alliance_id,),
-                )
-                conn.commit()
-
-            with sqlite3.connect('db/giftcode.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    "INSERT INTO giftcodecontrol (alliance_id, status) VALUES (?, 1)",
-                    (alliance_id,),
-                )
-                conn.commit()
-
-            # End on a channel-setup prompt so new alliances get their log channels configured up front.
-            view = PostCreateChannelPromptView(self.cog, alliance_id, alliance_name)
-            await safe_edit_message(interaction, embed=view.build_embed(), view=view, content=None)
-            try:
-                view.message = await interaction.original_response()
-            except Exception:
-                pass
-
-        except Exception as e:
-            logger.error(f"Error creating alliance '{alliance_name}': {e}")
-            print(f"Error creating alliance '{alliance_name}': {e}")
-            try:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Failed to create alliance: {e}",
-                    ephemeral=True,
-                )
-            except Exception:
-                pass
+            kid = parse_state_number(self.kid_input.value or "")
+        except ValueError:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} The state must be a whole number, or empty.")
+            return
+        try:
+            alliance_id = await asyncio.to_thread(create_alliance, name, interaction.guild_id, kid)
+        except sqlite3.IntegrityError:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} An alliance named **{name}** already exists.")
+            return
+        except sqlite3.Error as e:
+            logger.error(f"Error creating alliance '{name}': {e}")
+            print(f"Error creating alliance '{name}': {e}")
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} The alliance couldn't be created.")
+            return
+        await self.cog.show_alliance(
+            interaction, alliance_id,
+            f"{theme.verifiedIcon} Alliance created. Open **Channel Setup** next: a Redemption Log is recommended, "
+            "it shows your gift code results.")
 
 
-class EditNameModal(discord.ui.Modal):
-    """Single-field alliance name editor. Updates alliance_list.name on submit."""
-
-    def __init__(self, alliance_id: int, current_name: str):
-        super().__init__(title="Edit Alliance Name")
+class EditNameModal(discord.ui.Modal, title="Rename Alliance"):
+    def __init__(self, cog, alliance_id: int, current_name: str):
+        super().__init__()
+        self.cog = cog
         self.alliance_id = alliance_id
         self.name_input = discord.ui.TextInput(
-            label="Alliance Name",
-            placeholder="Enter the new alliance name",
-            default=current_name,
-            required=True,
-            max_length=50,
-        )
+            label="Alliance Name", placeholder="Enter the new alliance name", default=current_name, max_length=50)
         self.add_item(self.name_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        new_name = self.name_input.value.strip()
-        if not new_name:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Alliance name cannot be empty.", ephemeral=True
-            )
+        name = self.name_input.value.strip()
+        if not name:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} The alliance needs a name.")
             return
         try:
-            await asyncio.to_thread(rename_alliance, self.alliance_id, new_name)
-
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Alliance Renamed",
-                description=(
-                    f"{theme.allianceIcon} **Name:** {new_name}\n"
-                    f"{theme.fidIcon} **ID:** {self.alliance_id}"
-                ),
-                color=theme.emColor3,
-            )
-            await interaction.response.edit_message(embed=embed, view=None)
-        except Exception as e:
-            logger.error(f"Error renaming alliance {self.alliance_id}: {e}")
-            print(f"Error renaming alliance {self.alliance_id}: {e}")
-            try:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Failed to rename alliance.", ephemeral=True
-                )
-            except Exception:
-                pass
+            await asyncio.to_thread(rename_alliance, self.alliance_id, name)
+        except sqlite3.IntegrityError:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} An alliance named **{name}** already exists.")
+            return
+        await self.cog.show_alliance(interaction, self.alliance_id, f"{theme.verifiedIcon} Alliance renamed.")
 
 
-class EditStateModal(discord.ui.Modal):
-    """Single-field editor for an alliance's home State (kid). A positive integer
-    sets the home state used for redemption and member backfill; empty input clears
-    it. This does NOT lock the alliance - locking is a separate toggle on the hub."""
+class EditStateModal(discord.ui.Modal, title="Home State"):
+    """The home state is used for gift codes and new members. It doesn't lock the alliance by itself."""
 
-    def __init__(self, alliance_id: int, alliance_name: str,
-                 current_kid, conn, bot):
-        super().__init__(title="Set Alliance State")
+    def __init__(self, cog, alliance_id: int, current_kid):
+        super().__init__()
+        self.cog = cog
         self.alliance_id = alliance_id
-        self.alliance_name = alliance_name
-        self.conn = conn
-        self.bot = bot
         self.kid_input = discord.ui.TextInput(
-            label="State # (blank = clear)",
-            placeholder="The alliance's state number",
-            default=("" if current_kid is None else str(current_kid)),
-            required=False,
-            max_length=10,
-        )
+            label="State # (empty = not set)", placeholder="The alliance's state number",
+            default=str(current_kid) if current_kid is not None else None, required=False, max_length=10)
         self.add_item(self.kid_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        raw = (self.kid_input.value or "").strip()
-        new_kid = None
-        if raw:
-            try:
-                new_kid = int(raw)
-                if new_kid <= 0:
-                    raise ValueError
-            except ValueError:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} State must be a positive whole number "
-                    f"(or leave blank to clear).",
-                    ephemeral=True,
-                )
-                return
         try:
-            cursor = self.conn.cursor()
-            if new_kid is not None:
-                # Set the home state; leave any existing lock in place (now applies to it).
-                cursor.execute(
-                    "UPDATE alliance_list SET kid = ?, multistate = 0 WHERE alliance_id = ?",
-                    (new_kid, self.alliance_id),
-                )
-            else:
-                # Clearing the home state can't leave a lock pointing at nothing.
-                cursor.execute(
-                    "UPDATE alliance_list SET kid = NULL, state_locked = 0 WHERE alliance_id = ?",
-                    (self.alliance_id,),
-                )
-            self.conn.commit()
-        except Exception as e:
-            logger.error(f"Error setting state on alliance {self.alliance_id}: {e}")
-            print(f"Error setting state on alliance {self.alliance_id}: {e}")
-            try:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Failed to update state.", ephemeral=True
-                )
-            except Exception:
-                pass
+            kid = parse_state_number(self.kid_input.value or "")
+        except ValueError:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} The state must be a whole number, or empty.")
             return
+        await asyncio.to_thread(set_home_state, self.alliance_id, kid)
+        await self.cog.show_alliance(
+            interaction, self.alliance_id,
+            f"{theme.verifiedIcon} " + ("Home state cleared." if kid is None else f"Home state set to #{kid}."))
 
-        if new_kid is None:
-            result = (
-                f"{theme.verifiedIcon} **{self.alliance_name}** home state cleared."
-            )
-        else:
-            result = (
-                f"{theme.verifiedIcon} **{self.alliance_name}** home state set to #{new_kid}. "
-                f"Members can inherit it and redemption will use it. Use **State Lock** to also "
-                f"reject players from other states."
-            )
-
-        # Return to the hub and report the result as a dismissible ephemeral.
-        main_menu = self.bot.get_cog("MainMenu")
-        if main_menu:
-            await main_menu.show_alliance_hub(interaction, self.alliance_id)
-            await interaction.followup.send(result, ephemeral=True)
-        else:
-            await interaction.response.send_message(result, ephemeral=True)
-
-
-class PaginatedDeleteView(discord.ui.View):
-    def __init__(self, pages, original_callback):
-        super().__init__(timeout=menu_timeout())
-        self.current_page = 0
-        self.pages = pages
-        self.original_callback = original_callback
-        self.total_pages = len(pages)
-        self.update_view()
-
-    def update_view(self):
-        self.clear_items()
-        
-        select = discord.ui.Select(
-            placeholder=f"Select alliance to delete ({self.current_page + 1}/{self.total_pages})",
-            options=self.pages[self.current_page]
-        )
-        select.callback = self.original_callback
-        self.add_item(select)
-        
-        previous_button = discord.ui.Button(
-            label="",
-            emoji=f"{theme.prevIcon}",
-            style=discord.ButtonStyle.grey,
-            custom_id="previous",
-            disabled=(self.current_page == 0)
-        )
-        previous_button.callback = self.previous_callback
-        self.add_item(previous_button)
-
-        next_button = discord.ui.Button(
-            label="",
-            emoji=f"{theme.nextIcon}",
-            style=discord.ButtonStyle.grey,
-            custom_id="next",
-            disabled=(self.current_page == len(self.pages) - 1)
-        )
-        next_button.callback = self.next_callback
-        self.add_item(next_button)
-
-    async def previous_callback(self, interaction: discord.Interaction):
-        self.current_page = (self.current_page - 1) % len(self.pages)
-        self.update_view()
-        
-        embed = discord.Embed(
-            title=f"{theme.trashIcon} Delete Alliance",
-            description=(
-                f"**{theme.warnIcon} Warning: This action cannot be undone!**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.num1Icon} Select an alliance from the dropdown menu\n"
-                f"{theme.num2Icon} Use {theme.prevIcon} {theme.nextIcon} buttons to navigate between pages\n\n"
-                f"**Current Page:** {self.current_page + 1}/{self.total_pages}\n"
-                f"**Total Alliances:** {sum(len(page) for page in self.pages)}\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor2
-        )
-        embed.set_footer(text=f"{theme.warnIcon} Warning: Deleting an alliance will remove all its data!")
-        embed.timestamp = discord.utils.utcnow()
-
-        await interaction.response.edit_message(embed=embed, view=self)
-
-    async def next_callback(self, interaction: discord.Interaction):
-        self.current_page = (self.current_page + 1) % len(self.pages)
-        self.update_view()
-
-        embed = discord.Embed(
-            title=f"{theme.trashIcon} Delete Alliance",
-            description=(
-                f"**{theme.warnIcon} Warning: This action cannot be undone!**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.num1Icon} Select an alliance from the dropdown menu\n"
-                f"{theme.num2Icon} Use {theme.prevIcon} {theme.nextIcon} buttons to navigate between pages\n\n"
-                f"**Current Page:** {self.current_page + 1}/{self.total_pages}\n"
-                f"**Total Alliances:** {sum(len(page) for page in self.pages)}\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor2
-        )
-        embed.set_footer(text=f"{theme.warnIcon} Warning: Deleting an alliance will remove all its data!")
-        embed.timestamp = discord.utils.utcnow()
-
-        await interaction.response.edit_message(embed=embed, view=self)
-
-class PaginatedChannelView(discord.ui.View):
-    def __init__(self, channels, original_callback):
-        super().__init__(timeout=menu_timeout())
-        self.current_page = 0
-        self.channels = channels
-        self.original_callback = original_callback
-        self.items_per_page = 25
-        self.pages = [channels[i:i + self.items_per_page] for i in range(0, len(channels), self.items_per_page)]
-        self.total_pages = len(self.pages)
-        self.update_view()
-
-    def update_view(self):
-        self.clear_items()
-        
-        current_channels = self.pages[self.current_page]
-        # Build options list without nested f-strings for Python 3.9+ compatibility
-        channel_options = []
-        for channel in current_channels:
-            channel_label = f"#{channel.name}"[:100]
-            # Determine description based on channel name length
-            if len(f"#{channel.name}") > 40:
-                option_description = f"Channel ID: {channel.id}"
-            else:
-                option_description = None
-
-            channel_options.append(discord.SelectOption(
-                label=channel_label,
-                value=str(channel.id),
-                description=option_description,
-                emoji=theme.announceIcon
-            ))
-        
-        select = discord.ui.Select(
-            placeholder=f"Select channel ({self.current_page + 1}/{self.total_pages})",
-            options=channel_options
-        )
-        select.callback = self.original_callback
-        self.add_item(select)
-        
-        if self.total_pages > 1:
-            previous_button = discord.ui.Button(
-                label="",
-                emoji=f"{theme.prevIcon}",
-                style=discord.ButtonStyle.grey,
-                custom_id="previous",
-                disabled=(self.current_page == 0)
-            )
-            previous_button.callback = self.previous_callback
-            self.add_item(previous_button)
-
-            next_button = discord.ui.Button(
-                label="",
-                emoji=f"{theme.nextIcon}",
-                style=discord.ButtonStyle.grey,
-                custom_id="next",
-                disabled=(self.current_page == len(self.pages) - 1)
-            )
-            next_button.callback = self.next_callback
-            self.add_item(next_button)
-
-    async def previous_callback(self, interaction: discord.Interaction):
-        self.current_page = (self.current_page - 1) % len(self.pages)
-        self.update_view()
-        
-        embed = interaction.message.embeds[0]
-        embed.description = (
-            f"**Page:** {self.current_page + 1}/{self.total_pages}\n"
-            f"**Total Channels:** {len(self.channels)}\n\n"
-            "Please select a channel from the menu below."
-        )
-        
-        await interaction.response.edit_message(embed=embed, view=self)
-
-    async def next_callback(self, interaction: discord.Interaction):
-        self.current_page = (self.current_page + 1) % len(self.pages)
-        self.update_view()
-        
-        embed = interaction.message.embeds[0]
-        embed.description = (
-            f"**Page:** {self.current_page + 1}/{self.total_pages}\n"
-            f"**Total Channels:** {len(self.channels)}\n\n"
-            "Please select a channel from the menu below."
-        )
-        
-        await interaction.response.edit_message(embed=embed, view=self)
 
 async def setup(bot):
     conn = sqlite3.connect('db/alliance.sqlite')

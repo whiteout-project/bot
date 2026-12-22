@@ -70,13 +70,18 @@ Install once into the bot venv:
 python -m pip install "simcord[pytest]>=2.2.1,<3" tzdata
 ```
 
-Run (about 35s):
+Run (about 3 minutes with `-n 4`):
 
 ```
-python -m pytest tests/sim --sim
+python -m pytest tests/sim --sim -n 4
 ```
 
 Known bugs are listed in `KNOWN_BUGS` in `test_hubs.py` or marked `xfail`. A known bug that stops reproducing fails the run until its entry is removed.
+
+### Components v2
+
+Every menu uses Components v2. `cogs/ui_v2.py` holds the shared building blocks. Each screen the suite visits is
+checked against Discord's limits (40 components, 4000 characters).
 
 ### Screenshot gallery
 

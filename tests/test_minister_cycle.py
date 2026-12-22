@@ -11,6 +11,8 @@ import cogs.minister_archive as ma
 import cogs.minister_leaders as ml
 import cogs.minister_post as mp
 import cogs.minister_signup as signup
+from cogs.pimp_my_bot import confirm_timeout
+from v2_text import Click, press
 from cogs.minister_signup import (
     scope_minister_tables,
     archive_due,
@@ -178,14 +180,12 @@ def cog(tmp_path, monkeypatch, upcoming):
     async def log_change(guild_id, action_type, user, **details):
         logged.append((action_type, user.display_name, details))
 
-    async def post_log(guild_id, embed, user=None, verb=None):
-        if user is not None:
-            mp.set_actor(embed, user, verb)
-        announced.append(embed)
+    async def send_log(guild_id, title, text, *_, **__):
+        announced.append(title)
     cogs = {"MinisterSchedule": SimpleNamespace(log_change=log_change)}
     bot = SimpleNamespace(get_cog=cogs.get)
     post = mp.MinisterPost(bot)
-    post.post_log = post_log
+    post.send_log = send_log
     archive = ma.MinisterArchive(bot)
     leaders = ml.MinisterLeaders(bot)
     cogs.update(MinisterPost=post, MinisterArchive=archive, MinisterLeaders=leaders)
@@ -447,31 +447,6 @@ def test_loop_logs_problems_and_keeps_running(cog, monkeypatch, caplog, problem,
 # --- Event Archive menu -------------------------------------------------------------------------
 
 
-class FakeInteraction:
-    def __init__(self):
-        self.user = SimpleNamespace(id=1, display_name="Tester", roles=[], avatar=None)
-        self.guild = SimpleNamespace(id=GUILD)
-        self.response = SimpleNamespace(sent=None, deferred=False, is_done=lambda: self.response.deferred)
-        self.followup = SimpleNamespace(sent=None)
-        self.edited, self.deleted = None, False
-
-        async def send_message(**kwargs):
-            self.response.sent = kwargs
-
-        async def defer(**kwargs):
-            self.response.deferred = True
-
-        async def send(*args, **kwargs):
-            self.followup.sent = kwargs
-        self.response.send_message, self.response.defer, self.followup.send = send_message, defer, send
-
-    async def edit_original_response(self, **kwargs):
-        self.edited = kwargs
-
-    async def delete_original_response(self):
-        self.deleted = True
-
-
 def test_event_archive_default_name_uses_the_cycle(cog):
     anchor(cog)
     book(cog, 7, "Research Day", "12:15", alliance=5)
@@ -483,15 +458,11 @@ def test_event_archive_save_then_clear_moves_the_cycle_on(cog, monkeypatch):
     book(cog, 7, "Research Day", "12:15", alliance=5)
     set_clock(monkeypatch, "2026-11-08 09:00")
     archive = archive_of(cog)
-    saving, clearing = FakeInteraction(), FakeInteraction()
+    saving = Click()
     run(archive.save_current_schedule(saving, "SvS 2026-11-07"))
-    assert saving.followup.sent is None and "Archive Created" in saving.edited["embed"].title
-    assert isinstance(saving.edited["view"], ma.ClearAfterSaveView) and saving.edited["content"] is None
-    assert [item.label for item in saving.edited["view"].children] == ["Yes, Clear All", "No, Keep Appointments"]
-    archive_id = archives(cog)[0][0]
-    run(archive.clear_all_after_archive(clearing, archive_id))
-    assert clearing.followup.sent is None and isinstance(clearing.edited["view"], ma.ArchiveMenuView)
-    assert "SvS 2026-11-07" in clearing.edited["embed"].description
+    assert "Saved 1 booking as **SvS 2026-11-07**" in saving.text and saving.labels == ["Back", "Clear All Days"]
+    cleared = saving.press("Clear All Days")
+    assert "The old schedule is saved as **SvS 2026-11-07**" in cleared.text and "Event Archive" in cleared.text
     assert [name for _, name, _ in archives(cog)] == ["SvS 2026-11-07"]
     assert cog.svs_conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
     assert get_setting(cog.svs_conn, GUILD, "last_archived_saturday") == "2026-11-07"
@@ -505,13 +476,13 @@ def test_event_archive_save_stops_a_duplicate_automatic_archive(cog, monkeypatch
     book(cog, 7, "Research Day", "12:15", alliance=5)
     set_clock(monkeypatch, "2026-11-08 00:02")
     archive = archive_of(cog)
-    saving = FakeInteraction()
+    saving = Click()
     run(archive.save_current_schedule(saving, "SvS 2026-11-07"))
     assert get_setting(cog.svs_conn, GUILD, "last_archived_saturday") == "2026-11-07"
     run(cog.cycle_tick(dt("2026-11-08 00:05")))
     assert len(archives(cog)) == 1
     assert cog.svs_conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 1
-    run(archive.clear_all_after_archive(FakeInteraction(), archives(cog)[0][0]))
+    saving.press("Clear All Days")
     assert len(archives(cog)) == 1 and get_setting(cog.svs_conn, GUILD, "cycle_saturday") == "2026-12-05"
 
 
@@ -519,15 +490,19 @@ def test_event_archive_save_before_the_battle_leaves_the_cycle_open(cog, monkeyp
     anchor(cog)
     book(cog, 7, "Research Day", "12:15", alliance=5)
     set_clock(monkeypatch, "2026-11-04 09:00")
-    run(archive_of(cog).save_current_schedule(FakeInteraction(), "Mid-week"))
+    run(archive_of(cog).save_current_schedule(Click(), "Mid-week"))
     assert get_setting(cog.svs_conn, GUILD, "last_archived_saturday") is None
 
 
 # --- Start New Cycle on the leaders' panel --------------------------------------------------------
 
 
-def _button(view, label):
-    return next(item for item in view.children if getattr(item, "label", None) == label)
+@pytest.fixture(autouse=True)
+def leader(monkeypatch):
+    async def is_leader(self, interaction):
+        return True
+    monkeypatch.setattr(ml.MinisterLeaders, "check_leader", is_leader)
+    monkeypatch.setattr(ma.PermissionManager, "is_admin", staticmethod(lambda user_id: (True, True)))
 
 
 @pytest.fixture
@@ -535,61 +510,37 @@ def bot_admin(monkeypatch):
     monkeypatch.setattr(ml, "is_bot_admin", lambda member: True)
 
 
-def test_panel_start_new_cycle_confirms_privately_then_closes_the_confirm(cog, monkeypatch, bot_admin):
+def test_panel_start_new_cycle_confirms_privately(cog, monkeypatch, bot_admin):
     book(cog, 7, "Research Day", "12:15", alliance=5)
     anchor(cog)
     set_clock(monkeypatch, "2026-11-08 00:05")
-
-    async def flow():
-        panel = ml.LeadersPanelView(cog, sheet=False)
-        clicked = FakeInteraction()
-        await _button(panel, "Start New Cycle").callback(clicked)
-        confirm = clicked.response.sent["view"]
-        pressed = FakeInteraction()
-        await _button(confirm, "Start New Cycle").callback(pressed)
-        return clicked, pressed
-    clicked, pressed = run(flow())
-    assert clicked.response.sent["ephemeral"] and isinstance(clicked.response.sent["view"], ml.NewCycleConfirmView)
-    assert not pressed.deleted and clicked.edited is None
-    assert pressed.edited["view"] is None and pressed.edited["content"] is None
-    assert "Event Archive as **SvS 2026-11-07**" in pressed.edited["embed"].description
+    asked = press(ml.LeadersPanel(cog, sheet=False), "Start New Cycle")
+    assert asked.calls == ["send"] and asked.labels == ["Back", "Start New Cycle"]
+    done = asked.press("Start New Cycle")
+    assert "Event Archive as **SvS 2026-11-07**" in done.text and done.labels == []
     assert [name for _, name, _ in archives(cog)] == ["SvS 2026-11-07"] and cog.panels
 
 
-def test_menu_start_new_cycle_updates_the_parent_screen(cog, bot_admin):
-
+def test_menu_start_new_cycle_stays_in_the_menu(cog, bot_admin):
     async def back(interaction):
         pass
-
-    async def flow():
-        days = ml.LeaderDaysView(cog, GUILD, back)
-        clicked = FakeInteraction()
-        await _button(days, "Start New Cycle").callback(clicked)
-        confirm = clicked.followup.sent["view"]
-        pressed = FakeInteraction()
-        await _button(confirm, "Cancel").callback(FakeInteraction())
-        await _button(confirm, "Start New Cycle").callback(pressed)
-        return clicked, pressed
-    clicked, pressed = run(flow())
-    assert clicked.followup.sent["ephemeral"] and pressed.deleted
-    assert "no bookings to save" in clicked.edited["embed"].description
-    assert isinstance(clicked.edited["view"], ml.LeaderDaysView)
+    asked = press(ml.LeaderDays(cog, GUILD, back), "Start New Cycle")
+    assert asked.calls == ["edit"]
+    assert "Research Day" in asked.press("Back").text
+    done = asked.press("Start New Cycle")
+    assert "no bookings to save" in done.text and "Research Day" in done.text
 
 
 def test_start_new_cycle_refuses_leaders_who_are_not_bot_admins(cog, monkeypatch):
-    monkeypatch.setattr(ml, "is_bot_admin", lambda member: False)
+    admin = [False, True, False]
+    monkeypatch.setattr(ml, "is_bot_admin", lambda member: admin.pop(0))
     book(cog, 7, "Research Day", "12:15", alliance=5)
-
-    async def flow():
-        clicked = FakeInteraction()
-        await _button(ml.LeadersPanelView(cog, sheet=False), "Start New Cycle").callback(clicked)
-        pressed = FakeInteraction()
-        await _button(ml.NewCycleConfirmView(cog, GUILD, None, None), "Start New Cycle").callback(pressed)
-        return clicked, pressed
-    clicked, pressed = run(flow())
-    for interaction in (clicked, pressed):
-        sent = interaction.response.sent
-        assert sent["ephemeral"] and "Global Admins and Server Admins" in sent["embed"].description
+    panel = ml.LeadersPanel(cog, sheet=False)
+    refused = press(panel, "Start New Cycle")
+    asked = press(panel, "Start New Cycle")
+    too_late = asked.press("Start New Cycle")
+    for click in (refused, too_late):
+        assert click.view is None and "Global Admins and Server Admins" in click.told[0]
     assert archives(cog) == [] and cog.svs_conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 1
 
 
@@ -609,27 +560,15 @@ def test_bot_admin_means_global_or_server_admin(monkeypatch, is_global, tier, ro
     assert ml.is_bot_admin(member) is allowed
 
 
-def test_new_cycle_confirm_names_the_archive(cog):
+def test_new_cycle_confirm_names_the_archive_and_says_when_the_event_has_not_started(cog, monkeypatch, bot_admin):
     anchor(cog)
-
-    async def make():
-        return ml.NewCycleConfirmView(cog, GUILD, None, None)
-    view = run(make())
-    text = view.build_embed().description
-    assert "Event Archive" in text and "SvS 2026-11-07" in text
-    assert view.timeout == ml.confirm_timeout()
-
-
-def test_new_cycle_confirm_says_when_the_event_has_not_started(cog, monkeypatch):
-    anchor(cog)
-
-    async def make():
-        return ml.NewCycleConfirmView(cog, GUILD, None, None)
-    before = run(make()).build_embed().description
-    assert "hasn't started yet" in before and "Sat 7 Nov" in before
+    panel = ml.LeadersPanel(cog, sheet=False)
+    before = press(panel, "Start New Cycle")
+    assert "Event Archive as **SvS 2026-11-07**" in before.text and before.view.timeout == confirm_timeout()
+    assert "hasn't started yet" in before.text and "Sat 7 Nov" in before.text
     set_clock(monkeypatch, "2026-11-07 23:00")
-    after = run(make()).build_embed().description
-    assert "hasn't started" not in after and "start fresh for the next" in after
+    after = press(panel, "Start New Cycle").text
+    assert "hasn't started" not in after and "start over for the next" in after
 
 
 def test_new_cycle_stores_when_it_started(cog):

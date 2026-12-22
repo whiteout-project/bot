@@ -14,8 +14,9 @@ import discord
 from discord.ext import commands, tasks
 from discord.utils import escape_markdown
 
+from . import ui_v2
 from .minister_archive import Actor
-from .minister_leaders import LeaderConfirmView, LeaderDaysView, LeaderView, balanced_rows, fit_lines, show_view
+from .minister_leaders import LeaderConfirmPage, LeaderPage, fit_lines
 from .minister_post import SIGNUP_MODES, WarnOnce, claim_id, is_private, show_privately, utc_now, window_text
 from .minister_signup import (
     CYCLE_LOCK,
@@ -40,6 +41,8 @@ from .minister_signup import (
     upsert_player,
     with_points,
 )
+from .notification_fields import FieldForm
+from .notification_fields import field as form_field
 from .pimp_my_bot import count_text, menu_timeout, theme
 
 logger = logging.getLogger('bot')
@@ -74,9 +77,6 @@ COLUMN_LABELS = {
 FIELD_PREFIX = "field:"
 NOT_IN_SHEET = "none"
 NOT_IN_SHEET_LABEL = "Not in the sheet"
-MAX_HEADER_OPTIONS = 24
-SELECTS_PER_PAGE = 3
-BUTTONS_PER_ROW = 3
 MAX_SHEET_BYTES = 5 * 1024 * 1024
 READ_CHUNK_BYTES = 64 * 1024
 OPTION_LIMIT = 100
@@ -92,7 +92,6 @@ IMPORT_FAILED = "Something went wrong while importing the sheet. Some rows may a
 SIGNUPS_OFF = "Sign-ups are off, so the bot didn't import anything."
 NO_SHEET = "No Google Sheet is linked yet. Link one in **Sheet Settings**."
 SHEET_REMOVED = "The sheet is removed. Sign-ups that were already imported stay."
-SETTINGS_TITLE = f"{theme.settingsIcon} Sheet Settings"
 SETTINGS_INTRO = ("Import sign-ups from a Google Form. Link the form's response sheet and pick which column holds "
                   "what. New rows are read every 5 minutes while sign-ups are open. The sheet is never changed.")
 PROBLEMS_HELP = "Each form answer is read once. To retry a row, the player sends the form again, or add them with **Edit Slots**."
@@ -613,13 +612,18 @@ def problem_line(key: str, reason: str, name: str | None) -> str:
     return f"{who}, {escape_markdown(day)}: {reason}"
 
 
-def problems_embed(conn: sqlite3.Connection, guild_id: int) -> discord.Embed:
+def problems_page(conn: sqlite3.Connection, guild_id: int, back) -> ui_v2.MenuLayout:
+    """The rows that couldn't be imported. `back` is None on a message that has nowhere to go back to."""
     rows = problem_rows(conn, guild_id)
-    lines = [PROBLEMS_HELP, ""] + ([problem_line(*row) for row in rows] or [NO_PROBLEMS])
+    blocks = [ui_v2.header(theme.documentIcon, f"Sheet Problems ({len(rows)})"), ui_v2.text(PROBLEMS_HELP),
+              ui_v2.separator(), ui_v2.listing([problem_line(*row) for row in rows] or [NO_PROBLEMS])]
     if any(reason == NOT_MEMBER for _, reason, _ in rows):
-        lines += ["", OPEN_REGISTRATION_HINT]
-    return discord.Embed(title=f"{theme.documentIcon} Sheet Problems ({len(rows)})", description=fit_lines(lines),
-                         color=theme.emColor1)
+        blocks.append(ui_v2.note(OPEN_REGISTRATION_HINT))
+    if back is not None:
+        blocks += [ui_v2.separator(), ui_v2.row(ui_v2.button("Back", back, emoji=theme.backIcon))]
+    layout = ui_v2.MenuLayout(timeout=menu_timeout())
+    layout.show(*blocks)
+    return layout
 
 
 def _preview_line(found: dict) -> str:
@@ -639,7 +643,7 @@ def preview_lines(text: str | None, mapping: dict, slots: list[str] | None) -> l
     if not text:
         return ["The bot couldn't read the sheet yet, so there is nothing to preview."]
     if not all(mapping.get(key) for key in REQUIRED_COLUMNS):
-        return ["Map **Player ID**, **Day** and **Timestamp** to see a preview."]
+        return ["Pick the columns for **Player ID**, **Day** and **Timestamp** to see a preview."]
     names: dict[str, str] = {}
     rows, problems = parse_rows(text, mapping, slots, limit=PREVIEW_ROWS, names=names)
     lines = [_preview_line(found) for found in rows[:PREVIEW_ROWS]] or ["No rows to import yet."]
@@ -701,151 +705,83 @@ class ImportReport:
         return text
 
 
-def _option_label(label: str, column: str) -> str:
-    return f"{label}: {column}"[:OPTION_LIMIT]
+class SheetSettings(LeaderPage):
+    """The link of the response sheet and which column holds what. Without a link there is only Set Link."""
 
-
-class SheetLinkModal(discord.ui.Modal):
-    def __init__(self, cog, guild_id: int, back):
-        super().__init__(title="Google Sheet link", timeout=menu_timeout())
-        self.cog, self.guild_id, self.back = cog, guild_id, back
-        self.link = discord.ui.TextInput(label="Link of the response sheet", max_length=400,
-                                         placeholder="https://docs.google.com/spreadsheets/d/...",
-                                         default=get_setting(cog.svs_conn, guild_id, "sheet_url"))
-        self.add_item(self.link)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.cog.link_entered(interaction, self.link.value, self.back)
-
-
-class SheetSettingsView(LeaderView):
-    def __init__(self, cog, guild_id: int, back, page: int = 0, notice: str | None = None):
-        super().__init__(cog, timeout=menu_timeout())
-        self.guild_id = guild_id
-        self.back, self.notice = back, notice
+    def __init__(self, cog, guild_id: int, back, notice: str = "", picked: str | None = None, page: int = 0):
+        super().__init__(cog, guild_id)
+        self.back, self.picked = back, picked
         self.url = get_setting(cog.svs_conn, guild_id, "sheet_url")
-        self.mode = cog.current_mode(guild_id)
-        self.mapping = load_mapping(cog.svs_conn, guild_id)
-        self.headers = sheet_headers(cog.sheet_text.get(guild_id))
-        self.keys = mapping_keys(cog.svs_conn, guild_id, self.mode)
-        self.pages = -(-len(self.keys) // SELECTS_PER_PAGE)
-        self.page = min(page, self.pages - 1)
-        selects = self.add_selects() if self.url else 0
-        for row, buttons in enumerate(balanced_rows(self.button_specs(), BUTTONS_PER_ROW), start=selects):
-            for label, emoji, callback, style, disabled in buttons:
-                self.add_button(label, emoji, callback, row, disabled=disabled, style=style)
-
-    def add_selects(self) -> int:
-        start = self.page * SELECTS_PER_PAGE
-        shown = self.keys[start:start + SELECTS_PER_PAGE]
-        for row, (key, label) in enumerate(shown):
-            self.add_item(self.column_select(key, label, row))
-        return len(shown)
-
-    def button_specs(self) -> list[tuple]:
-        secondary = discord.ButtonStyle.secondary
+        buttons = [ui_v2.button("Change Link" if self.url else "Set Link", self.link_clicked, emoji=theme.linkIcon,
+                                style=discord.ButtonStyle.primary)]
         if self.url:
-            specs = [("Previous", theme.prevIcon, self.previous_clicked, secondary, self.page == 0),
-                     ("Next", theme.nextIcon, self.next_clicked, secondary, self.page >= self.pages - 1),
-                     ("Change Link", theme.linkIcon, self.link_clicked, secondary, False),
-                     ("Remove Sheet", theme.trashIcon, self.remove_clicked, discord.ButtonStyle.danger, False)]
-        else:
-            specs = [("Set Link", theme.linkIcon, self.link_clicked, discord.ButtonStyle.success, False)]
-        if self.back is not None:
-            specs.append(("Back", theme.backIcon, self.back_clicked, discord.ButtonStyle.primary, False))
-        return specs
+            buttons.append(ui_v2.button("Remove Sheet", self.remove_clicked, emoji=theme.trashIcon,
+                                        style=discord.ButtonStyle.danger))
+        if back is not None:
+            buttons.insert(0, ui_v2.button("Back", back, emoji=theme.backIcon))
+        self.show(
+            ui_v2.header(theme.settingsIcon, "Sheet Settings"),
+            ui_v2.text(f"{theme.warnIcon} {notice}" if notice else SETTINGS_INTRO),
+            ui_v2.note(f"{SHARE_LINE} {PRIVACY_LINE}"),
+            ui_v2.separator(),
+            *(self.column_blocks(page) if self.url else ()),
+            ui_v2.row(*buttons))
 
-    def column_select(self, key: str, label: str, row: int) -> discord.ui.Select:
-        headers = self.headers[:MAX_HEADER_OPTIONS]
-        chosen = mapped_column(self.mapping, key)
-        picked = headers.index(chosen) if chosen in headers else None
-        options = [discord.SelectOption(label=_option_label(label, header), value=str(index), default=index == picked)
-                   for index, header in enumerate(headers)]
-        options.append(discord.SelectOption(label=_option_label(label, NOT_IN_SHEET_LABEL), value=NOT_IN_SHEET,
-                                            default=picked is None))
-        select = discord.ui.Select(placeholder=f"{label} column…", options=options, row=row)
+    def column_blocks(self, page: int) -> list[discord.ui.Item]:
+        mode, sheet = self.cog.current_mode(self.guild_id), self.cog.sheet_text.get(self.guild_id)
+        mapping = load_mapping(self.cog.svs_conn, self.guild_id)
+        self.headers = sheet_headers(sheet)
+        labels = dict(mapping_keys(self.cog.svs_conn, self.guild_id, mode))
+        columns = {key: mapped_column(mapping, key) for key in labels}
+        details = [discord.SelectOption(label=label[:OPTION_LIMIT], value=key, default=key == self.picked,
+                                        description=(columns[key] or NOT_IN_SHEET_LABEL)[:OPTION_LIMIT])
+                   for key, label in labels.items()]
+        blocks = [
+            ui_v2.text(f"**Sheet:** {self.url}\n{mapping_status(mapping, mode)}"),
+            ui_v2.text("\n".join(f"**{escape_markdown(label)}:** {escape_markdown(columns[key][:60]) if columns[key] else NOT_IN_SHEET_LABEL}"
+                                 for key, label in labels.items())),
+            ui_v2.select("Pick a detail to change its column", details, self.detail_picked)]
+        if self.picked in labels:
+            options = [discord.SelectOption(label=header[:OPTION_LIMIT], value=str(index), default=header == columns[self.picked])
+                       for index, header in enumerate(self.headers)]
+            blocks += ui_v2.paged_select(
+                f"Column for {labels[self.picked]}"[:OPTION_LIMIT], options, self.column_picked, page, self.show_page,
+                extra=[discord.SelectOption(label=NOT_IN_SHEET_LABEL, value=NOT_IN_SHEET, default=not columns[self.picked])],
+                empty="The bot can't read the columns")
+        slots = self.cog.post().day_slots(self.guild_id) if mode == "fcfs" else None
+        preview = [line[:200] for line in preview_lines(sheet, mapping, slots)]
+        return [*blocks, ui_v2.separator(), ui_v2.text("\n".join(["**Preview**", *preview])), ui_v2.separator()]
 
-        async def chosen_callback(interaction: discord.Interaction):
-            await self.column_chosen(interaction, key, interaction.data["values"][0])
-        select.callback = chosen_callback
-        return select
+    async def reopen(self, interaction: discord.Interaction, notice: str = "", picked: str | None = None, page: int = 0):
+        await SheetSettings(self.cog, self.guild_id, self.back, notice, picked, page).display(interaction)
 
-    def help_lines(self) -> list[str]:
-        if not self.url:
-            lines = [f"{theme.linkIcon} **Set Link**", "└ Paste the link of the Google Sheet with the form answers."]
-        else:
-            lines = [
-                "Each list picks the sheet column for one detail. Pick **Not in the sheet** when the form "
-                "doesn't ask for it.",
-                f"{theme.prevIcon} **Previous** {theme.nextIcon} **Next**", "└ Show the other columns to map.",
-                f"{theme.linkIcon} **Change Link**", "└ Use a different sheet.",
-                f"{theme.trashIcon} **Remove Sheet**", "└ Stop importing from this sheet. Imported sign-ups stay.",
-            ]
-        if self.back is not None:
-            lines += [f"{theme.backIcon} **Back**", "└ Returns to the Leaders' Panel."]
-        return lines
+    async def back_here(self, interaction: discord.Interaction):
+        await self.reopen(interaction)
 
-    def mapping_lines(self) -> list[str]:
-        lines = [f"**Sheet:** {self.url}", mapping_status(self.mapping, self.mode),
-                 f"Page {self.page + 1} of {self.pages}"]
-        if len(self.headers) > MAX_HEADER_OPTIONS:
-            lines.append(f"The sheet has {len(self.headers)} columns, the lists show the first {MAX_HEADER_OPTIONS}.")
-        slots = self.cog.post().day_slots(self.guild_id) if self.mode == "fcfs" else None
-        return lines + ["", "**Preview**", *preview_lines(self.cog.sheet_text.get(self.guild_id), self.mapping, slots)]
+    async def show_page(self, interaction: discord.Interaction, page: int):
+        await self.reopen(interaction, picked=self.picked, page=page)
 
-    def build_embed(self) -> discord.Embed:
-        lines = [f"{theme.warnIcon} {self.notice}", ""] if self.notice else []
-        lines += [SETTINGS_INTRO, "", SHARE_LINE, PRIVACY_LINE, ""]
-        if self.url:
-            lines += [*self.mapping_lines(), ""]
-        lines += self.help_lines()
-        return discord.Embed(title=SETTINGS_TITLE, description=fit_lines(lines), color=theme.emColor1)
+    async def detail_picked(self, interaction: discord.Interaction):
+        await self.reopen(interaction, picked=interaction.data["values"][0])
 
-    async def show(self, interaction: discord.Interaction, page: int, notice: str | None = None):
-        await show_view(interaction, SheetSettingsView(self.cog, self.guild_id, self.back, page, notice))
-
-    async def column_chosen(self, interaction: discord.Interaction, key: str, value: str):
-        column = None if value == NOT_IN_SHEET else self.headers[int(value)]
-        store_column(self.cog.svs_conn, self.guild_id, key, column)
-        await self.show(interaction, self.page)
-
-    async def previous_clicked(self, interaction: discord.Interaction):
-        await self.show(interaction, self.page - 1)
-
-    async def next_clicked(self, interaction: discord.Interaction):
-        await self.show(interaction, self.page + 1)
+    async def column_picked(self, interaction: discord.Interaction):
+        value = interaction.data["values"][0]
+        store_column(self.cog.svs_conn, self.guild_id, self.picked,
+                     None if value == NOT_IN_SHEET else self.headers[int(value)])
+        await self.reopen(interaction)
 
     async def link_clicked(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(SheetLinkModal(self.cog, self.guild_id, self.back))
+        await self.cog.ask_link(interaction, self.back)
 
     async def remove_clicked(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        confirm = RemoveSheetConfirmView(self.cog, self.guild_id, interaction, self.back)
-        await interaction.followup.send(embed=confirm.build_embed(), view=confirm, ephemeral=True)
-
-
-class RemoveSheetConfirmView(LeaderConfirmView):
-    def __init__(self, cog, guild_id: int, parent: discord.Interaction, back):
-        super().__init__(cog, parent, back, "Remove Sheet", discord.ButtonStyle.danger)
-        self.guild_id = guild_id
-
-    def build_embed(self) -> discord.Embed:
-        text = ("The bot stops reading the Google Sheet and forgets the column choices. "
-                "Sign-ups that were already imported stay.")
-        return discord.Embed(title=f"{theme.warnIcon} Remove the sheet?", description=text, color=theme.emColor1)
-
-    async def confirm(self, interaction: discord.Interaction):
-        await self.dismiss(interaction)
-        await self.cog.remove_sheet(self.guild_id)
-        await self.update_parent(SheetSettingsView(self.cog, self.guild_id, self.back, notice=SHEET_REMOVED),
-                                 "Google Sheet import: could not update the settings screen after removing the sheet")
-
-
-class SheetProblemsView(LeaderView):
-    def __init__(self, cog, back):
-        super().__init__(cog, timeout=menu_timeout())
-        self.back = back
-        self.add_button("Back", theme.backIcon, self.back_clicked, 0, style=discord.ButtonStyle.primary)
+        async def remove(interaction):
+            await interaction.response.defer()
+            await self.cog.remove_sheet(self.guild_id)
+            await self.reopen(interaction, SHEET_REMOVED)
+        await LeaderConfirmPage(
+            self.cog, "Remove the sheet?", "The bot stops reading the Google Sheet and forgets the column choices. "
+            "Sign-ups that were already imported stay.", "Remove Sheet", remove, self.back_here,
+            theme.trashIcon).display(interaction)
 
 
 def edits_in_place(interaction: discord.Interaction, back) -> bool:
@@ -978,10 +914,16 @@ class MinisterSheet(commands.Cog):
             await post.send_log(run.guild_id, "Google Sheet import", fit_lines(lines), SHEET_ACTOR, "From", "emColor1")
         await post.refresh_days(run.guild_id, [day for day in DAYS if day in run.changed_days])
 
+    async def ask_link(self, interaction: discord.Interaction, back):
+        async def save(interaction, link):
+            await self.link_entered(interaction, link, back)
+        await interaction.response.send_modal(FieldForm("Google Sheet Link", save, link=form_field(
+            "Link of the response sheet", get_setting(self.svs_conn, interaction.guild.id, "sheet_url"), limit=400,
+            hint="https://docs.google.com/spreadsheets/d/...")))
+
     async def open_settings(self, interaction: discord.Interaction, back):
-        guild_id = interaction.guild.id
-        if not get_setting(self.svs_conn, guild_id, "sheet_url"):
-            await interaction.response.send_modal(SheetLinkModal(self, guild_id, back))
+        if not get_setting(self.svs_conn, interaction.guild.id, "sheet_url"):
+            await self.ask_link(interaction, back)
             return
         await defer_screen(interaction, back)
         await self.show_settings_after_defer(interaction, back)
@@ -989,15 +931,12 @@ class MinisterSheet(commands.Cog):
     async def show_settings_after_defer(self, interaction: discord.Interaction, back):
         guild_id = interaction.guild.id
         notice = await self.load_sheet(guild_id)
-        view = SheetSettingsView(self, guild_id, back, notice=notice)
-        await interaction.edit_original_response(content=None, embed=view.build_embed(), view=view)
+        await SheetSettings(self, guild_id, back, notice or "").display(interaction)
 
     async def link_entered(self, interaction: discord.Interaction, text: str, back):
         guild_id = interaction.guild.id
         if export_url(text) is None:
-            view = SheetSettingsView(self, guild_id, back, notice=LINK_REFUSED)
-            await show_privately(interaction, view.build_embed(), view, edits_in_place(interaction, back))
-            return
+            raise ValueError(LINK_REFUSED)
         had_sheet = bool(get_setting(self.svs_conn, guild_id, "sheet_url"))
         set_setting(self.svs_conn, guild_id, "sheet_url", text.strip())
         await defer_screen(interaction, back)
@@ -1014,14 +953,11 @@ class MinisterSheet(commands.Cog):
     async def import_from_panel(self, interaction: discord.Interaction, back):
         await defer_screen(interaction, back)
         report = await self.forced_import(interaction.guild.id)
-        icon = theme.warnIcon if report.failed else theme.verifiedIcon
+        notice = f"{theme.warnIcon if report.failed else theme.verifiedIcon} {report.text()}"
         if back is None:
-            embed = discord.Embed(title=f"{theme.importIcon} Import Now", description=f"{icon} {report.text()}",
-                                  color=theme.emColor1)
-            await interaction.edit_original_response(content=None, embed=embed, view=None)
-            return
-        view = LeaderDaysView(self.leaders(), interaction.guild.id, back, report.text(), icon)
-        await interaction.edit_original_response(content=None, embed=view.build_embed(), view=view)
+            await ui_v2.page(ui_v2.text(notice)).display(interaction)
+        else:
+            await self.leaders().show_days(interaction, back, notice)
 
     async def forced_import(self, guild_id: int) -> ImportReport:
         if not get_setting(self.svs_conn, guild_id, "sheet_url"):
@@ -1033,8 +969,7 @@ class MinisterSheet(commands.Cog):
             return ImportReport(error=IMPORT_FAILED)
 
     async def show_problems(self, interaction: discord.Interaction, back):
-        view = None if back is None else SheetProblemsView(self, back)
-        await show_privately(interaction, problems_embed(self.svs_conn, interaction.guild.id), view,
+        await show_privately(interaction, problems_page(self.svs_conn, interaction.guild.id, back),
                              edits_in_place(interaction, back))
 
 

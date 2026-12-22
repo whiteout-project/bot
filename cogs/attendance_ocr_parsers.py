@@ -13,7 +13,8 @@ from typing import Optional
 
 import discord
 
-from .pimp_my_bot import theme, menu_timeout
+from . import ui_v2
+from .pimp_my_bot import theme, menu_timeout, count_text
 from .permission_handler import can_edit_upload
 from . import alliance_power_changes
 
@@ -1543,10 +1544,7 @@ class OcrUploadSession:
             self.progress_message = status_message
             await self.render_progress()
         else:
-            self.progress_message = await self.channel.send(
-                embed=self.build_progress_embed(),
-                view=_ProgressView(self),
-            )
+            self.progress_message = await ui_v2.send(self.channel, _ProgressView(self))
         await self.add_attachments(attachments)
         self.restart_timer()
 
@@ -1585,15 +1583,10 @@ class OcrUploadSession:
         """Hand the buttons back after a failed review build, with a visible why."""
         if self.progress_message is None:
             return
-        embed = self.build_progress_embed()
-        embed.add_field(
-            name=f"{theme.warnIcon} Could not build the review",
-            value=("Something went wrong assembling the review. Click **Done Uploading** "
-                   "to try again, or re-upload the screenshots."),
-            inline=False,
-        )
         try:
-            await self.progress_message.edit(embed=embed, view=_ProgressView(self))
+            await ui_v2.change(self.progress_message, _ProgressView(
+                self, f"{theme.warnIcon} The review couldn't be put together. Click **Done Uploading** to try again, "
+                      "or upload the screenshots again."))
         except (discord.NotFound, discord.HTTPException):
             pass
 
@@ -1605,14 +1598,9 @@ class OcrUploadSession:
         self.stop_timer()
         if self.progress_message:
             try:
-                await self.progress_message.edit(
-                    embed=discord.Embed(
-                        title=f"{theme.deniedIcon} Upload cancelled",
-                        description="Session cancelled by user." if by_user else "Session timed out with no images.",
-                        color=theme.emColor2,
-                    ),
-                    view=None,
-                )
+                await ui_v2.change(self.progress_message, ui_v2.notice(
+                    "Nothing was saved." if by_user else "No screenshots arrived in time.",
+                    title=f"{theme.deniedIcon} Upload Cancelled"))
             except Exception:
                 pass
 
@@ -1641,45 +1629,22 @@ class OcrUploadSession:
         if self.progress_message is None or self.cancelled:
             return
         try:
-            await self.progress_message.edit(
-                embed=self.build_progress_embed(),
-                view=_ProgressView(self),
-            )
+            await ui_v2.change(self.progress_message, _ProgressView(self))
         except discord.NotFound:
             self.progress_message = None
 
-    def build_progress_embed(self) -> discord.Embed:
-        label = EVENT_TYPES[self.event_type].label if self.event_type in EVENT_TYPES else self.event_type
+    def progress_text(self) -> str:
+        lines = [f"{theme.userIcon} **Uploader:** <@{self.uploader_id}>"]
         if self.current_image_idx is not None and self.known_total_images:
-            bar = self._progress_bar(self.current_image_idx, self.known_total_images)
-            phase_label = "fallback OCR" if self.current_phase == 'fallback' else "running OCR"
-            lang_label = self._short_lang_label(self.current_lang)
-            lang_part = f" ({lang_label})" if lang_label else ""
-            progress_line = (
-                f"{bar} **`{self.current_image_idx} of {self.known_total_images}`** "
-                f"{theme.processingIcon} {phase_label}{lang_part}…\n"
-            )
+            phase = "second try" if self.current_phase == 'fallback' else "reading"
+            language = self._short_lang_label(self.current_lang)
+            lines.append(f"{self._progress_bar(self.current_image_idx, self.known_total_images)} "
+                         f"**{self.current_image_idx} of {self.known_total_images}** "
+                         f"{theme.processingIcon} {phase}{f' ({language})' if language else ''}…")
         else:
             done = min(self.processed_images, self.known_total_images)
-            progress_line = (
-                f"**{theme.importIcon} Images processed:** "
-                f"`{done} of {self.known_total_images}`\n"
-            )
-        embed = discord.Embed(
-            title=f"{theme.documentIcon} Screenshot Upload — {label}",
-            description=(
-                f"{theme.upperDivider}\n"
-                f"**{theme.userIcon} Uploader:** <@{self.uploader_id}>\n"
-                f"{progress_line}"
-                f"{self.extra_progress_lines()}"
-                f"{theme.lowerDivider}\n"
-            ),
-            color=theme.emColor1,
-        )
-        from . import onnx_lifecycle  # low-mem OCR is slow; reassure the uploader
-        if onnx_lifecycle.LOW_MEM_MODE and self.current_image_idx is not None:
-            embed.set_footer(text="Please wait, this can take a while...")
-        return embed
+            lines.append(f"{theme.importIcon} **Images read:** {done} of {self.known_total_images}")
+        return "\n".join(lines) + ("\n" + self.extra_progress_lines()).rstrip()
 
     async def _phase_callback(self, phase: str, lang: str):
         """Update the live OCR phase/language so the progress embed shows which
@@ -1757,29 +1722,19 @@ class OcrUploadSession:
         """Re-post the progress message for a session recovered after a restart."""
         kept = len(getattr(self, 'rows', None) or []) + len(getattr(self, 'result_rows', None) or []) \
             + len(getattr(self, 'registered_rows', None) or [])
-        embed = discord.Embed(
-            title=f"{theme.documentIcon} Recovered your upload",
-            description=(
-                f"{theme.upperDivider}\n"
-                f"The bot restarted mid-upload. **{kept}** parsed entr{'y' if kept == 1 else 'ies'} kept.\n"
-                f"Click **Done Uploading** to review and submit, or re-upload any screenshots that "
-                f"weren't processed yet.\n"
-                f"{theme.lowerDivider}\n"
-            ),
-            color=theme.emColor1,
-        )
-        view = _ProgressView(self)
+        view = _ProgressView(self, f"{theme.refreshIcon} The bot restarted. {count_text(kept, 'row')} kept. Upload the "
+                                   "screenshots that are still missing, or click **Done Uploading**.")
         msg_id = getattr(self, 'progress_message_id', None)
         if msg_id:
             try:
                 msg = await self.channel.fetch_message(msg_id)
-                await msg.edit(embed=embed, view=view)
+                await ui_v2.change(msg, view)
                 self.progress_message = msg
                 self.restart_timer()
                 return
             except (discord.NotFound, discord.HTTPException):
                 pass
-        self.progress_message = await self.channel.send(embed=embed, view=view)
+        self.progress_message = await ui_v2.send(self.channel, view)
         self.restart_timer()
 
     def extra_progress_lines(self) -> str:
@@ -1823,51 +1778,49 @@ async def can_edit_session(session, interaction: discord.Interaction) -> bool:
     return False
 
 
-class _ProgressView(discord.ui.View):
-    def __init__(self, session: OcrUploadSession):
+class _ProgressView(ui_v2.MenuLayout):
+    """An upload while its screenshots are read, with an optional notice on top."""
+
+    def __init__(self, session: OcrUploadSession, notice: str = ""):
         super().__init__(timeout=menu_timeout())
         self.session = session
+        from . import onnx_lifecycle  # low-mem OCR is slow; reassure the uploader
+        slow = onnx_lifecycle.LOW_MEM_MODE and session.current_image_idx is not None
+        cfg = EVENT_TYPES.get(session.event_type)
+        self.show(
+            ui_v2.header(theme.documentIcon, f"Screenshot Upload · {cfg.label if cfg else session.event_type}"),
+            *([ui_v2.text(notice)] if notice else []),
+            ui_v2.text(session.progress_text()),
+            *([ui_v2.note("This can take a while.")] if slow else []),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Done Uploading", self._done, emoji=theme.verifiedIcon,
+                                   style=discord.ButtonStyle.success),
+                      ui_v2.button("Cancel", self._cancel, emoji=theme.deniedIcon, style=discord.ButtonStyle.danger)))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await can_edit_session(self.session, interaction)
 
-    @discord.ui.button(label="Done Uploading", style=discord.ButtonStyle.success,
-                       emoji=f"{theme.verifiedIcon}")
-    async def done(self, interaction: discord.Interaction, _button: discord.ui.Button):
+    async def _done(self, interaction: discord.Interaction):
         await _safe_defer(interaction)
         await self.session.finalize(timed_out=False)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger,
-                       emoji=f"{theme.deniedIcon}")
-    async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button):
+    async def _cancel(self, interaction: discord.Interaction):
         await _safe_defer(interaction)
         await self.session.cancel(by_user=True)
 
     async def on_timeout(self):
-        """Collapse a stuck progress message into a small expiry notice
-        instead of leaving a long counts-list with dead buttons."""
+        """Replaces a stuck progress message, so no dead buttons stay behind."""
         sess = self.session
         if sess.finalized or sess.cancelled or sess.progress_message is None:
             return
         try:
-            await sess.progress_message.edit(
-                embed=discord.Embed(
-                    title=f"{theme.warnIcon} Upload session expired",
-                    description=(
-                        "No activity for a while, so this upload was "
-                        "discarded. **Upload the screenshots again** to "
-                        "start a new session."
-                    ),
-                    color=theme.emColor2,
-                ),
-                view=None,
-            )
+            await ui_v2.change(sess.progress_message, ui_v2.notice(
+                "Nothing happened for a while. Upload the screenshots again to start over.",
+                title=f"{theme.hourglassIcon} Upload Expired"))
         except (discord.NotFound, discord.HTTPException):
             pass
         sess.cog.end_session(sess.channel.id, sess.uploader_id)
 
-
-# ── shared review/summary embed ───────────────────────────────────────────
 
 # ── Power Rankings session ────────────────────────────────────────────────
 
@@ -1941,7 +1894,7 @@ class PowerRankingsSession(OcrUploadSession):
         )
         if self.progress_message:
             try:
-                await self.progress_message.edit(embed=view.build_embed(), view=view)
+                await ui_v2.change(self.progress_message, view)
             except discord.NotFound:
                 pass
 
@@ -2158,7 +2111,7 @@ class _PointsSession(OcrUploadSession):
         )
         if self.progress_message:
             try:
-                await self.progress_message.edit(embed=view.build_embed(), view=view)
+                await ui_v2.change(self.progress_message, view)
             except discord.NotFound:
                 pass
 
@@ -2315,7 +2268,7 @@ class AllianceShowdownSession(OcrUploadSession):
         )
         if self.progress_message:
             try:
-                await self.progress_message.edit(embed=view.build_embed(), view=view)
+                await ui_v2.change(self.progress_message, view)
             except discord.NotFound:
                 pass
 

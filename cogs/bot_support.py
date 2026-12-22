@@ -11,10 +11,14 @@ import zipfile
 import io
 import asyncio
 from datetime import datetime, timezone, timedelta
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout
+from . import ui_v2
+from .pimp_my_bot import theme, menu_timeout
 from .permission_handler import PermissionManager
 
 logger = logging.getLogger('bot')
+
+REPO = "https://github.com/whiteout-project/bot"
+DISCORD = "https://discord.gg/apYByj6K2m"
 
 
 class SupportOperations(commands.Cog):
@@ -23,73 +27,38 @@ class SupportOperations(commands.Cog):
         self.log_path = "log"
         self.version_path = "version"
 
-    @commands.Cog.listener()
-    async def on_interaction(self, interaction: discord.Interaction):
-        if not interaction.type == discord.InteractionType.component:
-            return
-
-        custom_id = interaction.data.get("custom_id", "")
-
-        if custom_id == "back_to_maintenance_from_about":
-            main_menu_cog = self.bot.get_cog("MainMenu")
-            if main_menu_cog:
-                await main_menu_cog.show_maintenance(interaction)
+    async def _to_maintenance(self, interaction: discord.Interaction):
+        await self.bot.get_cog("MainMenu").show_maintenance(interaction)
 
     async def show_about_menu(self, interaction: discord.Interaction):
         """Display the About Project information."""
-        about_embed = discord.Embed(
-            title=f"{theme.infoIcon} About Whiteout Project",
-            description=(
-                f"**Open Source Bot**\n"
-                f"{theme.upperDivider}\n"
-                f"This is an open source Discord bot for Whiteout Survival.\n"
-                f"The project is community-driven and freely available for everyone.\n\n"
-                f"{theme.documentIcon} **Documentation:** [Wiki](https://github.com/whiteout-project/bot/wiki)\n"
-                f"{theme.linkIcon} **Repository:** [GitHub](https://github.com/whiteout-project/bot)\n"
-                f"{theme.chatIcon} **Community:** [Discord](https://discord.gg/apYByj6K2m)\n\n"
-                f"☕ **Like the bot?** [Buy me a coffee](https://buymeacoffee.com/justncodes)\n\n"
-                f"**Contributing**\n"
-                f"{theme.middleDivider}\n"
-                f"Contributions are welcome! Please check our GitHub repository "
-                f"to report issues, suggest features, or submit pull requests.\n\n"
-            ),
-            color=discord.Color.green()
-        )
-
-        about_embed.set_footer(text=f"Made with {theme.heartIcon} by the WOSLand Bot Team.")
-
-        view = discord.ui.View(timeout=menu_timeout())
-        view.add_item(discord.ui.Button(
-            label="Back",
-            emoji=f"{theme.backIcon}",
-            style=discord.ButtonStyle.secondary,
-            custom_id="back_to_maintenance_from_about"
-        ))
-
-        await safe_edit_message(interaction, embed=about_embed, view=view, content=None)
+        view = ui_v2.MenuLayout(timeout=menu_timeout())
+        view.show(
+            ui_v2.header(theme.infoIcon, "About Whiteout Project"),
+            ui_v2.text("An open source Discord bot for Whiteout Survival, made by its community and free for everyone."),
+            ui_v2.text(f"{theme.documentIcon} **Documentation:** [Wiki]({REPO}/wiki)\n"
+                       f"{theme.linkIcon} **Code:** [GitHub]({REPO})\n"
+                       f"{theme.chatIcon} **Community:** [Discord]({DISCORD})\n"
+                       f"☕ **Like the bot?** [Buy me a coffee](https://buymeacoffee.com/justncodes)"),
+            ui_v2.separator(),
+            ui_v2.text("**Contributing**\nReport issues, suggest features or send pull requests on GitHub."),
+            ui_v2.note(f"Made with {theme.heartIcon} by the WOSLand Bot Team."),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._to_maintenance, emoji=theme.backIcon)))
+        await view.display(interaction)
 
     async def show_support_info(self, interaction: discord.Interaction):
-        support_embed = discord.Embed(
-            title=f"{theme.robotIcon} Bot Support Information",
-            description=(
-                "If you need help with the bot or are experiencing any issues, "
-                "please feel free to ask on our [Discord](https://discord.gg/apYByj6K2m)\n\n"
-                "**Additional resources:**\n"
-                "**GitHub Repository:** [Whiteout Project](https://github.com/whiteout-project/bot)\n"
-                "**Issues & Bug Reports:** [GitHub Issues](https://github.com/whiteout-project/bot/issues)\n\n"
-                "This bot is open source and maintained by the WOSLand community. "
-                "You can report bugs, request features, or contribute to the project "
-                "through our Discord or GitHub repository.\n\n"
-                "For technical support, please make sure to provide "
-                "detailed information about your problem."
-            ),
-            color=theme.emColor1
-        )
-
-        await safe_edit_message(
-            interaction, embed=support_embed,
-            view=_BackToMaintenanceView(self), content=None
-        )
+        view = ui_v2.MenuLayout(timeout=menu_timeout())
+        view.show(
+            ui_v2.header(theme.supportIcon, "Request Support"),
+            ui_v2.text(f"Ask for help on our [Discord]({DISCORD}), or report a bug on [GitHub]({REPO}/issues).\n"
+                       f"Describe the problem in detail and add the log file."),
+            ui_v2.separator(),
+            ui_v2.setting_row(theme.documentIcon, "Gather Logs", "The bot sends you its recent logs as a file",
+                              ui_v2.button("Gather", self.gather_support_logs, style=discord.ButtonStyle.primary)),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._to_maintenance, emoji=theme.backIcon)))
+        await view.display(interaction)
 
     async def gather_support_logs(self, interaction: discord.Interaction):
         """Gather recent logs and bot info into a zip file"""
@@ -257,31 +226,6 @@ class SupportOperations(commands.Cog):
         lines.append("=" * 50)
 
         return "\n".join(lines)
-
-
-class _BackToMaintenanceView(discord.ui.View):
-    """Request Support page nav: lets the admin gather a log bundle for support
-    before heading back to Maintenance."""
-
-    def __init__(self, cog):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-
-    @discord.ui.button(label="Gather Logs", emoji=f"{theme.documentIcon}",
-                       style=discord.ButtonStyle.primary)
-    async def gather_logs(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.cog.gather_support_logs(interaction)
-
-    @discord.ui.button(label="Back", emoji=f"{theme.backIcon}",
-                       style=discord.ButtonStyle.secondary)
-    async def back(self, interaction: discord.Interaction, button: discord.ui.Button):
-        main_menu = self.cog.bot.get_cog("MainMenu")
-        if main_menu:
-            await main_menu.show_maintenance(interaction)
-        else:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Main Menu module not found.", ephemeral=True
-            )
 
 
 async def setup(bot):

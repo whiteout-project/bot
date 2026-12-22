@@ -8,8 +8,8 @@ import logging
 from datetime import datetime, timezone
 from .pimp_my_bot import theme
 from .alliance_member_edit import new_member_name
-from .bot_level_mapping import LEVEL_MAPPING, format_furnace_level
-from . import alliance_api_sync
+from .bot_level_mapping import format_furnace_level
+from . import alliance_api_sync, ui_v2
 from .permission_handler import PermissionManager
 
 logger = logging.getLogger('alliance')
@@ -39,7 +39,6 @@ class WCommand(commands.Cog):
         self.conn = sqlite3.connect('db/changes.sqlite', timeout=30.0, check_same_thread=False)
         self.c = self.conn.cursor()
         
-        self.level_mapping = LEVEL_MAPPING
 
     async def cog_unload(self):
         if hasattr(self, 'conn'):
@@ -75,16 +74,12 @@ class WCommand(commands.Cog):
             print(f"Autocomplete could not be loaded: {e}")
             return []
 
-
     async def fetch_user_info(self, interaction: discord.Interaction, fid: str):
         try:
             await interaction.response.defer(thinking=True)
             stored = await asyncio.to_thread(self._read_stored, fid)
-            if stored:
-                embed = stored_profile_embed(fid, *stored)
-            else:
-                embed = await self._live_profile_embed(fid, interaction.user.id)
-            await interaction.followup.send(embed=embed)
+            profile = stored_profile(fid, *stored) if stored else await self._live_profile(fid, interaction.user.id)
+            await ui_v2.send(interaction.followup, profile)
         except Exception as e:
             logger.error(f"Error fetching user info for ID {fid}: {e}")
             await interaction.followup.send("An error occurred while fetching user info.")
@@ -108,25 +103,25 @@ class WCommand(commands.Cog):
             alliance_name = found[0] if found else None
         return row, alliance_name
 
-    async def _live_profile_embed(self, fid: str, user_id: int) -> discord.Embed:
+    async def _live_profile(self, fid: str, user_id: int) -> ui_v2.MenuLayout:
         is_admin, _ = await asyncio.to_thread(PermissionManager.is_admin, user_id)
         if not is_admin:
-            return _not_found_embed(NOT_IN_AN_ALLIANCE)
+            return _not_found(NOT_IN_AN_ALLIANCE)
         api_on = await alliance_api_sync.api_available_async()
         found = (await alliance_api_sync.lookup_via_bot(self.bot, fid)).values if api_on else None
         if found:
-            return live_profile_embed(fid, found)
+            return live_profile(fid, found)
         text = f"{NOT_IN_AN_ALLIANCE} {ADD_THEM}"
-        return _not_found_embed(f"{text}\n{LOOKUP_FAILED}" if api_on else text)
+        return _not_found(f"{text}\n{LOOKUP_FAILED}" if api_on else text)
 
 
 NOT_IN_AN_ALLIANCE = "This player isn't in any of your alliances yet."
-ADD_THEM = "Add them from Alliances, then Manage Members, then Add Members, and /w will show their profile."
+ADD_THEM = "Pick your alliance under Alliances and add them in Manage Members, and /w will show their profile."
 LOOKUP_FAILED = "Player Sync couldn't look them up right now."
 
 
-def _not_found_embed(text) -> discord.Embed:
-    return discord.Embed(description=f"{theme.infoIcon} {text}", color=theme.emColor1)
+def _not_found(text) -> ui_v2.MenuLayout:
+    return ui_v2.page(ui_v2.text(f"{theme.infoIcon} {text}"))
 
 
 def render_fields(entries) -> str:
@@ -155,33 +150,25 @@ def api_entries(furnace_lv, power, power_age="", troops=None) -> list:
     ]
 
 
-def profile_embed(title: str, fid, state, entries, footer: str, avatar_url=None) -> discord.Embed:
-    header = (
-        f"{theme.upperDivider}\n"
-        f"**{theme.fidIcon} ID:** `{fid}`\n"
-        f"**{theme.globeIcon} State:** `{state if state is not None else 'unknown'}`\n"
-        f"{theme.middleDivider}\n"
-    )
-    embed = discord.Embed(
-        title=title,
-        description=f"{header}{render_fields(entries)}{theme.lowerDivider}\n",
-        color=theme.emColor1,
-    )
-    if avatar_url and avatar_url.startswith(("http://", "https://")):
-        embed.set_thumbnail(url=avatar_url)
-    embed.set_footer(text=footer)
-    return embed
+def profile_page(name: str, fid, state, entries, source: str, avatar_url=None) -> ui_v2.MenuLayout:
+    title = ui_v2.header(theme.userIcon, name)
+    facts = ui_v2.text(render_fields([
+        (f"{theme.fidIcon} ID", f"`{fid}`"),
+        (f"{theme.globeIcon} State", f"`{state if state is not None else 'unknown'}`"), *entries]))
+    has_picture = avatar_url and avatar_url.startswith(("http://", "https://"))
+    top = [discord.ui.Section(title, facts, accessory=discord.ui.Thumbnail(avatar_url))] if has_picture else [title, facts]
+    return ui_v2.page(*top, ui_v2.separator(), ui_v2.note(source))
 
 
-def live_profile_embed(fid, found: dict) -> discord.Embed:
+def live_profile(fid, found: dict) -> ui_v2.MenuLayout:
     entries = api_entries(found.get("furnace_lv"), found.get("power"), troops=found)
-    return profile_embed(
-        f"{theme.userIcon} {new_member_name(found.get('nickname'), fid)}", fid, found.get("kid"),
+    return profile_page(
+        new_member_name(found.get('nickname'), fid), fid, found.get("kid"),
         entries, f"Live lookup {theme.verifiedIcon}", found.get("avatar_url"),
     )
 
 
-def stored_profile_embed(fid, row, alliance_name) -> discord.Embed:
+def stored_profile(fid, row, alliance_name) -> ui_v2.MenuLayout:
     (nickname, kid, _alliance, power_val, power_ts, combat_power_val, combat_power_ts,
      discord_id_val, discord_id_ts, furnace_lv, avatar_url, synced_at, *troop_values) = row
     power_age = _relative_age(power_ts)
@@ -197,9 +184,8 @@ def stored_profile_embed(fid, row, alliance_name) -> discord.Embed:
          if discord_id_val else None),
         (f"{theme.timeIcon} Last synced", synced or None),
     ]
-    footer = f"Stored profile {theme.verifiedIcon}"
-    return profile_embed(f"{theme.userIcon} {new_member_name(nickname, fid)}", fid, kid, entries,
-                         footer, avatar_url)
+    return profile_page(new_member_name(nickname, fid), fid, kid, entries, f"Stored profile {theme.verifiedIcon}",
+                        avatar_url)
 
 
 async def setup(bot):

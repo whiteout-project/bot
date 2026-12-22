@@ -80,14 +80,14 @@ def test_rank_line_latin_names_unchanged():
     row = {"name": "Virlix", "fid": 1, "no_shows": 2, "attended": 1,
            "excused": 0, "rate": 0.66, "display_name": "Virlix"}
     line = ns._format_rank_line(1, row)
-    assert line == "**1.** Virlix (`1`) - 2 no-shows | 1 attended | 0 excused (66%)"
+    assert line == "**1.** Virlix `1` · **2 no-shows** (66%) · 1 attended · 0 excused"
 
 
 def test_filter_keys_match_stored_session_keys():
     """The ranking filter must use the keys sessions store, not UI labels -
     labels here made the No-Shows list permanently empty in production."""
     assert ns.NO_SHOW_EVENT_TYPES == ["foundry_battle", "canyon_clash"]
-    assert ns._EVENT_LABELS == ["Both", "Foundry", "Canyon Clash"]
+    assert ns._EVENT_LABELS == ["All events", "Foundry", "Canyon Clash"]
 
 
 def test_event_and_status_filters(db):

@@ -1,9 +1,5 @@
-"""complete_booking must never lose a member's existing appointment.
-
-The reschedule-conflict path deleted the old booking, then queried the users
-table on the svs.sqlite cursor (no such table there) - the OperationalError
-skipped the re-add, and the uncommitted DELETE was flushed by the next commit
-on the connection, silently erasing the appointment.
+"""Booking from the menu must never lose a member's existing appointment, and the lists and logs
+show the same names and tags everywhere.
 """
 import asyncio
 import importlib
@@ -16,6 +12,7 @@ import pytest
 from harness import make_player_sync_dbs
 
 GUILD = 1
+USER = SimpleNamespace(id=7, display_name="Admin")
 
 mm = importlib.import_module("cogs.minister_menu")
 ms = importlib.import_module("cogs.minister_schedule")
@@ -46,91 +43,69 @@ def _dbs():
     return svs, users, alliance
 
 
+def _log_post(svs, users, alliance):
+    post = mp.MinisterPost.__new__(mp.MinisterPost)
+    post.svs_conn, post.users_conn, post.alliance_conn = svs, users, alliance
+    post.logged, post.changes = [], []
+
+    async def log_change(guild_id, action_type, user, **details):
+        post.changes.append(details)
+
+    async def send_log(guild_id, title, text, *_, **__):
+        post.logged.append(text)
+
+    async def refresh_days(guild_id, days):
+        return True
+    post.send_log, post.refresh_days = send_log, refresh_days
+    post.bot = SimpleNamespace(get_cog=lambda name: SimpleNamespace(log_change=log_change))
+    return post
+
+
 def _mk_cog(svs, users, alliance):
+    """The menu cog, and the post cog that keeps what was logged."""
     cog = mm.MinisterMenu.__new__(mm.MinisterMenu)
-    cog.svs_conn = svs
-    cog.svs_cursor = svs.cursor()
-    cog.users_conn = users
-    cog.users_cursor = users.cursor()
-    cog.alliance_conn = alliance
-    cog.bot = SimpleNamespace(get_cog=lambda name: None)
-    results = []
-
-    async def fetch_user_data(fid):
-        return {"data": None}
-
-    async def show_filtered(interaction, activity, msg, is_error=False):
-        results.append((msg, is_error))
-
-    cog.fetch_user_data = fetch_user_data
-    cog.show_filtered_user_select_with_message = show_filtered
-    return cog, results
+    cog.svs_conn, cog.users_conn, cog.alliance_conn = svs, users, alliance
+    post = _log_post(svs, users, alliance)
+    cog.bot = SimpleNamespace(get_cog=lambda name: post)
+    return cog, post
 
 
-def _interaction():
-    sent = []
+def _add(svs, fid, time, alliance=5, tag=None, source=None):
+    svs.execute("INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance, alliance_tag, source) "
+                "VALUES (?, ?, 'Construction', ?, ?, ?, ?)", (GUILD, fid, time, alliance, tag, source))
+    svs.commit()
 
-    async def followup_send(*a, **k):
-        sent.append(a or k)
 
-    return SimpleNamespace(
-        guild=SimpleNamespace(id=GUILD),
-        response=SimpleNamespace(is_done=lambda: True),
-        followup=SimpleNamespace(send=followup_send),
-        user=SimpleNamespace(display_name="Admin", avatar=None),
-    ), sent
+def _times(svs, fid=1):
+    return svs.execute("SELECT time FROM appointments WHERE fid = ? AND appointment_type = 'Construction'", (fid,)).fetchall()
+
+
+def _book(cog, time, fid=1):
+    return asyncio.run(cog.book(USER, GUILD, "Construction", fid, time))
+
+
+def _remove(cog, time, fid=1):
+    return asyncio.run(cog.remove_booking(USER, GUILD, "Construction", fid, time))
 
 
 def test_conflict_on_reschedule_keeps_old_booking():
     svs, users, alliance = _dbs()
-    svs.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 1, 'Construction', '10:00', 5)")
-    svs.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 2, 'Construction', '14:00', 5)")
-    svs.commit()
-    cog, results = _mk_cog(svs, users, alliance)
-    inter, sent = _interaction()
-
-    asyncio.run(cog.complete_booking(inter, "Construction", "1", "14:00"))
-
-    assert results and results[0][1] is True, "must return to selection with an error"
-    assert "14:00" in results[0][0]
+    _add(svs, 1, "10:00")
+    _add(svs, 2, "14:00")
+    cog, post = _mk_cog(svs, users, alliance)
+    notice = _book(cog, "14:00")
+    assert "14:00 was just taken" in notice and post.logged == []
     # The next commit on svs_conn must not flush a leftover DELETE.
     svs.commit()
-    row = svs.execute(
-        "SELECT time FROM appointments WHERE fid=1 AND appointment_type='Construction'"
-    ).fetchone()
-    assert row == ("10:00",), "conflict must leave the old booking untouched"
-
-
-def test_repick_own_slot_succeeds():
-    svs, users, alliance = _dbs()
-    svs.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 1, 'Construction', '10:00', 5)")
-    svs.commit()
-    cog, results = _mk_cog(svs, users, alliance)
-    inter, sent = _interaction()
-
-    asyncio.run(cog.complete_booking(inter, "Construction", "1", "10:00"))
-
-    assert results and results[0][1] is False, f"own slot re-pick must not error: {results}"
-    row = svs.execute(
-        "SELECT time FROM appointments WHERE fid=1 AND appointment_type='Construction'"
-    ).fetchone()
-    assert row == ("10:00",)
+    assert _times(svs) == [("10:00",)], "conflict must leave the old booking untouched"
 
 
 def test_reschedule_moves_booking():
     svs, users, alliance = _dbs()
-    svs.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 1, 'Construction', '10:00', 5)")
-    svs.commit()
-    cog, results = _mk_cog(svs, users, alliance)
-    inter, sent = _interaction()
-
-    asyncio.run(cog.complete_booking(inter, "Construction", "1", "11:00"))
-
-    assert results and results[0][1] is False
-    rows = svs.execute(
-        "SELECT time FROM appointments WHERE fid=1 AND appointment_type='Construction'"
-    ).fetchall()
-    assert rows == [("11:00",)], "old slot must be replaced by the new one"
+    _add(svs, 1, "10:00")
+    cog, _ = _mk_cog(svs, users, alliance)
+    assert "Moved Alice from 10:00 to 11:00." in _book(cog, "11:00")
+    assert _times(svs) == [("11:00",)], "old slot must be replaced by the new one"
 
 
 def test_generate_time_list_survives_deleted_account():
@@ -150,18 +125,6 @@ def test_generate_time_list_survives_deleted_account():
 
     joined = "\n".join(time_list)
     assert "123" in joined
-
-
-def test_unregistered_user_reports_cleanly():
-    svs, users, alliance = _dbs()
-    cog, results = _mk_cog(svs, users, alliance)
-    inter, sent = _interaction()
-
-    asyncio.run(cog.complete_booking(inter, "Construction", "999", "10:00"))
-
-    assert sent, "must inform the admin via followup (response is already deferred)"
-    assert "not registered" in str(sent[0])
-    assert svs.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
 
 
 # --- Player Sync in the minister menus ------------------------------------------------------
@@ -211,14 +174,9 @@ def test_names_guide_promises_names_only_when_auto_sync_fills_them(sync_dbs, ena
 
 def test_reschedule_keeps_tag_and_source():
     svs, users, alliance = _dbs()
-    svs.execute("INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance, alliance_tag, source) "
-                f"VALUES ({GUILD}, 1, 'Construction', '10:00', 5, 'SiR', 'button')")
-    svs.commit()
-    cog, results = _mk_cog(svs, users, alliance)
-    inter, sent = _interaction()
-
-    asyncio.run(cog.complete_booking(inter, "Construction", "1", "11:00"))
-
+    _add(svs, 1, "10:00", tag="SiR", source="button")
+    cog, _ = _mk_cog(svs, users, alliance)
+    _book(cog, "11:00")
     row = svs.execute("SELECT time, alliance_tag, source FROM appointments WHERE fid=1").fetchone()
     assert row == ("11:00", "SiR", "button")
 
@@ -302,58 +260,23 @@ def test_archive_save_keeps_signup_names_and_tags(tmp_path, monkeypatch):
 # --- Shared display helpers in the admin logs -----------------------------------------------
 
 
-def _log_post(svs, users, alliance, schedule):
-    post = mp.MinisterPost.__new__(mp.MinisterPost)
-    post.svs_conn, post.users_conn, post.alliance_conn = svs, users, alliance
-    post.bot = SimpleNamespace(get_cog=lambda name: schedule if name == "MinisterSchedule" else None)
-    post.logged, post.refreshed = [], []
-
-    async def post_log(guild_id, embed, user=None, verb=None):
-        if user is not None:
-            mp.set_actor(embed, user, verb)
-        post.logged.append(embed)
-
-    async def refresh_days(guild_id, days):
-        post.refreshed.extend(days)
-        return True
-    post.post_log, post.refresh_days = post_log, refresh_days
-    return post
-
-
-def _logging_cog(svs, users, alliance):
-    cog, results = _mk_cog(svs, users, alliance)
-    changes = []
-
-    async def log_change(guild_id, action_type, user, **details):
-        changes.append(details)
-    schedule = SimpleNamespace(log_change=log_change)
-    post = _log_post(svs, users, alliance, schedule)
-    cogs = {"MinisterSchedule": schedule, "MinisterPost": post}
-    cog.bot = SimpleNamespace(get_cog=cogs.get)
-    return cog, post.logged, changes
-
-
 def test_booking_log_uses_shared_name_and_tag():
     svs, users, alliance = _dbs()
-    cog, embeds, changes = _logging_cog(svs, users, alliance)
-    inter, _ = _interaction()
-    asyncio.run(cog.complete_booking(inter, "Construction", "1", "11:00"))
-    assert embeds[0].description == "[TestAlli] Alice (1) at 11:00"
-    assert changes[0]["alliance_name"] == "TestAlli"
+    cog, post = _mk_cog(svs, users, alliance)
+    assert "Booked Alice at 11:00." in _book(cog, "11:00")
+    assert post.logged == ["[TestAlli] Alice (1) at 11:00"]
+    assert post.changes[0]["alliance_name"] == "TestAlli"
 
 
-def test_clear_reservation_works_for_signup_only_player():
+def test_removing_works_for_signup_only_player():
     svs, users, alliance = _dbs()
     signup.upsert_player(svs, 99, nickname="Outsider", alliance_tag="ABC")
-    svs.execute("INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance, alliance_tag) "
-                f"VALUES ({GUILD}, 99, 'Construction', '10:00', 0, 'ABC')")
-    svs.commit()
-    cog, embeds, changes = _logging_cog(svs, users, alliance)
-    inter, sent = _interaction()
-    asyncio.run(cog.clear_user_reservation(inter, "Construction", "99", "10:00"))
-    assert not sent and svs.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
-    assert embeds[0].description == "[ABC] Outsider (99) was at 10:00"
-    assert changes[0]["nickname"] == "Outsider"
+    _add(svs, 99, "10:00", alliance=0, tag="ABC")
+    cog, post = _mk_cog(svs, users, alliance)
+    assert "Removed Outsider from 10:00." in _remove(cog, "10:00", fid=99)
+    assert _times(svs, 99) == []
+    assert post.logged == ["[ABC] Outsider (99) was at 10:00"]
+    assert post.changes[0]["nickname"] == "Outsider" and post.changes[0]["old_time"] == "10:00"
 
 
 def test_minister_list_prefers_the_booking_tag():
@@ -421,73 +344,29 @@ def test_archive_screen_reads_the_stored_tag(tmp_path, monkeypatch):
         cog.users_conn.close()
 
 
-def _run_update_names(cog, text):
-    async def go():
-        modal = mm.UpdateNamesModal(cog, GUILD, "Construction", text)
-        modal.lines_input._value = text
-        edited = []
-
-        async def edit_message(**kwargs):
-            edited.append(kwargs)
-        inter = SimpleNamespace(user=SimpleNamespace(id=1), response=SimpleNamespace(edit_message=edit_message))
-        await modal.on_submit(inter)
-        return edited
-    return asyncio.run(go())
-
-
 def test_update_names_saves_signup_only_players(sync_dbs):
     svs, users, alliance = _dbs()
     _stored_user(1)
     cog, _ = _mk_cog(svs, users, alliance)
     cog.users_conn = sqlite3.connect("db/users.sqlite")
-
-    async def permissions(user_id):
-        return True, True, []
-    cog.get_admin_permissions = permissions
-    svs.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 99, 'Construction', '10:00', 0)")
+    _add(svs, 99, "10:00", alliance=0)
     signup.save_application(svs, GUILD, 98, "Research Day", 0, 24, {}, "button", "2026-11-15T12:00:00")
-    edited = _run_update_names(cog, "99, Outsider\n98, Applicant\n55, Stranger\n1, Alice")
+    notice = cog.save_names(GUILD, "Construction", "99, Outsider\n98, Applicant\n55, Stranger\n1, Alice\nnonsense")
     assert signup.get_player(svs, 99)["nickname"] == "Outsider"
     assert signup.get_player(svs, 98)["nickname"] == "Applicant"
     assert signup.get_player(svs, 55) is None and signup.get_player(svs, 1) is None
-    description = edited[0]["embed"].description
-    assert "Updated 3 name(s)" in description and "weren't saved: 55" in description
+    assert "Updated 3 names" in notice and "Skipped 1 line" in notice and "weren't saved: 55" in notice
     cog.users_conn.close()
 
 
-def test_clear_confirmation_edits_the_menu_in_place(sync_dbs):
+def test_clearing_a_day_from_the_settings_removes_its_bookings():
     svs, users, alliance = _dbs()
-    svs.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 1, 'Construction', '10:00', 5)")
-    svs.execute("CREATE TABLE IF NOT EXISTS reference (context TEXT, context_id INTEGER)")
-    svs.commit()
-    cog, _ = _mk_cog(svs, users, alliance)
-    schedule = ms.MinisterSchedule.__new__(ms.MinisterSchedule)
-    schedule.svs_conn, schedule.users_conn, schedule.alliance_conn = svs, users, alliance
-    schedule.svs_cursor = svs.cursor()
-    cogs = {"MinisterSchedule": schedule, "MinisterPost": _log_post(svs, users, alliance, schedule)}
-    schedule.bot = cog.bot = SimpleNamespace(get_cog=cogs.get)
-
-    async def go():
-        view = mm.ClearConfirmationView(cog.bot, cog, "Construction", True, [], 1)
-        edited, sent = [], []
-
-        async def defer():
-            pass
-
-        async def edit_original_response(**kwargs):
-            edited.append(kwargs)
-
-        async def followup_send(*args, **kwargs):
-            sent.append(kwargs)
-        inter = SimpleNamespace(guild=SimpleNamespace(id=GUILD), response=SimpleNamespace(defer=defer), edit_original_response=edit_original_response,
-                                followup=SimpleNamespace(send=followup_send),
-                                user=SimpleNamespace(display_name="Admin", avatar=None))
-        await view.confirm_button.callback(inter)
-        return edited, sent
-    edited, sent = asyncio.run(go())
-    assert not sent and edited and edited[0]["content"] is None
-    assert "Cleared all 1 appointments" in edited[0]["embed"].description
-    assert svs.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
+    _add(svs, 1, "10:00")
+    cog = _schedule_cog(svs, users, alliance)
+    post = _log_post(svs, users, alliance)
+    cog.bot = SimpleNamespace(get_cog=lambda name: post)
+    assert asyncio.run(cog.clear_day(GUILD, "Construction", USER)) == 1
+    assert _times(svs) == [] and "10:00" in post.logged[0]
 
 
 def _applicant(svs, fid, draft):
@@ -504,8 +383,7 @@ def test_menu_booking_keeps_the_applicant_draft_in_step():
     svs, users, alliance = _dbs()
     _applicant(svs, 1, "09:00")
     cog, _ = _mk_cog(svs, users, alliance)
-    inter, _ = _interaction()
-    asyncio.run(cog.complete_booking(inter, "Construction", "1", "11:00"))
+    _book(cog, "11:00")
     assert _draft(svs, 1) == "11:00"
 
 
@@ -519,28 +397,9 @@ def test_minister_add_booking_keeps_the_applicant_draft_in_step():
     assert _draft(svs, 1) == "11:00" and signup.player_tag(svs, 1) == "SiR"
 
 
-def test_clear_reservation_refuses_when_the_player_moved_meanwhile():
+def test_removing_is_refused_when_the_player_moved_meanwhile():
     svs, users, alliance = _dbs()
-    svs.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 1, 'Construction', '11:00', 5)")
-    svs.commit()
-    cog, embeds, changes = _logging_cog(svs, users, alliance)
-    shown = []
-
-    async def show_filtered(interaction, activity, msg, is_error=False):
-        shown.append((msg, is_error))
-    cog.show_filtered_user_select_with_message = show_filtered
-    inter, _ = _interaction()
-    asyncio.run(cog.clear_user_reservation(inter, "Construction", "1", "10:00"))
-    assert svs.execute("SELECT time FROM appointments WHERE fid = 1").fetchone() == ("11:00",)
-    assert embeds == [] and changes == [] and shown[0][1] and "no longer at 10:00" in shown[0][0]
-
-
-def test_clear_reservation_logs_the_old_time():
-    svs, users, alliance = _dbs()
-    svs.execute(f"INSERT INTO appointments (guild_id, fid, appointment_type, time, alliance) VALUES ({GUILD}, 1, 'Construction', '11:00', 5)")
-    svs.commit()
-    cog, embeds, changes = _logging_cog(svs, users, alliance)
-    cog.show_filtered_user_select_with_message = lambda *args, **kwargs: asyncio.sleep(0)
-    inter, _ = _interaction()
-    asyncio.run(cog.clear_user_reservation(inter, "Construction", "1", "11:00"))
-    assert changes[0]["old_time"] == "11:00" and svs.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
+    _add(svs, 1, "11:00")
+    cog, post = _mk_cog(svs, users, alliance)
+    assert "Alice is no longer at 10:00" in _remove(cog, "10:00")
+    assert _times(svs) == [("11:00",)] and post.logged == [] and post.changes == []

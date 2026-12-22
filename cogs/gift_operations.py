@@ -13,11 +13,12 @@ import traceback
 import logging
 from urllib3.util.retry import Retry
 from .gift_operationsapi import GiftCodeAPI
-from .pimp_my_bot import theme, safe_edit_message
+from .pimp_my_bot import theme
 from . import alliance_api_sync
 from . import gift_redemption
 from . import gift_state_resolver
 from . import onnx_lifecycle
+from . import ui_v2
 from . import alliance_member_states
 from . import process_queue
 from . import gift_channels
@@ -359,36 +360,7 @@ class GiftOperations(commands.Cog):
     # ── Menu entry point ──────────────────────────────────────────────
 
     async def show_gift_menu(self, interaction: discord.Interaction):
-        gift_menu_embed = discord.Embed(
-            title=f"{theme.giftIcon} Gift Code Operations",
-            description=(
-                "Here you can manage everything related to gift code redemption.\n\n"
-                "The bot automatically retrieves new gift codes from our distribution API. "
-                f"Codes are validated periodically, and automatically removed if they become invalid.\n\n"
-                f"If you're new here, you'll want to head to **Settings** and configure some things:\n"
-                f"- If you want codes to be automatically redeemed, go to **Auto Redemption** and enable it.\n"
-                f"- You can set up a channel via **Channel Management** where the bot will scan for new codes.\n"
-                f"- You can also adjust the order in which alliances redeem gift codes via **Redemption Priority**.\n\n"
-                f"**Available Operations**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.giftIcon} **Add Gift Code**\n"
-                f"└ Manually input a new gift code\n\n"
-                f"{theme.listIcon} **List Gift Codes**\n"
-                f"└ View all active, valid codes\n\n"
-                f"{theme.targetIcon} **Redeem Gift Code**\n"
-                f"└ Redeem gift code(s) for one or more alliances\n\n"
-                f"{theme.archiveIcon} **Redemption History**\n"
-                f"└ See which accounts redeemed, already had, or failed a code\n\n"
-                f"{theme.settingsIcon} **Settings**\n"
-                f"└ Set up a gift code channel, configure auto redemption, and more...\n\n"
-                f"{theme.trashIcon} **Delete Gift Code**\n"
-                f"└ Remove existing codes (rarely needed)\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
-        view = GiftView(self, interaction.user.id)
-        await safe_edit_message(interaction, embed=gift_menu_embed, view=view)
+        await GiftView(self, interaction.user.id).display(interaction)
 
     # ── Delegation to gift_redemption ─────────────────────────────────
 
@@ -510,22 +482,14 @@ class GiftOperations(commands.Cog):
             if not missing and not unbound:
                 return
             bindable = sum(1 for r in unbound if r["proposed_kid"] is not None)
-            embed = discord.Embed(
-                title=f"{theme.warnIcon} Member States Need Attention",
-                description=(
-                    "Gift code redemption now requires each member's state.\n\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.membersIcon} **Members missing a state:** `{len(missing)}`\n"
-                    f"{theme.allianceIcon} **Unbound alliances:** `{len(unbound)}` ({bindable} auto-bindable)\n"
-                    f"{theme.lowerDivider}\n\n"
-                    "Open **Alliance Management -> Member States**: give alliances their state "
-                    "under **Alliance States**, then fix members under **Members to Fix**. "
-                    "Members that already have a correct state redeem fine."
-                ),
-                color=theme.emColor2,
-            )
-            from . import gift_redemption
-            await gift_redemption._dm_global_admins(self, embed)
+            await gift_redemption._dm_global_admins(self, ui_v2.post(
+                f"{theme.warnIcon} Member States Need Attention",
+                "Gift codes can only be redeemed for members whose state is known.",
+                f"{theme.membersIcon} **Members missing a state:** `{len(missing)}`\n"
+                f"{theme.allianceIcon} **Alliances without a state:** `{len(unbound)}` ({bindable} can be set automatically)",
+                ui_v2.separator(),
+                "Open **Alliances** and then **Member States**. Set alliances under **Alliance States**, "
+                "then fix members under **Members to Fix**.", color=theme.emColor4))
         except Exception as e:
             self.logger.exception(f"Error sending state-migration nudge: {e}")
 
@@ -560,20 +524,8 @@ class GiftOperations(commands.Cog):
 
     # ── Delegation to gift_channels ───────────────────────────────────
 
-    async def setup_gift_channel(self, interaction):
-        return await gift_channels.setup_gift_channel(self, interaction)
-
-    async def manage_channel_settings(self, interaction):
-        return await gift_channels.manage_channel_settings(self, interaction)
-
-    async def delete_gift_channel(self, interaction):
-        return await gift_channels.delete_gift_channel(self, interaction)
-
-    async def delete_gift_channel_for_alliance(self, interaction, alliance_id):
-        return await gift_channels.delete_gift_channel_for_alliance(self, interaction, alliance_id)
-
-    async def channel_history_scan(self, interaction):
-        return await gift_channels.channel_history_scan(self, interaction)
+    async def show_alliance_settings(self, interaction):
+        return await gift_channels.show_alliance_settings(self, interaction)
 
     # ── Delegation to gift_settings ───────────────────────────────────
 
@@ -592,14 +544,8 @@ class GiftOperations(commands.Cog):
     async def show_redemption_priority(self, interaction):
         return await gift_settings.show_redemption_priority(self, interaction)
 
-    async def show_redemption_summary(self, interaction):
-        return await gift_settings.show_redemption_summary(self, interaction)
-
     async def show_state_management(self, interaction):
         return await alliance_member_states.show_state_management(self, interaction)
-
-    async def setup_giftcode_auto(self, interaction):
-        return await gift_settings.setup_giftcode_auto(self, interaction)
 
     # ── Delegation to gift_views ──────────────────────────────────────
 
@@ -611,12 +557,8 @@ class GiftOperations(commands.Cog):
         from .gift_views import list_gift_codes as _list
         return await _list(self, interaction)
 
-    async def delete_gift_code(self, interaction):
-        from .gift_views import delete_gift_code as _delete
-        return await _delete(self, interaction)
-
     async def show_settings_menu(self, interaction):
-        from .gift_views import show_settings_menu as _show
+        from .gift_settings import show_settings_menu as _show
         return await _show(self, interaction)
 
     async def show_redeem_results(self, interaction):

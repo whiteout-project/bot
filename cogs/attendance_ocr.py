@@ -7,6 +7,7 @@ from typing import Optional
 import discord
 from discord.ext import commands
 
+from . import ui_v2
 from .pimp_my_bot import theme
 from .permission_handler import PermissionManager
 from .attendance_ocr_parsers import (
@@ -22,7 +23,6 @@ from .attendance_ocr_setup import (
     get_ocr_upload_admin_only,
     set_info_message_id,
     render_info_message,
-    build_overview_embed,
     OCRChannelListView,
 )
 
@@ -303,16 +303,9 @@ class AttendanceOCR(commands.Cog):
         sees activity during the slow classification OCR. Returns the message so
         the session can reuse it in place, or None if it couldn't be posted."""
         try:
-            return await channel.send(embed=discord.Embed(
-                title=f"{theme.searchIcon} Reading your screenshots…",
-                description=(
-                    f"{theme.upperDivider}\n"
-                    f"{theme.processingIcon} Reading the text from your upload, "
-                    f"please wait...\n"
-                    f"{theme.lowerDivider}"
-                ),
-                color=theme.emColor1,
-            ))
+            return await ui_v2.send(channel, ui_v2.post(
+                f"{theme.documentIcon} Screenshot Upload",
+                f"{theme.processingIcon} Reading your screenshots…"))
         except discord.HTTPException:
             return None
 
@@ -396,29 +389,14 @@ class AttendanceOCR(commands.Cog):
             existing_session_id=session_id,
             edit_mode=True,
         )
-        embed = view.build_embed()
-        if interaction.response.is_done():
-            await interaction.edit_original_response(embed=embed, view=view, attachments=[])
-        else:
-            await interaction.response.edit_message(embed=embed, view=view, attachments=[])
+        await view.display(interaction)
         return True
 
-    async def show_channel_setup_menu(self, interaction: discord.Interaction,
-                                      alliance_id: int | None = None) -> None:
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin:
-            await interaction.response.edit_message(
-                embed=discord.Embed(
-                    title=f"{theme.deniedIcon} Access Denied",
-                    description="You do not have permission to configure Screenshot Upload channels.",
-                    color=theme.emColor4,
-                ),
-                view=None,
-            )
+    async def show_channel_setup_menu(self, interaction: discord.Interaction, alliance_id: int) -> None:
+        if not PermissionManager.is_admin(interaction.user.id)[0]:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Only bot admins can set up upload channels.")
             return
-        embed = build_overview_embed(interaction.user.id, interaction.guild.id, alliance_id)
-        view = OCRChannelListView(self, interaction.user.id, interaction.guild.id, alliance_id)
-        await interaction.response.edit_message(embed=embed, view=view)
+        await OCRChannelListView(self, interaction.user.id, alliance_id).display(interaction)
 
 
 async def setup(bot):

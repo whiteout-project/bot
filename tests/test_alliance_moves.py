@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from v2_text import v2_text
+
 import cogs.alliance_id_channel as aic
 import cogs.alliance_member_operations as amo
 import cogs.alliance_registration as ar
@@ -57,8 +59,8 @@ class FakeBot:
         return None
 
     def get_channel(self, channel_id):
-        async def send(embed):
-            self.logs.setdefault(channel_id, []).append(embed.description)
+        async def send(view, **kwargs):
+            self.logs.setdefault(channel_id, []).append(v2_text(view))
         return SimpleNamespace(send=send)
 
 
@@ -175,8 +177,8 @@ def test_on_register_moves_only_after_confirming_and_logs_it(dbs):
     click, bot = asyncio.run(scenario())
     assert "moved from **Home** to **Open**" in click.shown and click.view is None
     assert _user()[0] == str(OPEN)
-    assert "**Moved By:** player" in bot.logs[100][0] and "**Transferred To:** Open" in bot.logs[100][0]
-    assert "**Transferred From:** Home" in bot.logs[300][0]
+    assert "Moved By: player" in bot.logs[100][0] and "Moved to Open" in bot.logs[100][0]
+    assert "Came from Home" in bot.logs[300][0]
 
 
 def test_on_register_cancel_moves_nobody(dbs):
@@ -325,6 +327,11 @@ def test_an_unanswered_id_channel_prompt_is_removed_unless_replies_stay(dbs, mon
     assert asyncio.run(scenario()).deleted == deleted
 
 
-def test_admin_transfers_still_log_the_administrator():
-    embed = amo._member_action_log_embed("t", "Home", SimpleNamespace(name="boss", id=1), [])
-    assert "**Administrator:** boss" in embed.description
+def test_admin_transfers_still_log_the_administrator(monkeypatch):
+    posts = []
+
+    async def keep(bot, alliance_id, layout):
+        posts.append(v2_text(layout))
+    monkeypatch.setattr(amo, "_post_alliance_log", keep)
+    asyncio.run(amo.post_member_action(None, 1, "t", "Home", SimpleNamespace(name="boss", id=1), []))
+    assert "Administrator: boss" in posts[0]

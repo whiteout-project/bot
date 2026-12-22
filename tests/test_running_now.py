@@ -4,6 +4,7 @@ import types
 from datetime import datetime, timedelta
 
 from cogs import bot_health, onnx_lifecycle
+from v2_text import v2_text
 
 
 def _job(pid, action, details=None, alliance_id=None):
@@ -36,15 +37,13 @@ def _pq(running=None, queued=(), cancelled=None):
     )
 
 
+def _jobs(view):
+    return next(item for item in view.walk_children() if hasattr(item, "options"))
+
+
 def _cog(pq):
     bot = types.SimpleNamespace(get_cog=lambda name: pq if name == "ProcessQueue" else None)
     return types.SimpleNamespace(bot=bot, logger=__import__("logging").getLogger("test"))
-
-
-def _build(view):
-    async def run():
-        return await view.build_embed()
-    return asyncio.run(run())
 
 
 def test_lists_running_and_queued_and_offers_them_for_stopping(monkeypatch):
@@ -56,9 +55,8 @@ def test_lists_running_and_queued_and_offers_them_for_stopping(monkeypatch):
 
     async def run():
         view = bot_health.RunningNowView(_cog(pq))
-        embed = await view.build_embed()
-        select = next(c for c in view.children if hasattr(c, "options"))
-        return embed.description, [o.value for o in select.options]
+        await view.load()
+        return v2_text(view), [o.value for o in _jobs(view).options]
 
     text, values = asyncio.run(run())
     assert "Redeeming gift code `ABC` for Wolves" in text and "12 min" in text
@@ -73,12 +71,12 @@ def test_job_that_cannot_stop_mid_run_is_not_offered(monkeypatch):
 
     async def run():
         view = bot_health.RunningNowView(_cog(_pq(running)))
-        embed = await view.build_embed()
-        return embed.description, [c for c in view.children if hasattr(c, "options")]
+        await view.load()
+        return v2_text(view), _jobs(view)
 
-    text, selects = asyncio.run(run())
+    text, jobs = asyncio.run(run())
     assert "finishes on its own" in text
-    assert selects == []
+    assert jobs.disabled
 
 
 def test_confirmed_stop_cancels_the_job(monkeypatch):
@@ -86,17 +84,9 @@ def test_confirmed_stop_cancels_the_job(monkeypatch):
     monkeypatch.setattr(onnx_lifecycle, "models_in_use", lambda: 0)
     cancelled = []
     pq = _pq(None, [_job(2, 'member_add', {'alliance_name': 'Wolves'})], cancelled)
-    edits = []
-
-    async def edit_message(**kw):
-        edits.append(kw)
-
-    inter = types.SimpleNamespace(response=types.SimpleNamespace(edit_message=edit_message,
-                                                                 is_done=lambda: False))
-
     async def run():
         view = bot_health.RunningNowView(_cog(pq))
-        await view.build_embed()
+        await view.load()
         await view.stop_job(2)
         return view.last_result
 
@@ -114,16 +104,9 @@ def test_stopping_the_auto_scan_switches_it_off(monkeypatch):
                'started': datetime.now(), 'stopping': False}
     pq = _pq(running)
     pq.cancel_process = lambda pid: 'stopping'
-    edits = []
-
-    async def edit_message(**kw):
-        edits.append(kw)
-
-    inter = types.SimpleNamespace(response=types.SimpleNamespace(edit_message=edit_message))
-
     async def run():
         view = bot_health.RunningNowView(_cog(pq))
-        await view.build_embed()
+        await view.load()
         await view.stop_job(1)
         return view.last_result
 
@@ -141,7 +124,7 @@ def test_health_settings_rejects_a_bad_menu_timeout_without_saving_anything(monk
     async def send_message(*a, **k):
         sent.append(k)
 
-    inter = types.SimpleNamespace(response=types.SimpleNamespace(send_message=send_message))
+    inter = types.SimpleNamespace(response=types.SimpleNamespace(send_message=send_message, is_done=lambda: False))
     monkeypatch.setattr(bot_health, "get_menu_timeout_minutes", lambda: 120)
     monkeypatch.setattr(bot_health, "get_confirm_timeout_seconds", lambda: 60)
 
@@ -164,7 +147,7 @@ def test_health_settings_rejects_a_bad_confirm_timeout_without_saving_anything(m
     async def send_message(*a, **k):
         sent.append(k)
 
-    inter = types.SimpleNamespace(response=types.SimpleNamespace(send_message=send_message))
+    inter = types.SimpleNamespace(response=types.SimpleNamespace(send_message=send_message, is_done=lambda: False))
     monkeypatch.setattr(bot_health, "get_menu_timeout_minutes", lambda: 120)
     monkeypatch.setattr(bot_health, "get_confirm_timeout_seconds", lambda: 60)
 

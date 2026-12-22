@@ -10,7 +10,7 @@ import importlib
 import sqlite3
 from types import SimpleNamespace
 
-bm = importlib.import_module("cogs.bot_main_menu")
+bm = importlib.import_module("cogs.maintenance_menu")
 
 
 def _interaction(user_id=42):
@@ -42,18 +42,15 @@ def _set_admin(monkeypatch, is_global):
 
 def test_non_global_clicker_does_not_get_modal(monkeypatch):
     _set_admin(monkeypatch, is_global=False)
-    view = bm.MaintenanceView(SimpleNamespace(bot=None), is_global=True)
-    btn = next(c for c in view.children if c.custom_id == "toggle_remote_ocr")
     inter, sent, modals = _interaction()
-
-    asyncio.run(btn.callback(inter))
+    asyncio.run(bm.MaintenanceView._edit_ocr(SimpleNamespace(cog=None), inter))
 
     assert modals == [], "non-global clicker must not receive the OCR modal"
     assert sent, "clicker must get an ephemeral denial"
 
 
 def test_non_global_submitter_cannot_write_setting(monkeypatch):
-    modal = bm.ExternalOcrModal(SimpleNamespace(bot=None), is_global=True)
+    modal = bm.ExternalOcrModal(SimpleNamespace(bot=None))
     _set_admin(monkeypatch, is_global=False)
     calls = []
 
@@ -70,26 +67,27 @@ def test_non_global_submitter_cannot_write_setting(monkeypatch):
     assert sent, "submitter must get an ephemeral denial"
 
 
-def test_global_submitter_still_writes(monkeypatch):
+def test_global_submitter_still_writes(monkeypatch, tmp_path):
     shows = []
 
     async def show_maintenance(interaction):
         shows.append(interaction)
 
     modal = bm.ExternalOcrModal(
-        SimpleNamespace(bot=None, show_maintenance=show_maintenance), is_global=True
+        SimpleNamespace(bot=None, show_maintenance=show_maintenance)
     )
     modal.url_input._value = "https://ocr.example.com/"
     _set_admin(monkeypatch, is_global=True)
 
-    mem = sqlite3.connect(":memory:")
+    database = tmp_path / "settings.sqlite"
+    mem = sqlite3.connect(database)
     mem.execute("CREATE TABLE bot_global_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT)")
     mem.commit()
     real_connect = sqlite3.connect
 
     def fake_connect(path, *a, **k):
         if str(path).endswith("settings.sqlite"):
-            return mem
+            return real_connect(database)
         return real_connect(path, *a, **k)
 
     monkeypatch.setattr(bm.sqlite3, "connect", fake_connect)

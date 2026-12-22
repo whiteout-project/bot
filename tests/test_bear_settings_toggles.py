@@ -1,5 +1,6 @@
-"""Bear Settings buttons show their state ("Auto-Delete: On") and refresh after a toggle."""
+"""Bear Settings shows each value on the button beside its setting and refreshes after a toggle."""
 import asyncio
+import re
 import sqlite3
 from types import SimpleNamespace
 
@@ -38,73 +39,67 @@ def _view(monkeypatch, alliance_id=ALLIANCE):
     async def build():
         view = bear_track.BearSettingsView(cog, original_user_id=1)
         view.alliance_id = alliance_id
-        view._build_components()
+        view._build()
         return view
 
     return cog, asyncio.run(build())
 
 
-def _buttons(view):
-    return {item.label: item for item in view.children if isinstance(item, discord.ui.Button)}
+def _values(view):
+    """Setting name -> the button beside it."""
+    return {re.search(r"\*\*(.+?)\*\*", item.children[0].content).group(1): item.accessory
+            for item in view.walk_children() if isinstance(item, discord.ui.Section)}
 
 
-def test_buttons_show_state_and_highlight_what_is_on(monkeypatch):
+def test_buttons_show_the_value_and_highlight_what_is_on(monkeypatch):
     _, view = _view(monkeypatch)
-    buttons = _buttons(view)
 
-    on = discord.ButtonStyle.success
-    off = discord.ButtonStyle.secondary
-    assert buttons["Auto-Delete: On"].style == on
-    assert buttons["Name History: Off"].style == off
-    assert buttons["Uploaders: Admins only"].style == on
-    assert buttons["Viewers: Everyone"].style == off
-    assert buttons["Editors: Uploader only"].style == off
-    assert buttons["Info Message: Off"].style == off
-    assert buttons["Pin Info: On"].style == on
-    assert "Session Timeout" in buttons and "Back" in buttons
+    on, off = discord.ButtonStyle.success, discord.ButtonStyle.secondary
+    assert {name: (button.label, button.style) for name, button in _values(view).items()} == {
+        "Session Timeout": ("15 min", discord.ButtonStyle.primary),
+        "Auto-Delete": ("On", on),
+        "Name History": ("Off", off),
+        "Uploaders": ("Admins only", on),
+        "Viewers": ("Everyone", off),
+        "Editors": ("Uploader only", off),
+        "Info Message": ("Off", off),
+        "Pin Info": ("On", on),
+    }
 
 
-def test_without_alliance_buttons_show_no_state_and_are_disabled(monkeypatch):
+def test_without_alliance_only_the_picker_and_back_show(monkeypatch):
     _, view = _view(monkeypatch, alliance_id=None)
-    buttons = _buttons(view)
 
-    for name in ("Auto-Delete", "Name History", "Uploaders", "Viewers", "Editors", "Info Message", "Pin Info"):
-        assert buttons[name].disabled
-    assert not buttons["Back"].disabled
+    assert not _values(view)
+    assert [item.label for item in view.walk_children() if isinstance(item, discord.ui.Button)] == ["Back"]
 
 
-def test_toggle_refreshes_the_button_label(monkeypatch):
+def test_toggle_refreshes_the_button(monkeypatch):
     cog, view = _view(monkeypatch)
 
-    async def allow(interaction, user_id):
-        return True
-
-    async def edited(interaction, **kwargs):
+    async def shown(interaction, file=None):
         pass
 
-    monkeypatch.setattr(bear_track, "check_interaction_user", allow)
-    monkeypatch.setattr(bear_track, "safe_edit_message", edited)
+    monkeypatch.setattr(view, "display", shown)
     interaction = SimpleNamespace(user=SimpleNamespace(id=1))
 
     asyncio.run(view._toggle_auto_delete_callback(interaction))
-    asyncio.run(view._toggle_permission(interaction, "view"))
+    asyncio.run(view._toggle_view_callback(interaction))
     asyncio.run(view._toggle_edit_callback(interaction))
+    asyncio.run(view._toggle_info_message_callback(interaction))
 
-    labels = set(_buttons(view))
-    assert {"Auto-Delete: Off", "Viewers: Admins only", "Editors: Uploader + admins"} <= labels
+    values = {name: button.label for name, button in _values(view).items()}
+    assert values["Auto-Delete"] == "Off"
+    assert values["Viewers"] == "Admins only"
+    assert values["Editors"] == "Uploader + admins"
+    assert values["Info Message"] == "On"
+    assert any("Set a bear channel first" in item.content for item in view.walk_children()
+               if isinstance(item, discord.ui.TextDisplay))
 
 
-def test_rows_fit_on_one_line_with_the_longest_values(monkeypatch):
-    from test_view_rules import BUTTON_CHROME, ROW_WIDTH_LIMIT
-
+def test_fits_discord_limits(monkeypatch):
     cog, view = _view(monkeypatch)
-    cog.settings.update(admin_only_add=1, admin_only_view=1, review_editors="admins",
-                        auto_delete_screenshots=0, match_all_history=0, post_info_message=0, pin_info_message=0)
-    view._build_components()
-
-    rows = {}
-    for item in view.children:
-        if isinstance(item, discord.ui.Button):
-            rows.setdefault(item.row, []).append(len(item.label))
-    for row, labels in rows.items():
-        assert sum(labels) + BUTTON_CHROME * len(labels) <= ROW_WIDTH_LIMIT, (row, labels)
+    view.notice = "Set a bear channel first to post the info message."
+    view._build()
+    assert view.total_children_count <= 40
+    assert view.content_length() <= 4000

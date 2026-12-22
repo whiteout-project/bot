@@ -69,5 +69,6 @@ def _sim_fixture(scenario, **options):
 
 
 sim = _sim_fixture("populated")
+big_sim = _sim_fixture("big")
 empty_sim = _sim_fixture("empty")
 sim_without_admin = _sim_fixture("populated", bot_admin=False)

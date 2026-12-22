@@ -1,5 +1,4 @@
 import asyncio
-import json
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime, timezone
@@ -9,6 +8,7 @@ import discord
 import pytest
 
 import cogs.minister_post as mp
+from v2_text import Click, v2_text
 from cogs.minister_signup import (
     scope_minister_tables,
     application_count,
@@ -145,25 +145,10 @@ def test_set_fields_rejects_empty_and_duplicate_labels(conn, labels):
 # --- Flow through the cog --------------------------------------------------------------------
 
 
-class FakeResponse:
-    def __init__(self):
-        self.shown, self.modal = None, None
-
-    async def edit_message(self, **kwargs):
-        self.shown = kwargs
-
-    async def send_message(self, **kwargs):
-        self.shown = kwargs
-
-    async def send_modal(self, modal):
-        self.modal = modal
-
-
 def fake_interaction(user_id=3, private=True, modal_submit=False):
-    message = SimpleNamespace(flags=SimpleNamespace(ephemeral=private))
-    kind = discord.InteractionType.modal_submit if modal_submit else discord.InteractionType.component
-    return SimpleNamespace(user=SimpleNamespace(id=user_id, display_name="Tester"), guild=SimpleNamespace(id=GUILD), message=message,
-                           response=FakeResponse(), type=kind)
+    interaction = Click(user_id=user_id, private=private)
+    interaction.type = discord.InteractionType.modal_submit if modal_submit else discord.InteractionType.component
+    return interaction
 
 
 def _make_dbs(tmp_path):
@@ -210,12 +195,8 @@ def run(coro):
 
 
 def shown_text(interaction):
-    return interaction.response.shown["embed"].description
-
-
-def shown_labels(interaction):
-    view = interaction.response.shown.get("view")
-    return [item.label for item in view.children if getattr(item, "label", None)] if view else []
+    """What the private screen says below its title."""
+    return interaction.text.split("\n", 1)[1]
 
 
 def selects(modal):
@@ -225,7 +206,7 @@ def selects(modal):
 def open_form(cog, interaction=None):
     interaction = interaction or fake_interaction()
     run(cog.open_apply_form(interaction, DAY, 1))
-    return interaction.response.modal
+    return interaction.modal
 
 
 def fill(modal, window, answers):
@@ -300,10 +281,8 @@ def test_a_problem_offers_try_again_with_everything_kept(cog, window, answers, p
     interaction = fake_interaction(modal_submit=True)
     run(modal.on_submit(interaction))
     assert get_application(cog.svs_conn, GUILD, 1, DAY) is None
-    assert shown_text(interaction) == problem and shown_labels(interaction) == ["Try again"]
-    retry = fake_interaction()
-    run(interaction.response.shown["view"].clicked(retry))
-    again = retry.response.modal
+    assert shown_text(interaction) == problem and interaction.labels == ["Try again"]
+    again = interaction.press("Try again", user_id=3).modal
     assert [picked(s) for s in selects(again)] == [[str(window[0])], [str(window[1])]]
     assert [i.default for i in again.inputs] == answers
 
@@ -311,11 +290,9 @@ def test_a_problem_offers_try_again_with_everything_kept(cog, window, answers, p
 def test_after_a_first_sign_up_pop_up_the_form_waits_for_continue(cog):
     interaction = fake_interaction(private=False, modal_submit=True)
     run(cog.open_apply_form(interaction, DAY, 1))
-    assert interaction.response.modal is None
-    assert shown_text(interaction) == mp.APPLY_CONTINUE.format(day=DAY) and shown_labels(interaction) == ["Continue"]
-    pressed = fake_interaction()
-    run(interaction.response.shown["view"].clicked(pressed))
-    assert isinstance(pressed.response.modal, mp.ApplyModal)
+    assert interaction.modal is None
+    assert shown_text(interaction) == mp.APPLY_CONTINUE.format(day=DAY) and interaction.labels == ["Continue"]
+    assert isinstance(interaction.press("Continue", user_id=3).modal, mp.ApplyModal)
 
 
 def test_submit_saves_confirms_and_refreshes(cog):
@@ -327,7 +304,7 @@ def test_submit_saves_confirms_and_refreshes(cog):
     text = shown_text(interaction)
     assert "13:00 to 20:00 UTC" in text and "**Research speedups:** 1,500" in text and "**Gems:** 200" in text
     assert mp.NO_SLOT_YET in text
-    assert shown_labels(interaction) == ["Edit Application", "Withdraw", "Change Tag"]
+    assert interaction.labels == ["Edit Application", "Change Tag", "Withdraw"]
     assert cog.refreshed == [DAY] and cog.logged == []
 
 
@@ -346,7 +323,7 @@ def test_confirmation_shows_assigned_slot(cog):
     interaction = fake_interaction(private=False)
     run(cog.show_my_slot(interaction, DAY))
     assert "**Your slot:** 14:15 UTC" in shown_text(interaction)
-    assert shown_labels(interaction) == ["Edit Application", "Withdraw", "Change Tag"]
+    assert interaction.labels == ["Edit Application", "Change Tag", "Withdraw"]
 
 
 def test_my_slot_application_is_read_only_when_closed(cog):
@@ -354,7 +331,7 @@ def test_my_slot_application_is_read_only_when_closed(cog):
     close_research_day(cog)
     interaction = fake_interaction(private=False)
     run(cog.show_my_slot(interaction, DAY))
-    assert "13:00 to 20:00 UTC" in shown_text(interaction) and shown_labels(interaction) == []
+    assert "13:00 to 20:00 UTC" in shown_text(interaction) and interaction.labels == []
 
 
 def test_my_slot_without_application(cog):
@@ -364,19 +341,18 @@ def test_my_slot_without_application(cog):
 
 
 def test_edit_application_opens_the_filled_in_form(cog):
-    submit(cog, fake_interaction())
     interaction = fake_interaction()
-    run(mp.ApplicationView(cog, DAY, 1).edit_clicked(interaction))
-    modal = interaction.response.modal
+    submit(cog, interaction)
+    modal = interaction.press("Edit Application", user_id=3).modal
     assert [picked(s) for s in selects(modal)] == [["13"], ["20"]]
     assert [i.default for i in modal.inputs] == ["1,500", "200"]
 
 
 def test_withdraw_removes_application_and_slot(cog):
-    submit(cog, fake_interaction())
+    submitted = fake_interaction()
+    submit(cog, submitted)
     book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
-    interaction = fake_interaction()
-    run(mp.ApplicationView(cog, DAY, 1).withdraw_clicked(interaction))
+    interaction = submitted.press("Withdraw", user_id=3)
     assert shown_text(interaction) == mp.APPLICATION_WITHDRAWN.format(day=DAY)
     assert get_application(cog.svs_conn, GUILD, 1, DAY) is None and slot_owner(cog.svs_conn, DAY, "14:15") is None
     assert cog.logged[-1][0] == "remove"
@@ -408,21 +384,21 @@ def test_apply_header_counts_applications(cog):
     set_day_number(cog.svs_conn, GUILD, DAY, 2)
     submit(cog, fake_interaction())
     save_application(cog.svs_conn, GUILD, 2, DAY, 1, 4, {}, "button", NOW)
-    assert "· 2 applied" in cog.build_day_embed(GUILD, DAY).description
+    assert "· 2 applied" in v2_text(cog.day_post(GUILD, DAY))
 
 
 def test_apply_click_starts_identity_flow(cog):
     upsert_player(cog.svs_conn, 1, discord_id=3)
     interaction = fake_interaction(private=False)
-    run(mp.DayPostView(cog, DAY, "apply", False).signup_clicked(interaction))
-    assert isinstance(interaction.response.modal, mp.TagModal)
+    run(mp.DayPost(cog, DAY, "apply", False).signup_clicked(interaction))
+    assert isinstance(interaction.modal, mp.TagModal)
 
 
 def test_applications_post_to_the_minister_log_channel(cog, monkeypatch):
     sent = []
 
-    async def send(embed):
-        sent.append(embed)
+    async def send(view, allowed_mentions):
+        sent.append(v2_text(view).splitlines())
 
     async def avatar(fid):
         return "https://example.invalid/avatar.png"
@@ -433,9 +409,9 @@ def test_applications_post_to_the_minister_log_channel(cog, monkeypatch):
     submit(cog, fake_interaction())
     submit(cog, fake_interaction(), window=(14, 22), answers={"Research speedups": "2k", "Gems": "200"})
     run(cog.withdraw(fake_interaction(), DAY, 1))
-    assert [embed.title for embed in sent] == [f"Application sent for {DAY}", f"Application changed for {DAY}",
-                                               f"Application withdrawn from {DAY}"]
-    assert "\nOnline 13:00 to 20:00 UTC\nResearch speedups: 1,500\nGems: 200" in sent[0].description
-    assert sent[1].description.endswith("\nOnline 14:00 to 22:00 UTC (was 13:00 to 20:00 UTC)"
-                                        "\nResearch speedups: 2,000 (was 1,500)\nGems: 200")
-    assert sent[2].author.name == "Withdrawn by Tester"
+    assert [lines[0] for lines in sent] == [f"## Application sent for {DAY}", f"## Application changed for {DAY}",
+                                            f"## Application withdrawn from {DAY}"]
+    assert sent[0][2:5] == ["Online 13:00 to 20:00 UTC", "Research speedups: 1,500", "Gems: 200"]
+    assert sent[1][2:5] == ["Online 14:00 to 22:00 UTC (was 13:00 to 20:00 UTC)", "Research speedups: 2,000 (was 1,500)",
+                            "Gems: 200"]
+    assert sent[2][-1] == "-# Withdrawn by Admin"

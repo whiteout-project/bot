@@ -159,32 +159,6 @@ async def check_interaction_user(interaction: discord.Interaction, expected_user
     return True
 
 
-async def safe_edit_message(interaction: discord.Interaction, embed: discord.Embed = None,
-                            view: discord.ui.View = None, content: str = None,
-                            clear_attachments: bool = False):
-    """
-    Safely edit an interaction message, handling all response states.
-    Use this instead of manually checking interaction.response.is_done().
-
-    Args:
-        interaction: The Discord interaction
-        embed: Optional embed to display
-        view: Optional view with components
-        content: Optional text content (use None to clear existing content)
-        clear_attachments: Pass True when navigating away from a message that
-            had a file/image attached (e.g. a chart) so the stale attachment
-            doesn't persist under the new content.
-    """
-    extra = {"attachments": []} if clear_attachments else {}
-    try:
-        if not interaction.response.is_done():
-            await interaction.response.edit_message(embed=embed, view=view, content=content, **extra)
-        else:
-            await interaction.edit_original_response(embed=embed, view=view, content=content, **extra)
-    except discord.InteractionResponded:
-        await interaction.edit_original_response(embed=embed, view=view, content=content, **extra)
-
-
 def plural(count, word) -> str:
     return word if count == 1 else f"{word}s"
 
@@ -298,13 +272,6 @@ def resolve_emoji_input(content: str) -> str | None:
     return None
 
 
-def cap_theme_options(theme_rows, pinned_names):
-    # Discord selects hold at most 25 options; keep the pinned themes when trimming
-    if len(theme_rows) <= 25:
-        return theme_rows
-    return sorted(theme_rows, key=lambda row: row[0] not in pinned_names)[:25]
-
-
 async def report_failed_click(interaction: discord.Interaction, where: str, error: Exception,
                               text: str = "That didn't work. The error was written to the bot log."):
     """Log a click that failed and tell the clicker privately, so it never goes unanswered."""
@@ -319,44 +286,12 @@ async def report_failed_click(interaction: discord.Interaction, where: str, erro
         pass
 
 
-class MenuView(discord.ui.View):
-    """Base for menus: the menu timeout setting, opener-only clicks when an opener is
-    given, and a private reply instead of 'This interaction failed' when a button breaks."""
-
-    def __init__(self, owner_id: int | None = None):
-        super().__init__(timeout=menu_timeout())
-        self.original_user_id = owner_id
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return self.original_user_id is None or await check_interaction_user(interaction, self.original_user_id)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
-        await report_failed_click(interaction, type(self).__name__, error)
-
-
 async def require_global_admin(interaction: discord.Interaction, denial_text: str) -> bool:
     """True for a Global admin; anyone else gets `denial_text` privately."""
     _, is_global = PermissionManager.is_admin(interaction.user.id)
     if not is_global:
         await interaction.response.send_message(f"{theme.deniedIcon} {denial_text}", ephemeral=True)
     return is_global
-
-
-class GlobalAdminView(MenuView):
-    """Menu with code-built buttons; every click re-checks Global admin, since rights can change while it's open."""
-    denial_text = ""
-
-    def __init__(self, cog, owner_id: int):
-        super().__init__(owner_id)
-        self.cog = cog
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await require_global_admin(interaction, self.denial_text) and await super().interaction_check(interaction)
-
-    def _add_button(self, label, emoji, style, row, callback, disabled=False):
-        button = discord.ui.Button(label=label, emoji=f"{emoji}", style=style, row=row, disabled=disabled)
-        button.callback = callback
-        self.add_item(button)
 
 
 class ConfirmView(discord.ui.View):
@@ -871,1447 +806,6 @@ def use_guild_theme(guild_id: int | None):
         _theme_guild.reset(token)
 
 
-class ThemeMenuView(discord.ui.View):
-    """Main theme management menu - entry point from settings."""
-
-    def __init__(self, cog, original_user_id, guild_id: int = None):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.original_user_id = original_user_id
-        self.guild_id = guild_id
-        # Check if user is global admin
-        _, self.is_global_admin = PermissionManager.is_admin(original_user_id)
-        # Default to server's active theme on init
-        self.selected_theme = theme.get_server_theme_name(guild_id)
-        self._build_components()
-
-    def _get_theme_list(self):
-        """Get list of all theme names from database with metadata."""
-        try:
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT themeName, is_active, created_guild_id FROM pimpsettings ORDER BY themeName")
-                return cursor.fetchall()
-        except Exception:
-            return []
-
-    def _get_global_active_theme(self):
-        """Get the name of the globally active theme."""
-        try:
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT themeName FROM pimpsettings WHERE is_active = 1")
-                result = cursor.fetchone()
-                return result[0] if result else 'default'
-        except Exception:
-            return 'default'
-
-    def _get_server_theme(self):
-        """Get the theme name for this server (or None if using global)."""
-        if not self.guild_id:
-            return None
-        try:
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT theme_name FROM server_themes WHERE guild_id = ?", (self.guild_id,))
-                result = cursor.fetchone()
-                return result[0] if result else None
-        except Exception:
-            return None
-
-    def _theme_owned_by_guild(self, theme_name: str, guild_id: int) -> bool:
-        """Check if theme was created on the given guild."""
-        if not guild_id:
-            return False
-        try:
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT created_guild_id FROM pimpsettings WHERE themeName=?", (theme_name,))
-                result = cursor.fetchone()
-                return result and result[0] == guild_id
-        except Exception:
-            return False
-
-    def build_embed(self) -> discord.Embed:
-        """Build the theme menu embed."""
-        themes = self._get_theme_list()
-        global_active = self._get_global_active_theme()
-        server_theme = self._get_server_theme()
-
-        embed = discord.Embed(
-            title=f"{theme.paletteIcon} Theme Settings",
-            description=(
-                f"{theme.upperDivider}\n"
-                f"Customize your bot's appearance with themes!\n"
-                f"- Custom themes can be created, edited, and shared.\n"
-                f"- Each theme consists of icons, dividers, and colors.\n"
-                f"- Each server can use a different theme, or the global default.\n"
-                f"- Any theme can be set as the global default.\n"
-                f"- The original default theme can be edited but not deleted.\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
-
-        # Status info
-        embed.add_field(name="Global Active", value=global_active, inline=True)
-
-        if server_theme:
-            embed.add_field(name="This Server", value=f"{server_theme} {theme.checkIcon}", inline=True)
-        else:
-            embed.add_field(name="This Server", value=f"(using global)", inline=True)
-
-        embed.add_field(name="Total Themes", value=str(len(themes)), inline=True)
-
-        # Help info
-        help_text = (
-            f"{theme.addIcon} **Create** - Make a new theme\n"
-            f"{theme.editListIcon} **Edit** - Customize the currently selected theme\n"
-            f"{theme.importIcon} **Import** / {theme.exportIcon} **Export** - JSON import/export\n"
-            f"{theme.starIcon} **Set Default** - Global default (global admin only)\n"
-            f"{theme.checkIcon} **Apply to Server** - Apply selected theme to this server\n"
-            f"{theme.globeIcon} **Revert to Global** - Revert to using the global default theme\n"
-            f"{theme.trashIcon} **Delete** - Remove the selected theme (cannot be undone)\n"
-            f"{theme.heartIcon} **Share Online** - Share your theme with others online (custom themes only)\n"
-        )
-        embed.add_field(name="Quick Guide", value=help_text, inline=False)
-        embed.set_footer(text="Seeing ghosts? The bot must have access to your theme's custom emojis. Try re-importing or check server emoji access.")
-
-        return embed
-
-    def _build_components(self):
-        """Build the view's components."""
-        self.clear_items()
-
-        # Theme dropdown
-        themes = self._get_theme_list()
-        global_active = self._get_global_active_theme()
-        server_theme = self._get_server_theme()
-        is_default = self.selected_theme == "default"
-        is_global_active = self.selected_theme == global_active
-        is_server_active = self.selected_theme == server_theme
-
-        # Check if selected theme is owned by this guild (for permission checks)
-        is_owned_theme = self._theme_owned_by_guild(self.selected_theme, self.guild_id)
-        can_modify = self.is_global_admin or is_owned_theme
-
-        if themes:
-            options = []
-            pinned = {self.selected_theme, global_active, server_theme, "default"}
-            for name, is_active_flag, created_guild_id in cap_theme_options(themes, pinned):
-                # Build label with status indicators
-                label = name
-                if is_active_flag:
-                    label = f"{name} (Global)"
-                if server_theme == name:
-                    label = f"{name} (Server)"
-                # Show ownership indicator for non-global admins
-                if not self.is_global_admin:
-                    if created_guild_id == self.guild_id:
-                        label = f"{label} ✎"  # Editable - owned by this server
-                options.append(discord.SelectOption(
-                    label=label,
-                    value=name,
-                    default=(name == self.selected_theme)
-                ))
-
-            select = discord.ui.Select(
-                placeholder="Select a theme...",
-                options=options,
-                custom_id="theme_select",
-                row=0
-            )
-            select.callback = self.theme_selected
-            self.add_item(select)
-
-        # Row 1: Create - Edit - Import - Export
-        create_btn = discord.ui.Button(
-            label="Create",
-            emoji=theme.addIcon or None,
-            style=discord.ButtonStyle.success,
-            custom_id="create_theme",
-            row=1
-        )
-        create_btn.callback = self.create_theme
-        self.add_item(create_btn)
-
-        edit_btn = discord.ui.Button(
-            label="Edit",
-            emoji=theme.editListIcon or None,
-            style=discord.ButtonStyle.primary,
-            custom_id="edit_theme",
-            row=1,
-            disabled=not can_modify
-        )
-        edit_btn.callback = self.edit_theme
-        self.add_item(edit_btn)
-
-        import_btn = discord.ui.Button(
-            label="Import",
-            emoji=theme.importIcon or None,
-            style=discord.ButtonStyle.secondary,
-            custom_id="import_theme",
-            row=1
-        )
-        import_btn.callback = self.import_theme
-        self.add_item(import_btn)
-
-        export_btn = discord.ui.Button(
-            label="Export",
-            emoji=theme.exportIcon or None,
-            style=discord.ButtonStyle.secondary,
-            custom_id="export_theme",
-            row=1,
-            disabled=not self.selected_theme
-        )
-        export_btn.callback = self.export_theme
-        self.add_item(export_btn)
-
-        # Row 2: Set Default - Set for Server - Delete
-        if self.is_global_admin:
-            set_default_btn = discord.ui.Button(
-                label="Set Default",
-                emoji=theme.starIcon or None,
-                style=discord.ButtonStyle.primary,
-                custom_id="activate_theme",
-                row=2,
-                disabled=is_global_active
-            )
-            set_default_btn.callback = self.activate_theme
-            self.add_item(set_default_btn)
-
-        # Toggle button: if server has override for selected theme, show "Revert to Global" to clear it
-        if is_server_active:
-            revert_global_btn = discord.ui.Button(
-                label="Revert to Global",
-                emoji=theme.globeIcon or None,
-                style=discord.ButtonStyle.secondary,
-                custom_id="clear_server_theme",
-                row=2
-            )
-            revert_global_btn.callback = self.clear_server_theme
-            self.add_item(revert_global_btn)
-        else:
-            set_server_btn = discord.ui.Button(
-                label="Apply to Server",
-                emoji=theme.checkIcon or None,
-                style=discord.ButtonStyle.primary,
-                custom_id="set_server_theme",
-                row=2
-            )
-            set_server_btn.callback = self.set_server_theme
-            self.add_item(set_server_btn)
-
-        delete_btn = discord.ui.Button(
-            label="Delete",
-            emoji=theme.trashIcon or None,
-            style=discord.ButtonStyle.danger,
-            custom_id="delete_theme",
-            row=2,
-            disabled=is_default or not can_modify
-        )
-        delete_btn.callback = self.delete_theme
-        self.add_item(delete_btn)
-
-        # Row 3: Share Online (Coming Soon) - Main Menu
-        share_btn = discord.ui.Button(
-            label="Share Online (soon)",
-            emoji=theme.heartIcon or None,
-            style=discord.ButtonStyle.secondary,
-            custom_id="share_theme",
-            row=3,
-            disabled=True  # Always disabled until website ready
-        )
-        share_btn.callback = self.share_theme
-        self.add_item(share_btn)
-
-        back_btn = discord.ui.Button(
-            label="Main Menu",
-            emoji=theme.homeIcon or None,
-            style=discord.ButtonStyle.secondary,
-            custom_id="back_from_themes",
-            row=3
-        )
-        back_btn.callback = self.back_to_settings
-        self.add_item(back_btn)
-
-    async def theme_selected(self, interaction: discord.Interaction):
-        """Handle theme selection from dropdown."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        self.selected_theme = interaction.data['values'][0]
-        self._build_components()
-        await interaction.response.edit_message(view=self)
-
-    async def edit_theme(self, interaction: discord.Interaction):
-        """Open the theme editor wizard for the selected theme."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        if not self.selected_theme:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Please select a theme from the dropdown first.",
-                ephemeral=True
-            )
-            return
-
-        # Permission check: only global admins or theme owners can edit
-        if not self.is_global_admin and not self._theme_owned_by_guild(self.selected_theme, self.guild_id):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} You can only edit themes created on your server.",
-                ephemeral=True
-            )
-            return
-
-        try:
-            # Import and use the new editor
-            from .pimp_my_bot_editor import ThemeWizardSession, ThemeEditorHub
-
-            session = ThemeWizardSession(self.cog, self.selected_theme, interaction.user.id, is_new=False, guild_id=self.guild_id)
-            session.load_theme_data()
-
-            hub_view = ThemeEditorHub(self.cog, session)
-            embed = hub_view.build_hub_embed()
-
-            await interaction.response.edit_message(embed=embed, view=hub_view)
-        except Exception as e:
-            logger.error(f"Edit theme error: {e}")
-            print(f"Edit theme error: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error opening theme editor: {e}",
-                ephemeral=True
-            )
-
-    async def activate_theme(self, interaction: discord.Interaction):
-        """Activate the selected theme globally (global admin only)."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        if not self.is_global_admin:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Only global administrators can set the global theme.",
-                ephemeral=True
-            )
-            return
-
-        if not self.selected_theme:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Please select a theme first.",
-                ephemeral=True
-            )
-            return
-
-        try:
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                # Deactivate all themes
-                cursor.execute("UPDATE pimpsettings SET is_active=0")
-                # Activate selected theme
-                cursor.execute("UPDATE pimpsettings SET is_active=1 WHERE themeName=?", (self.selected_theme,))
-                conn.commit()
-
-            theme.load()
-
-            # Rebuild components and embed to reflect new active state
-            self._build_components()
-            embed = self.build_embed()
-            await interaction.response.edit_message(embed=embed, view=self)
-
-        except Exception as e:
-            logger.error(f"Error activating theme: {e}")
-            print(f"Error activating theme: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error activating theme: {e}",
-                ephemeral=True
-            )
-
-    async def set_server_theme(self, interaction: discord.Interaction):
-        """Set the selected theme for this server only."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        if not self.selected_theme:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Please select a theme first.",
-                ephemeral=True
-            )
-            return
-
-        if not self.guild_id:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server.",
-                ephemeral=True
-            )
-            return
-
-        try:
-            self.cog.activate_theme_for_server(self.guild_id, self.selected_theme)
-
-            theme.load()
-
-            # Rebuild components and embed
-            self._build_components()
-            embed = self.build_embed()
-            await interaction.response.edit_message(embed=embed, view=self)
-
-        except Exception as e:
-            logger.error(f"Error setting server theme: {e}")
-            print(f"Error setting server theme: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error setting server theme: {e}",
-                ephemeral=True
-            )
-
-    async def clear_server_theme(self, interaction: discord.Interaction):
-        """Clear server theme override and use global theme instead."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        if not self.guild_id:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server.",
-                ephemeral=True
-            )
-            return
-
-        try:
-            self.cog.clear_server_theme(self.guild_id)
-
-            theme.load()
-
-            # Rebuild components and embed
-            self._build_components()
-            embed = self.build_embed()
-            await interaction.response.edit_message(embed=embed, view=self)
-
-        except Exception as e:
-            logger.error(f"Error clearing server theme: {e}")
-            print(f"Error clearing server theme: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error clearing server theme: {e}",
-                ephemeral=True
-            )
-
-    async def delete_theme(self, interaction: discord.Interaction):
-        """Delete the selected theme with confirmation."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        if not self.selected_theme:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Please select a theme first.",
-                ephemeral=True
-            )
-            return
-
-        if self.selected_theme == "default":
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Cannot delete the default theme.",
-                ephemeral=True
-            )
-            return
-
-        # Check all deletion rules (global active, in-use by servers, ownership)
-        can_delete, error_msg = self.cog.can_delete_theme(
-            self.selected_theme,
-            self.original_user_id,
-            self.guild_id
-        )
-        if not can_delete:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} {error_msg}",
-                ephemeral=True
-            )
-            return
-
-        # Show confirmation view
-        confirm_view = DeleteThemeConfirmView(self.cog, self.original_user_id, self.selected_theme, self)
-        embed = discord.Embed(
-            title=f"{theme.warnIcon} Confirm Delete",
-            description=f"Are you sure you want to delete **{self.selected_theme}**?\n\nThis action cannot be undone.",
-            color=discord.Color.red()
-        )
-        await interaction.response.edit_message(embed=embed, view=confirm_view)
-
-    async def share_theme(self, interaction: discord.Interaction):
-        """Share the selected theme to the online gallery."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        if not self.selected_theme:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Please select a theme first.",
-                ephemeral=True
-            )
-            return
-
-        # Check ownership
-        if not self.is_global_admin and not self._theme_owned_by_guild(self.selected_theme, self.guild_id):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} You can only share themes created on your server.",
-                ephemeral=True
-            )
-            return
-
-        await interaction.response.defer(ephemeral=True)
-
-        try:
-            result = await self.cog.share_theme_to_gallery(
-                self.selected_theme,
-                interaction.user.id,
-                interaction.user.display_name
-            )
-
-            if result.get("success"):
-                embed = discord.Embed(
-                    title=f"{theme.verifiedIcon} Theme Shared!",
-                    description=(
-                        f"**{self.selected_theme}** has been shared to the theme gallery.\n\n"
-                        f"{theme.linkIcon} [View on Gallery]({result.get('url', '')})"
-                    ),
-                    color=theme.emColor3
-                )
-                await interaction.followup.send(embed=embed, ephemeral=True)
-            else:
-                await interaction.followup.send(
-                    f"{theme.deniedIcon} {result.get('error', 'Failed to share theme.')}",
-                    ephemeral=True
-                )
-        except Exception as e:
-            logger.error(f"Error sharing theme: {e}")
-            print(f"Error sharing theme: {e}")
-            await interaction.followup.send(
-                f"{theme.deniedIcon} Error sharing theme: {e}",
-                ephemeral=True
-            )
-
-    async def create_theme(self, interaction: discord.Interaction):
-        """Open the create theme modal with the new wizard."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        # Use the new theme basics modal from the editor
-        from .pimp_my_bot_editor import ThemeBasicsModal
-
-        modal = ThemeBasicsModal(self.cog, self.original_user_id)
-        await interaction.response.send_modal(modal)
-
-    async def export_theme(self, interaction: discord.Interaction):
-        """Export the selected theme as a JSON file."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        if not self.selected_theme:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Please select a theme first.",
-                ephemeral=True
-            )
-            return
-
-        await interaction.response.defer(ephemeral=True)
-
-        try:
-            # Get theme data
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.cursor()
-                cursor.execute("SELECT * FROM pimpsettings WHERE themeName=?", (self.selected_theme,))
-                row = cursor.fetchone()
-
-                if not row:
-                    await interaction.followup.send(
-                        f"{theme.deniedIcon} Theme not found.",
-                        ephemeral=True
-                    )
-                    return
-
-                theme_dict = dict(row)
-
-            # Build export data
-            export_data = {
-                "themeName": self.selected_theme,
-                "themeDescription": theme_dict.get('themeDescription', ''),
-                "icons": {},
-                "dividers": {},
-                "colors": {}
-            }
-
-            # Export icons - preserve actual values including None/NULL from database
-            for icon_name in ICON_NAMES:
-                export_data["icons"][icon_name] = theme_dict.get(icon_name)
-
-            # Export dividers
-            for i in [1, 2, 3]:
-                export_data["dividers"][f"divider{i}"] = {
-                    "start": theme_dict.get(f'dividerStart{i}', '━'),
-                    "pattern": theme_dict.get(f'dividerPattern{i}', '━'),
-                    "end": theme_dict.get(f'dividerEnd{i}', '━'),
-                    "length": theme_dict.get(f'dividerLength{i}', 20)
-                }
-
-            # Export colors
-            export_data["colors"] = {
-                "emColorString1": theme_dict.get('emColorString1', '#0000FF'),
-                "emColorString2": theme_dict.get('emColorString2', '#FF0000'),
-                "emColorString3": theme_dict.get('emColorString3', '#00FF00'),
-                "emColorString4": theme_dict.get('emColorString4', '#FFFF00'),
-                "headerColor1": theme_dict.get('headerColor1', '#1F77B4'),
-                "headerColor2": theme_dict.get('headerColor2', '#28A745')
-            }
-
-            # Create JSON file
-            json_str = json.dumps(export_data, indent=2, ensure_ascii=False)
-            file = discord.File(
-                io.BytesIO(json_str.encode('utf-8')),
-                filename=f"{self.selected_theme}_theme.json"
-            )
-
-            await interaction.followup.send(
-                f"{theme.exportIcon} Theme **{self.selected_theme}** exported:",
-                file=file,
-                ephemeral=True
-            )
-
-        except Exception as e:
-            logger.error(f"Export theme error: {e}")
-            print(f"Export theme error: {e}")
-            await interaction.followup.send(
-                f"{theme.deniedIcon} Error exporting theme: {e}",
-                ephemeral=True
-            )
-
-    async def import_theme(self, interaction: discord.Interaction):
-        """Show instructions for importing a theme."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        embed = discord.Embed(
-            title=f"{theme.importIcon} Import Theme",
-            description=(
-                "To import a theme, send a message in this channel with:\n\n"
-                "1. A `.json` theme file attached\n"
-                "2. The bot will process it within 2 minutes\n\n"
-                f"{theme.infoIcon} **Tip:** Use `/pimp import file:` for direct import."
-            ),
-            color=theme.emColor1
-        )
-
-        # Register import session
-        session_key = f"import_{interaction.user.id}_{interaction.channel.id}"
-        self.cog.emoji_edit_sessions[session_key] = {
-            'type': 'theme_import',
-            'user_id': interaction.user.id,
-            'menu_view': self,
-            'timeout': 300,
-            'created_at': time.time(),
-            'original_message': interaction.message
-        }
-
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    async def back_to_settings(self, interaction: discord.Interaction):
-        """Return to main settings menu."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        main_menu_cog = interaction.client.get_cog("MainMenu")
-        if main_menu_cog:
-            await main_menu_cog.show_main_menu(interaction)
-        else:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Could not return to settings menu.",
-                ephemeral=True
-            )
-
-class PageModal(discord.ui.Modal):
-    def __init__(self, view, original_user_id):
-        super().__init__(title="Go to Page")
-        self.view = view
-        self.original_user_id = original_user_id
-        # Safely get page count with fallback
-        page_count = len(getattr(self.view, 'pages', [])) or 1
-        self.page_input = discord.ui.TextInput(
-            label="Enter page number",
-            placeholder=f"1 to {page_count}",
-            required=True,
-            min_length=1,
-            max_length=3
-        )
-        self.add_item(self.page_input)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        # Verify view has pages attribute
-        if not hasattr(self.view, 'pages') or not self.view.pages:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This view does not support page navigation.",
-                ephemeral=True
-            )
-            return
-
-        try:
-            page_num = int(self.page_input.value) - 1
-            if 0 <= page_num < len(self.view.pages):
-                self.view.current_page = page_num
-                self.view.update_buttons()
-                await interaction.response.edit_message(embeds=self.view.pages[self.view.current_page], view=self.view)
-            else:
-                await interaction.response.send_message("Invalid page number.", ephemeral=True)
-        except ValueError:
-            await interaction.response.send_message("Please enter a valid number.", ephemeral=True)
-
-class DeleteThemeConfirmView(discord.ui.View):
-    """Confirmation view for deleting a theme."""
-
-    def __init__(self, cog, original_user_id, theme_name, menu_view):
-        super().__init__(timeout=confirm_timeout())
-        self.cog = cog
-        self.original_user_id = original_user_id
-        self.theme_name = theme_name
-        self.menu_view = menu_view
-
-    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger)
-    async def confirm_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        try:
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("DELETE FROM pimpsettings WHERE themeName=?", (self.theme_name,))
-                conn.commit()
-
-            # Return to menu with default selected
-            self.menu_view.selected_theme = "default"
-            self.menu_view._build_components()
-            embed = self.menu_view.build_embed()
-
-            await interaction.response.edit_message(embed=embed, view=self.menu_view)
-
-        except Exception as e:
-            logger.error(f"Error deleting theme: {e}")
-            print(f"Error deleting theme: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error deleting theme: {e}",
-                ephemeral=True
-            )
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        # Return to menu
-        self.menu_view._build_components()
-        embed = self.menu_view.build_embed()
-        await interaction.response.edit_message(embed=embed, view=self.menu_view)
-
-class CreateThemeModal(discord.ui.Modal):
-    def __init__(self, cog, original_user_id, guild_id: int = None, from_menu=False):
-        super().__init__(title="Create New Theme")
-        self.cog = cog
-        self.original_user_id = original_user_id
-        self.guild_id = guild_id
-        self.from_menu = from_menu
-
-        self.theme_name_input = discord.ui.TextInput(
-            label="Theme Name",
-            placeholder="Enter a unique theme name",
-            required=True,
-            min_length=1,
-            max_length=50
-        )
-        self.add_item(self.theme_name_input)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        await interaction.response.defer()
-        new_theme_name = self.theme_name_input.value.strip()
-        result = await self.cog.create_theme(new_theme_name, interaction.user.id, self.guild_id)
-
-        if result["success"]:
-            await self.cog.fetch_theme_info(interaction, new_theme_name, is_new_theme=True, from_menu=self.from_menu)
-        else:
-            await interaction.followup.send(result["error"], ephemeral=True)
-
-class CreateThemeView(discord.ui.View):
-    def __init__(self, cog, original_user_id, guild_id: int = None):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.original_user_id = original_user_id
-        self.guild_id = guild_id
-
-        create_button = discord.ui.Button(
-            label="Create New Theme",
-            style=discord.ButtonStyle.primary,
-            emoji=theme.addIcon
-        )
-        create_button.callback = self.create_callback
-        self.add_item(create_button)
-
-    async def create_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        modal = CreateThemeModal(self.cog, self.original_user_id, self.guild_id)
-        await interaction.response.send_modal(modal)
-
-class DeleteThemeView(discord.ui.View):
-    def __init__(self, cog, original_user_id, themename=None):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.original_user_id = original_user_id
-        self.selected_theme = themename
-
-        with sqlite3.connect(THEME_DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT themeName FROM pimpsettings WHERE themeName != 'default'")
-            theme_rows = cursor.fetchall()
-
-        if theme_rows:
-            select_options = [
-                discord.SelectOption(label=name, value=name, default=(name == themename))
-                for (name,) in cap_theme_options(theme_rows, {themename})
-            ]
-            delete_select = discord.ui.Select(
-                placeholder="Select a theme to delete",
-                options=select_options,
-                custom_id="delete_select"
-            )
-            delete_select.callback = self.select_callback
-            self.add_item(delete_select)
-
-            delete_button = discord.ui.Button(
-                label="Delete Theme",
-                style=discord.ButtonStyle.secondary,
-                emoji=theme.trashIcon
-            )
-            delete_button.callback = self.delete_callback
-            self.add_item(delete_button)
-
-    async def select_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        selected = interaction.data.get('values', [None])[0]
-        if selected:
-            self.selected_theme = selected
-            await interaction.response.defer()
-
-    async def delete_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        if not self.selected_theme:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Please select a theme from the dropdown first.",
-                ephemeral=True
-            )
-            return
-
-        try:
-            can_delete, error_msg = self.cog.can_delete_theme(
-                self.selected_theme,
-                self.original_user_id,
-                interaction.guild_id
-            )
-            if not can_delete:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} {error_msg}",
-                    ephemeral=True
-                )
-                return
-
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("DELETE FROM pimpsettings WHERE themeName=?", (self.selected_theme,))
-                conn.commit()
-
-            deleted_name = self.selected_theme
-            self.selected_theme = None
-
-            await interaction.response.send_message(
-                f"{theme.verifiedIcon} Theme **{deleted_name}** has been deleted successfully!",
-                ephemeral=True
-            )
-
-        except Exception as e:
-            logger.error(f"Delete theme error: {e}")
-            print(f"Delete theme error: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error deleting theme: {e}",
-                ephemeral=True
-            )
-
-class MultiFieldEditModal(discord.ui.Modal):
-    """Modal for editing divider patterns or other multi-value fields."""
-    def __init__(self, view, field_name, themename, original_user_id):
-        super().__init__(title=f"Edit {field_name}")
-        self.view = view
-        self.field_name = field_name
-        self.themename = themename
-        self.cog = view.cog
-        self.original_user_id = original_user_id
-        self.inputs = []
-
-        icons = self.cog._get_theme_data(themename)
-        current_value = str(icons.get(field_name, ""))
-
-        if field_name.startswith('emColor') or field_name.startswith('attendanceReport'):
-            input_field = discord.ui.TextInput(
-                label="Color Value (hex color code)",
-                placeholder="#FFFFFF",
-                default=current_value,
-                required=True,
-                max_length=7
-            )
-            self.inputs.append(input_field)
-            self.add_item(input_field)
-        elif ',' in current_value:
-            values = [v.strip() for v in current_value.split(',')]
-            for i, val in enumerate(values[:5]):
-                input_field = discord.ui.TextInput(
-                    label=f"Value {i+1}",
-                    placeholder="Enter text or emoji",
-                    default=val,
-                    required=False,
-                    max_length=200
-                )
-                self.inputs.append(input_field)
-                self.add_item(input_field)
-        else:
-            input_field = discord.ui.TextInput(
-                label="Value",
-                placeholder="Enter value",
-                default=current_value,
-                required=True,
-                style=discord.TextStyle.long
-            )
-            self.inputs.append(input_field)
-            self.add_item(input_field)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        try:
-            await interaction.response.defer()
-
-            if len(self.inputs) == 1:
-                new_value = self.inputs[0].value.strip()
-            else:
-                values = [inp.value.strip() for inp in self.inputs if inp.value.strip()]
-                new_value = ','.join(values)
-
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("PRAGMA table_info(pimpsettings)")
-                columns_info = cursor.fetchall()
-
-                column_name = None
-                for col in columns_info:
-                    if col[1] == self.field_name:
-                        column_name = col[1]
-                        break
-
-                if column_name:
-                    cursor.execute(f"UPDATE pimpsettings SET {column_name}=? WHERE themeName=?", (new_value, self.themename))
-                    conn.commit()
-
-                # Reload if active theme (use global load since this is legacy code without guild context)
-                cursor.execute("SELECT is_active FROM pimpsettings WHERE themeName=?", (self.themename,))
-                result = cursor.fetchone()
-                if result and result[0] == 1:
-                    theme.load()
-
-            # Rebuild embeds
-            new_icons = self.cog._get_theme_data(self.themename)
-            if self.themename == "default":
-                new_lines = self.cog._build_default_theme_lines()
-            else:
-                new_lines = [f"{name} = {value} = \\{value}" for name, value in new_icons.items()]
-
-            new_embeds = self.cog._build_embeds_from_lines(new_lines, self.themename)
-            self.view.pages = [new_embeds[i:i+10] for i in range(0, len(new_embeds), 10)]
-            self.view.all_emoji_names = [line.split(" = ")[0] for line in new_lines]
-            self.view.update_buttons()
-
-            await interaction.edit_original_response(embeds=self.view.pages[self.view.current_page], view=self.view)
-            await interaction.followup.send(f"{theme.verifiedIcon} Field **{self.field_name}** updated successfully!", ephemeral=True)
-
-        except Exception as e:
-            logger.error(f"Multi-field edit error: {e}")
-            print(f"Multi-field edit error: {e}")
-            await interaction.followup.send(f"{theme.deniedIcon} Error: {e}", ephemeral=True)
-
-class EditEmojiChoiceView(discord.ui.View):
-    def __init__(self, pagination_view, emoji_name, current_url, themename, original_user_id):
-        super().__init__(timeout=menu_timeout())
-        self.pagination_view = pagination_view
-        self.emoji_name = emoji_name
-        self.current_url = current_url
-        self.themename = themename
-        self.cog = pagination_view.cog
-        self.original_user_id = original_user_id
-
-        url_button = discord.ui.Button(
-            label="Enter URL",
-            style=discord.ButtonStyle.primary,
-            emoji=theme.exportIcon
-        )
-        url_button.callback = self.url_callback
-        self.add_item(url_button)
-
-    async def url_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        modal = EditEmojiModal(self.pagination_view, self.emoji_name, self.current_url, self.themename, self.original_user_id)
-        await interaction.response.send_modal(modal)
-
-class EditEmojiModal(discord.ui.Modal):
-    def __init__(self, view, emoji_name, current_value, themename, original_user_id):
-        super().__init__(title=f"Edit {emoji_name}")
-        self.view = view
-        self.emoji_name = emoji_name
-        self.themename = themename
-        self.cog = view.cog
-        self.original_user_id = original_user_id
-
-        self.url_input = discord.ui.TextInput(
-            label="Image URL",
-            placeholder="Enter direct image URL (png, jpg, gif)",
-            default=current_value if current_value.startswith("http") else "",
-            required=True,
-            style=discord.TextStyle.long
-        )
-        self.add_item(self.url_input)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        try:
-            await interaction.response.defer()
-
-            new_url = self.url_input.value.strip()
-
-            if not new_url.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
-                await interaction.followup.send(
-                    f"{theme.deniedIcon} URL must be a direct image link (.png, .jpg, .gif, .webp)",
-                    ephemeral=True
-                )
-                return
-
-            async def update_pagination_view():
-                new_icons = self.cog._get_theme_data(self.themename)
-                if self.themename == "default":
-                    new_lines = self.cog._build_default_theme_lines()
-                else:
-                    new_lines = [f"{name} = {value} = \\{value}" for name, value in new_icons.items()]
-                new_embeds = self.cog._build_embeds_from_lines(new_lines, self.themename)
-                self.view.pages = [new_embeds[i:i+10] for i in range(0, len(new_embeds), 10)]
-                self.view.all_emoji_names = [line.split(" = ")[0] for line in new_lines]
-                self.view.update_buttons()
-                await interaction.edit_original_response(embeds=self.view.pages[self.view.current_page], view=self.view)
-
-            success = await self.cog._process_emoji_update(
-                self.emoji_name,
-                new_url,
-                self.themename,
-                update_pagination_view
-            )
-
-            if success:
-                await interaction.followup.send(f"{theme.verifiedIcon} Emoji **{self.emoji_name}** updated successfully!", ephemeral=True)
-            else:
-                await interaction.followup.send(f"{theme.deniedIcon} Failed to update emoji. Check if the URL is accessible.", ephemeral=True)
-
-        except Exception as e:
-            logger.error(f"Edit emoji modal error: {e}")
-            print(f"Edit emoji modal error: {e}")
-            await interaction.followup.send(f"{theme.deniedIcon} Error: {e}", ephemeral=True)
-
-class PaginationView(discord.ui.View):
-    def __init__(self, pages, current_page, all_emoji_names, themename, cog, original_user_id, from_menu=False):
-        super().__init__(timeout=menu_timeout())
-        self.pages = pages
-        self.current_page = current_page
-        self.all_emoji_names = all_emoji_names
-        self.themename = themename
-        self.cog = cog
-        self.original_user_id = original_user_id
-        self.from_menu = from_menu
-        self.update_buttons()
-
-    def update_buttons(self):
-        self.clear_items()
-
-        prev_button = discord.ui.Button(label="", style=discord.ButtonStyle.secondary, custom_id="prev", emoji=theme.importIcon, row=0)
-        prev_button.callback = self.prev_callback
-        prev_button.disabled = self.current_page == 0
-        self.add_item(prev_button)
-
-        page_button = discord.ui.Button(label=f"{self.current_page + 1} of {len(self.pages)}", style=discord.ButtonStyle.secondary, custom_id="pages", emoji=theme.listIcon, row=0)
-        page_button.callback = self.page_callback
-        self.add_item(page_button)
-
-        next_button = discord.ui.Button(label="", style=discord.ButtonStyle.secondary, custom_id="next", emoji=theme.exportIcon, row=0)
-        next_button.callback = self.next_callback
-        next_button.disabled = self.current_page == len(self.pages) - 1
-        self.add_item(next_button)
-
-        if self.themename != "default":
-            start_idx = self.current_page * 10
-            end_idx = start_idx + 10
-            page_emojis = self.all_emoji_names[start_idx:end_idx]
-
-            if page_emojis:
-                icons = self.cog._get_theme_data(self.themename)
-                select_options = []
-
-                for emoji_name in page_emojis:
-                    emoji_value = str(icons.get(emoji_name, ""))
-
-                    display_emoji = None
-                    emoji_pattern = r'<(a)?:([\w]+):(\d+)>'
-                    emoji_match = re.search(emoji_pattern, emoji_value)
-
-                    if emoji_match:
-                        # Custom emoji - create PartialEmoji for select option
-                        animated = emoji_match.group(1) == 'a'
-                        name = emoji_match.group(2)
-                        emoji_id = int(emoji_match.group(3))
-                        display_emoji = discord.PartialEmoji(name=name, id=emoji_id, animated=animated)
-
-                    if not display_emoji and emoji_value:
-                        # Try unicode emoji
-                        for char in emoji_value[:5]:
-                            try:
-                                cat = unicodedata.category(char)
-                                if (cat in ['So', 'Sm'] or ord(char) > 0x1F000) and char not in [',', '.', '•', '━', '-', '=', '#']:
-                                    display_emoji = char
-                                    break
-                            except (ValueError, TypeError):
-                                continue
-
-                    try:
-                        if display_emoji:
-                            select_options.append(discord.SelectOption(label=emoji_name, value=emoji_name, emoji=display_emoji))
-                        else:
-                            select_options.append(discord.SelectOption(label=emoji_name, value=emoji_name))
-                    except (ValueError, TypeError):
-                        # If emoji fails (e.g., inaccessible custom emoji), add without emoji
-                        select_options.append(discord.SelectOption(label=emoji_name, value=emoji_name))
-
-                emoji_select = discord.ui.Select(
-                    placeholder="Select an emoji to edit",
-                    options=select_options,
-                    custom_id="emoji_select",
-                    row=1
-                )
-                emoji_select.callback = self.emoji_select_callback
-                self.add_item(emoji_select)
-
-        # Add action buttons when accessed from settings menu
-        if self.from_menu:
-            # Check if this theme is active
-            is_active = False
-            try:
-                with sqlite3.connect(THEME_DB_PATH) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT is_active FROM pimpsettings WHERE themeName=?", (self.themename,))
-                    result = cursor.fetchone()
-                    is_active = result and result[0] == 1
-            except Exception:
-                pass
-
-            # Activate button (disabled if already active)
-            activate_btn = discord.ui.Button(
-                label="Activate" if not is_active else "Active",
-                emoji=theme.verifiedIcon,
-                style=discord.ButtonStyle.success if not is_active else discord.ButtonStyle.secondary,
-                custom_id="activate_theme",
-                disabled=is_active,
-                row=2
-            )
-            activate_btn.callback = self.activate_callback
-            self.add_item(activate_btn)
-
-            # Export button
-            export_btn = discord.ui.Button(
-                label="Export",
-                emoji=theme.exportIcon,
-                style=discord.ButtonStyle.primary,
-                custom_id="export_theme",
-                row=2
-            )
-            export_btn.callback = self.export_callback
-            self.add_item(export_btn)
-
-            # Delete button (disabled for default theme or active theme)
-            can_delete = self.themename != "default" and not is_active
-            delete_btn = discord.ui.Button(
-                label="Delete",
-                emoji=theme.trashIcon,
-                style=discord.ButtonStyle.danger if can_delete else discord.ButtonStyle.secondary,
-                custom_id="delete_theme",
-                disabled=not can_delete,
-                row=2
-            )
-            delete_btn.callback = self.delete_callback
-            self.add_item(delete_btn)
-
-            # Back button
-            back_btn = discord.ui.Button(
-                label="Back",
-                emoji=f"{theme.backIcon}",
-                style=discord.ButtonStyle.secondary,
-                custom_id="back_to_menu",
-                row=2
-            )
-            back_btn.callback = self.back_to_menu_callback
-            self.add_item(back_btn)
-
-    async def prev_callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.original_user_id:
-            await interaction.response.send_message(f"{theme.deniedIcon} Only the user who initiated this command can use this.", ephemeral=True)
-            return
-        self.current_page -= 1
-        self.update_buttons()
-        await interaction.response.edit_message(embeds=self.pages[self.current_page], view=self)
-
-    async def page_callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.original_user_id:
-            await interaction.response.send_message(f"{theme.deniedIcon} Only the user who initiated this command can use this.", ephemeral=True)
-            return
-        modal = PageModal(self, self.original_user_id)
-        await interaction.response.send_modal(modal)
-
-    async def next_callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.original_user_id:
-            await interaction.response.send_message(f"{theme.deniedIcon} Only the user who initiated this command can use this.", ephemeral=True)
-            return
-        self.current_page += 1
-        self.update_buttons()
-        await interaction.response.edit_message(embeds=self.pages[self.current_page], view=self)
-
-    async def emoji_select_callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.original_user_id:
-            await interaction.response.send_message(f"{theme.deniedIcon} Only the user who initiated this command can use this.", ephemeral=True)
-            return
-
-        selected_emoji = interaction.data['values'][0]
-
-        if selected_emoji.startswith(('divider', 'emColor', 'attendanceReport')):
-            modal = MultiFieldEditModal(self, selected_emoji, self.themename, self.original_user_id)
-            await interaction.response.send_modal(modal)
-            return
-
-        icons = self.cog._get_theme_data(self.themename)
-        current_value = str(icons.get(selected_emoji, ""))
-
-        emoji_pattern = r'<a?:[\w]+:(\d+)>'
-        emoji_match = re.search(emoji_pattern, current_value)
-
-        if emoji_match:
-            emoji_id = emoji_match.group(1)
-            is_animated = current_value.startswith("<a:")
-            emoji_ext = "gif" if is_animated else "png"
-            current_url = f"https://cdn.discordapp.com/emojis/{emoji_id}.{emoji_ext}"
-        else:
-            current_url = current_value if current_value.startswith("http") else ""
-
-        edit_view = EditEmojiChoiceView(self, selected_emoji, current_url, self.themename, self.original_user_id)
-
-        session_key = f"{interaction.user.id}_{interaction.channel.id}"
-        self.cog.emoji_edit_sessions[session_key] = {
-            'emoji_name': selected_emoji,
-            'themename': self.themename,
-            'pagination_view': self,
-            'timeout': 300,
-            'created_at': time.time(),
-            'original_message': interaction.message
-        }
-
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Edit {selected_emoji}",
-            description=(
-                f"**Current Value:** {current_value}\n\n"
-                f"**Choose how to update this emoji:**\n"
-                f"{theme.exportIcon} Click the button below to enter a URL\n"
-                f"{theme.importIcon} Or send in chat within 5 minutes:\n"
-                f"  • An emoji (custom or unicode)\n"
-                f"  • An image attachment\n"
-                f"  • A direct image URL"
-            ),
-            color=theme.emColor2
-        )
-
-        await interaction.response.send_message(embed=embed, view=edit_view, ephemeral=True)
-
-    async def activate_callback(self, interaction: discord.Interaction):
-        """Activate this theme."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        _, is_global_admin = PermissionManager.is_admin(interaction.user.id)
-        if not is_global_admin:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Only global administrators can set the global theme.",
-                ephemeral=True
-            )
-            return
-
-        try:
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                # Deactivate all themes
-                cursor.execute("UPDATE pimpsettings SET is_active=0")
-                # Activate selected theme
-                cursor.execute("UPDATE pimpsettings SET is_active=1 WHERE themeName=?", (self.themename,))
-                conn.commit()
-
-            # Reload theme values
-            theme.load()
-
-            # Rebuild buttons to reflect new state
-            self.update_buttons()
-
-            await interaction.response.edit_message(view=self)
-            await interaction.followup.send(
-                f"{theme.verifiedIcon} Theme **{self.themename}** is now active!",
-                ephemeral=True
-            )
-        except Exception as e:
-            logger.error(f"Activate theme error: {e}")
-            print(f"Activate theme error: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error activating theme: {e}",
-                ephemeral=True
-            )
-
-    async def export_callback(self, interaction: discord.Interaction):
-        """Export this theme as JSON."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        try:
-            await interaction.response.defer(ephemeral=True)
-
-            icons = self.cog._get_theme_data(self.themename)
-            if not icons:
-                await interaction.followup.send(
-                    f"{theme.deniedIcon} Could not export theme data.",
-                    ephemeral=True
-                )
-                return
-
-            json_data = json.dumps(icons, indent=2, ensure_ascii=False)
-            file = discord.File(
-                io.BytesIO(json_data.encode('utf-8')),
-                filename=f"{self.themename}_theme.json"
-            )
-
-            await interaction.followup.send(
-                f"{theme.exportIcon} Theme **{self.themename}** exported:",
-                file=file,
-                ephemeral=True
-            )
-        except Exception as e:
-            logger.error(f"Export theme error: {e}")
-            print(f"Export theme error: {e}")
-            await interaction.followup.send(
-                f"{theme.deniedIcon} Error exporting theme: {e}",
-                ephemeral=True
-            )
-
-    async def delete_callback(self, interaction: discord.Interaction):
-        """Delete this theme (with confirmation)."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        # Show confirmation
-        embed = discord.Embed(
-            title=f"{theme.warnIcon} Delete Theme",
-            description=f"Are you sure you want to delete **{self.themename}**?\n\nThis action cannot be undone.",
-            color=theme.emColor2
-        )
-
-        view = discord.ui.View(timeout=menu_timeout())
-
-        confirm_btn = discord.ui.Button(
-            label="Delete",
-            emoji=theme.trashIcon,
-            style=discord.ButtonStyle.danger
-        )
-
-        cancel_btn = discord.ui.Button(
-            label="Cancel",
-            emoji=f"{theme.backIcon}",
-            style=discord.ButtonStyle.secondary
-        )
-
-        async def confirm_delete(btn_interaction: discord.Interaction):
-            if not await check_interaction_user(btn_interaction, self.original_user_id):
-                return
-
-            can_delete, error_msg = self.cog.can_delete_theme(
-                self.themename, self.original_user_id, btn_interaction.guild_id
-            )
-            if not can_delete:
-                await btn_interaction.response.send_message(f"{theme.deniedIcon} {error_msg}", ephemeral=True)
-                return
-
-            try:
-                with sqlite3.connect(THEME_DB_PATH) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("DELETE FROM pimpsettings WHERE themeName=?", (self.themename,))
-                    conn.commit()
-
-                # Go back to theme menu
-                await self.cog.show_theme_menu(btn_interaction)
-                await btn_interaction.followup.send(
-                    f"{theme.verifiedIcon} Theme **{self.themename}** has been deleted.",
-                    ephemeral=True
-                )
-            except Exception as e:
-                logger.error(f"Delete theme error: {e}")
-                print(f"Delete theme error: {e}")
-                await btn_interaction.response.send_message(
-                    f"{theme.deniedIcon} Error deleting theme: {e}",
-                    ephemeral=True
-                )
-
-        async def cancel_delete(btn_interaction: discord.Interaction):
-            if not await check_interaction_user(btn_interaction, self.original_user_id):
-                return
-            # Go back to the pagination view
-            await btn_interaction.response.edit_message(
-                embeds=self.pages[self.current_page],
-                view=self
-            )
-
-        confirm_btn.callback = confirm_delete
-        cancel_btn.callback = cancel_delete
-
-        view.add_item(confirm_btn)
-        view.add_item(cancel_btn)
-
-        await interaction.response.edit_message(embed=embed, view=view)
-
-    async def back_to_menu_callback(self, interaction: discord.Interaction):
-        """Return to theme menu."""
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        await self.cog.show_theme_menu(interaction)
-
 class Theme(commands.Cog):
     """Cog for managing bot themes via Discord commands."""
 
@@ -2320,7 +814,7 @@ class Theme(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self.emoji_edit_sessions = {}
+        self.emoji_edit_sessions = {}  # icons waiting for an emoji or picture in chat
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -2332,10 +826,14 @@ class Theme(commands.Cog):
         Check if theme can be deleted. Returns (can_delete, error_message).
 
         Rules:
+        - The default theme always stays
         - Cannot delete if ANY server is using this theme
         - Cannot delete if it's the global active theme
         - Non-global admins can only delete themes created on their server
         """
+        if theme_name == "default":
+            return False, "The default theme can't be deleted."
+
         is_admin, is_global = PermissionManager.is_admin(user_id)
 
         with sqlite3.connect(THEME_DB_PATH) as conn:
@@ -2348,7 +846,7 @@ class Theme(commands.Cog):
             )
             result = cursor.fetchone()
             if result and result[0] == 1:
-                return False, "Cannot delete the global active theme. Activate a different theme globally first."
+                return False, "This theme is the global default. Set another default first."
 
             # Check if ANY server is using this theme
             cursor.execute(
@@ -2358,7 +856,7 @@ class Theme(commands.Cog):
             servers_using = cursor.fetchall()
             if servers_using:
                 server_count = len(servers_using)
-                return False, f"Cannot delete - {server_count} server(s) are using this theme. They must switch to a different theme first."
+                return False, f"{count_text(server_count, 'server')} still {'uses' if server_count == 1 else 'use'} this theme."
 
             # Check ownership (skip for global admins)
             if not is_global:
@@ -2368,9 +866,37 @@ class Theme(commands.Cog):
                 )
                 result = cursor.fetchone()
                 if result and result[0] and result[0] != guild_id:
-                    return False, "You can only delete themes created on your server."
+                    return False, "You can only delete themes made on your server."
 
         return True, ""
+
+    def list_themes(self) -> list[tuple]:
+        """(name, is the global default, server it was made on) of every theme."""
+        with sqlite3.connect(THEME_DB_PATH) as conn:
+            return conn.execute(
+                "SELECT themeName, is_active, created_guild_id FROM pimpsettings ORDER BY themeName").fetchall()
+
+    def server_theme(self, guild_id: int) -> str | None:
+        """The theme this server picked, None when it uses the global default."""
+        with sqlite3.connect(THEME_DB_PATH) as conn:
+            row = conn.execute("SELECT theme_name FROM server_themes WHERE guild_id = ?", (guild_id,)).fetchone()
+        return row[0] if row else None
+
+    def can_edit_theme(self, theme_name: str, user_id: int, guild_id: int) -> bool:
+        """Global admins edit every theme, other admins those made on their server."""
+        if PermissionManager.is_admin(user_id)[1]:
+            return True
+        return any(name == theme_name and guild_id and made_on == guild_id
+                   for name, _, made_on in self.list_themes())
+
+    def set_global_theme(self, theme_name: str):
+        with sqlite3.connect(THEME_DB_PATH) as conn:
+            conn.execute("UPDATE pimpsettings SET is_active = (themeName = ?)", (theme_name,))
+        theme.load()
+
+    def delete_theme(self, theme_name: str):
+        with sqlite3.connect(THEME_DB_PATH) as conn:
+            conn.execute("DELETE FROM pimpsettings WHERE themeName = ?", (theme_name,))
 
     def activate_theme_for_server(self, guild_id: int, theme_name: str):
         """Set theme override for a specific server."""
@@ -2579,12 +1105,7 @@ class Theme(commands.Cog):
                 if emoji_name in ICON_NAMES:
                     cursor.execute(f"UPDATE pimpsettings SET {emoji_name}=? WHERE themeName=?", (new_emoji_str, themename))
                     conn.commit()
-
-                # Check if this is the active theme and reload if so
-                cursor.execute("SELECT is_active FROM pimpsettings WHERE themeName=?", (themename,))
-                result = cursor.fetchone()
-                if result and result[0] == 1:
-                    theme.load()
+            theme.load()
 
             # Call view update callback if provided
             if view_update_callback:
@@ -2611,15 +1132,44 @@ class Theme(commands.Cog):
             return False
         return True
 
+    async def _reply(self, interaction: discord.Interaction, view):
+        """Answers a command with a menu."""
+        from .ui_v2 import NO_PINGS
+        await interaction.response.send_message(view=view, allowed_mentions=NO_PINGS)
+
+    async def open_editor(self, interaction: discord.Interaction, theme_name: str, *, read_only: bool = False,
+                          created: bool = False):
+        """Answers a command with one theme, to change it or only to look at it."""
+        from .pimp_my_bot_editor import ThemeEditorView
+        if not self._get_theme_data(theme_name):
+            await interaction.response.send_message(f"{theme.deniedIcon} There is no theme called **{theme_name}**.",
+                                                    ephemeral=True)
+            return
+        if not read_only and not self.can_edit_theme(theme_name, interaction.user.id, interaction.guild_id):
+            await interaction.response.send_message(
+                f"{theme.deniedIcon} You can only edit themes made on your server.", ephemeral=True)
+            return
+        notice = f"{theme.verifiedIcon} Theme created. It starts with the default icons and colors." if created else ""
+        await self._reply(interaction, ThemeEditorView(self, interaction.user.id, interaction.guild_id, theme_name,
+                                                       read_only=read_only, notice=notice))
+
+    async def open_delete(self, interaction: discord.Interaction, theme_name: str):
+        from .pimp_my_bot_menu import delete_page
+        allowed, reason = self.can_delete_theme(theme_name, interaction.user.id, interaction.guild_id)
+        if not self._get_theme_data(theme_name):
+            allowed, reason = False, f"There is no theme called **{theme_name}**."
+        if allowed:
+            await self._reply(interaction, delete_page(self, interaction.user.id, interaction.guild_id, theme_name))
+        else:
+            await interaction.response.send_message(f"{theme.deniedIcon} {reason}", ephemeral=True)
+
     @pimp_group.command(name='menu', description='Open the interactive theme menu')
     async def pimp_menu(self, interaction: discord.Interaction):
         """Open the interactive theme management menu."""
         if not await self._check_admin(interaction):
             return
-        guild_id = interaction.guild_id if interaction.guild else None
-        view = ThemeMenuView(self, interaction.user.id, guild_id)
-        embed = view.build_embed()
-        await interaction.response.send_message(embed=embed, view=view)
+        from .pimp_my_bot_menu import ThemeMenuView
+        await self._reply(interaction, ThemeMenuView(self, interaction.user.id, interaction.guild_id))
 
     @pimp_group.command(name='view', description='View a theme\'s icons and settings')
     @discord.app_commands.describe(theme='The theme to view')
@@ -2627,7 +1177,7 @@ class Theme(commands.Cog):
         """View detailed theme information."""
         if not await self._check_admin(interaction):
             return
-        await self.fetch_theme_info(interaction, theme)
+        await self.open_editor(interaction, theme, read_only=True)
 
     @pimp_view.autocomplete('theme')
     async def pimp_view_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -2639,7 +1189,11 @@ class Theme(commands.Cog):
         """Create a new theme with the given name."""
         if not await self._check_admin(interaction):
             return
-        await self.show_create_theme(interaction, name)
+        result = await self.create_theme_with_metadata(name, interaction.user.id, "", interaction.guild_id)
+        if result["success"]:
+            await self.open_editor(interaction, name.strip(), created=True)
+        else:
+            await interaction.response.send_message(result["error"], ephemeral=True)
 
     @pimp_group.command(name='edit', description='Open the theme editor')
     @discord.app_commands.describe(theme='The theme to edit')
@@ -2647,7 +1201,7 @@ class Theme(commands.Cog):
         """Open the theme editor for a specific theme."""
         if not await self._check_admin(interaction):
             return
-        await self.fetch_theme_info(interaction, theme, from_menu=True)
+        await self.open_editor(interaction, theme)
 
     @pimp_edit.autocomplete('theme')
     async def pimp_edit_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -2729,7 +1283,7 @@ class Theme(commands.Cog):
         """Delete a theme (with restrictions)."""
         if not await self._check_admin(interaction):
             return
-        await self.show_delete_theme(interaction, theme)
+        await self.open_delete(interaction, theme)
 
     @pimp_delete.autocomplete('theme')
     async def pimp_delete_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -2794,15 +1348,9 @@ class Theme(commands.Cog):
         )
 
         if result.get("success"):
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Theme Shared!",
-                description=(
-                    f"**{theme_name}** has been shared to the theme gallery.\n\n"
-                    f"{theme.linkIcon} [View on Gallery]({result.get('url', '')})"
-                ),
-                color=theme.emColor3
-            )
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(
+                f"{theme.verifiedIcon} **{theme_name}** is in the [theme gallery]({result.get('url', '')}).",
+                ephemeral=True)
         else:
             await interaction.followup.send(
                 f"{theme.deniedIcon} {result.get('error', 'Failed to share theme.')}",
@@ -2865,165 +1413,13 @@ class Theme(commands.Cog):
 
             return icons
 
-    def _build_default_theme_lines(self):
-        """Build default theme lines with Twemoji CDN URLs."""
-        default_icons = {
-            'allianceOldIcon': '2694', 'avatarOldIcon': '1f464', 'stoveOldIcon': '1f525', 'stateOldIcon': '1f30f',
-            'allianceIcon': '2694', 'avatarIcon': '1f464', 'stoveIcon': '1f525', 'stateIcon': '1f30f',
-            'listIcon': '1f4dc', 'fidIcon': '1f194', 'timeIcon': '1f570', 'homeIcon': '1f3e0',
-            'num1Icon': '31-20e3', 'num2Icon': '32-20e3', 'num3Icon': '33-20e3', 'num4Icon': '34-20e3',
-            'num5Icon': '35-20e3', 'num10Icon': '1f51f', 'newIcon': '1f195', 'pinIcon': '1f4cd',
-            'saveIcon': '1f4be', 'robotIcon': '1f916', 'crossIcon': '2694', 'heartIcon': '1f497',
-            'shieldIcon': '1f6e1', 'targetIcon': '1f3af', 'redeemIcon': '1f503', 'membersIcon': '1f465',
-            'averageIcon': '1f4c8', 'messageIcon': '1f50a', 'supportIcon': '1f198', 'foundryIcon': '1f3ed',
-            'announceIcon': '1f4e2', 'ministerIcon': '1f3db', 'researchIcon': '1f52c', 'trainingIcon': '2694',
-            'crazyJoeIcon': '1f92a', 'bearTrapIcon': '1f43b', 'calendarIcon': '1f4c5', 'editListIcon': '1f4dd',
-            'settingsIcon': '2699', 'hourglassIcon': '23f3', 'messageNoIcon': '1f507', 'blankListIcon': '26AA',
-            'alarmClockIcon': '23f0', 'magnifyingIcon': '1f50d', 'frostdragonIcon': '1f409', 'canyonClashIcon': '1f3de',
-            'constructionIcon': '1f528', 'castleBattleIcon': '1f3f0',
-            'giftIcon': '1f381', 'giftsIcon': '1f6cd', 'giftAddIcon': '2795', 'giftAlarmIcon': '2795',
-            'gifAlertIcon': '26a0', 'giftCheckIcon': '2705', 'giftTotalIcon': '1f7f0', 'giftDeleteIcon': '1f5d1',
-            'giftHashtagIcon': '0023-fe0f-20e3', 'giftSettingsIcon': '2699',
-            'processingIcon': '1f504', 'verifiedIcon': '2705', 'questionIcon': '2753', 'transferIcon': '2194',
-            'multiplyIcon': '2716', 'divideIcon': '2797', 'deniedIcon': '274c', 'deleteIcon': '2796',
-            'exportIcon': '27a1', 'importIcon': '2b05', 'retryIcon': '1f501', 'totalIcon': '1f7f0',
-            'infoIcon': '2139', 'warnIcon': '26a0', 'addIcon': '2795',
-            'prevIcon': '25c0', 'nextIcon': '25b6', 'backIcon': '2b05', 'forwardIcon': '27a1',
-            'minusIcon': '2796', 'chartIcon': '1f4ca', 'documentIcon': '1f4c4', 'eyeIcon': '1f441',
-            'globeIcon': '1f30d', 'wizardIcon': '1f9d9', 'muteIcon': '1f515',
-            'shutdownZzzIcon': '1f4a4', 'shutdownDoorIcon': '1f6aa', 'shutdownHandIcon': '1f44b',
-            'shutdownMoonIcon': '1f319', 'shutdownPlugIcon': '1f50c', 'shutdownStopIcon': '1f6d1',
-            'shutdownClapperIcon': '1f3ac', 'shutdownSparkleIcon': '2728',
-            'startupGiftIcon': '1f381', 'startupBoxingIcon': '1f94a', 'startupRocketIcon': '1f680',
-            'startupLockIcon': '1f512', 'startupFireIcon': '1f525', 'startupSwordsIcon': '2694',
-            'startupIceIcon': '1f9ca', 'startupCashIcon': '1f4b8'
-        }
-
-        cdn_base = "https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/72x72/"
-        lines = [f"{name} = {cdn_base}{code}.png" for name, code in default_icons.items()]
-
-        lines.extend([
-            "dividerEmojiStart1 = ━", "dividerEmojiPattern1 = ━", "dividerEmojiEnd1 = ━",
-            "dividerLength1 = 9", "dividerEmojiStart2 = ━", "dividerEmojiPattern2 = ━",
-            "dividerEmojiEnd2 = ━", "dividerLength2 = 9",
-            "emColorString1 = #0000FF", "emColorString2 = #FF0000", "emColorString3 = #00FF00", "emColorString4 = #FFFF00",
-            "headerColor1 = #FFFFFF", "headerColor2 = #FFFFFF",
-        ])
-
-        return lines
-
-    def _build_embeds_from_lines(self, lines, themename):
-        """Build embeds from theme lines."""
-        embeds = []
-        for line in lines:
-            parts = line.split(" = ")
-            name = parts[0]
-
-            if len(parts) >= 2:
-                if themename == "default" and len(parts) == 2:
-                    value = parts[1]
-                    if value.startswith("http"):
-                        embed = discord.Embed(title=name, description=f"[{name} - Link]({value})", color=theme.emColor3)
-                        embed.set_thumbnail(url=value)
-                    elif value.startswith('#'):
-                        color_url = f"https://www.colorhexa.com/{value.strip('#')}.png"
-                        embed = discord.Embed(title=name, description=f"[{value}]({color_url})", color=theme.emColor3)
-                        embed.set_thumbnail(url=color_url)
-                    else:
-                        embed = discord.Embed(title=name, description=f"`{value}`", color=theme.emColor3)
-                elif len(parts) == 3:
-                    emoji_display = parts[2].strip('\\')
-                    emoji_pattern = r'<a?:(\w+):(\d+)>'
-                    emoji_matches = re.findall(emoji_pattern, emoji_display)
-
-                    if emoji_matches:
-                        description = f"{emoji_display}\n\n**Emoji Link(s):**\n"
-                        for emoji_name, emoji_id in emoji_matches:
-                            is_animated = f"<a:{emoji_name}:{emoji_id}>" in emoji_display
-                            emoji_ext = "gif" if is_animated else "png"
-                            emoji_url = f"https://cdn.discordapp.com/emojis/{emoji_id}.{emoji_ext}"
-                            description += f"• [{emoji_name}]({emoji_url})\n"
-                        embed = discord.Embed(title=name, description=description, color=theme.emColor3)
-                        if emoji_matches:
-                            is_animated = f"<a:{emoji_matches[0][0]}:{emoji_matches[0][1]}>" in emoji_display
-                            emoji_ext = "gif" if is_animated else "png"
-                            embed.set_thumbnail(url=f"https://cdn.discordapp.com/emojis/{emoji_matches[0][1]}.{emoji_ext}")
-                    elif emoji_display.startswith("http"):
-                        embed = discord.Embed(title=name, description=f"[{name} - Link]({emoji_display})", color=theme.emColor3)
-                        embed.set_thumbnail(url=emoji_display)
-                    elif emoji_display.startswith('#'):
-                        color_url = f"https://www.colorhexa.com/{emoji_display.strip('#')}.png"
-                        embed = discord.Embed(title=name, description=f"[{emoji_display}]({color_url})", color=theme.emColor3)
-                        embed.set_thumbnail(url=color_url)
-                    else:
-                        embed = discord.Embed(title=name, description=f"{emoji_display}", color=theme.emColor3)
-                else:
-                    if len(parts) > 1 and parts[1].startswith('http'):
-                        embed = discord.Embed(title=name, description=f"[{name} - Link]({parts[1]})", color=theme.emColor3)
-                        embed.set_thumbnail(url=parts[1])
-                    elif len(parts) > 1 and parts[1].startswith('#'):
-                        color_url = f"https://www.colorhexa.com/{parts[1].strip('#')}.png"
-                        embed = discord.Embed(title=name, description=f"[{parts[1]}]({color_url})", color=theme.emColor3)
-                        embed.set_thumbnail(url=color_url)
-                    elif len(parts) > 1:
-                        embed = discord.Embed(title=name, description=f"{parts[1]}", color=theme.emColor3)
-                    else:
-                        continue
-
-                embeds.append(embed)
-
-        return embeds
-
-    async def create_theme(self, new_theme_name: str, creator_id: int, guild_id: int = None) -> dict:
-        """Create a new theme directly with the given name. Returns dict with success/error."""
-        new_theme_name = new_theme_name.strip()
-
-        try:
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM pimpsettings WHERE themeName=?", (new_theme_name,))
-                exists = cursor.fetchone()[0] > 0
-
-                if exists:
-                    return {"success": False, "error": f"{theme.deniedIcon} A theme with the name **{new_theme_name}** already exists!"}
-
-                # Get column structure - exclude metadata columns we handle separately
-                cursor.execute("PRAGMA table_info(pimpsettings)")
-                columns_info = cursor.fetchall()
-                exclude_cols = ['id', 'themeName', 'themeCreator', 'is_active', 'themeDescription', 'createdAt', 'created_guild_id']
-                data_columns = [col[1] for col in columns_info if col[1] not in exclude_cols]
-
-                # Copy values from default theme to ensure all columns are covered
-                cursor.execute("SELECT * FROM pimpsettings WHERE themeName='default'")
-                default_row = cursor.fetchone()
-                if not default_row:
-                    return {"success": False, "error": f"{theme.deniedIcon} Default theme not found!"}
-
-                # Get column names to map values
-                cursor.execute("PRAGMA table_info(pimpsettings)")
-                all_columns = [col[1] for col in cursor.fetchall()]
-                default_dict = dict(zip(all_columns, default_row))
-
-                # Extract values for data columns from default theme
-                all_values = [default_dict.get(col) for col in data_columns]
-
-                placeholders = ', '.join(['?' for _ in range(len(data_columns))])
-                columns_str = ', '.join(data_columns)
-                query = f"INSERT INTO pimpsettings (themeName, themeCreator, {columns_str}, is_active, created_guild_id) VALUES (?, ?, {placeholders}, 0, ?)"
-                cursor.execute(query, [new_theme_name, creator_id] + all_values + [guild_id])
-                conn.commit()
-
-            return {"success": True}
-        except Exception as e:
-            logger.error(f"Create theme error: {e}")
-            print(f"Create theme error: {e}")
-            return {"success": False, "error": f"{theme.deniedIcon} Error creating theme: {e}"}
-
     async def create_theme_with_metadata(self, new_theme_name: str, creator_id: int, description: str = "", guild_id: int = None) -> dict:
         """Create a new theme with description and timestamp. Returns dict with success/error."""
         from datetime import datetime
 
         new_theme_name = new_theme_name.strip()
+        if not 1 <= len(new_theme_name) <= 50:
+            return {"success": False, "error": f"{theme.deniedIcon} A theme name has 1 to 50 characters."}
 
         try:
             with sqlite3.connect(THEME_DB_PATH) as conn:
@@ -3069,444 +1465,164 @@ class Theme(commands.Cog):
             print(f"Create theme with metadata error: {e}")
             return {"success": False, "error": f"{theme.deniedIcon} Error creating theme: {e}"}
 
-    async def show_create_theme(self, interaction: discord.Interaction, themename: str = None):
-        # If themename provided via slash command, create directly without modal
-        guild_id = interaction.guild_id if interaction.guild else None
-        if themename:
-            await interaction.response.defer()
-            result = await self.create_theme(themename, interaction.user.id, guild_id)
-            if result["success"]:
-                await self.fetch_theme_info(interaction, themename, is_new_theme=True)
-            else:
-                await interaction.followup.send(result["error"], ephemeral=True)
-            return
-
-        # Otherwise show the create button which opens modal
-        view = CreateThemeView(self, interaction.user.id, guild_id)
-        embed = discord.Embed(
-            title=f"{theme.addIcon} Create New Theme",
-            description=(
-                "Click the button below to create a new theme.\n\n"
-                f"{theme.infoIcon} You'll be able to:\n"
-                "- Name your theme\n"
-                "- Start with default emojis\n"
-                "- Edit each emoji individually"
-            ),
-            color=theme.emColor1
-        )
-        await interaction.response.send_message(embed=embed, view=view)
-
-    async def show_delete_theme(self, interaction: discord.Interaction, themename: str = None):
-        view = DeleteThemeView(self, interaction.user.id, themename)
-        embed = discord.Embed(
-            title=f"{theme.trashIcon} Delete Theme",
-            description=(
-                f"{theme.upperDivider}\n"
-                f"### {theme.warnIcon} Warning: {theme.warnIcon}\n"
-                "You cannot delete the active theme.\n"
-                "Make sure to activate a different theme before deleting.\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor2
-        )
-        await interaction.response.send_message(embed=embed, view=view)
-
     async def activate_theme(self, interaction: discord.Interaction, themename: str):
-        try:
-            await interaction.response.defer(thinking=True)
+        if not self._get_theme_data(themename):
+            await interaction.response.send_message(f"{theme.deniedIcon} There is no theme called **{themename}**.",
+                                                    ephemeral=True)
+            return
+        self.set_global_theme(themename)
+        await interaction.response.send_message(f"{theme.verifiedIcon} **{themename}** is now the global default.")
 
-            icons = self._get_theme_data(themename)
-            if not icons:
-                await interaction.followup.send(f"{theme.deniedIcon} Theme '{themename}' not found.")
-                return
-
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("UPDATE pimpsettings SET is_active=0")
-                cursor.execute("UPDATE pimpsettings SET is_active=1 WHERE themeName=?", (themename,))
-                conn.commit()
-
-            theme.load()
-
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Theme Activated",
-                description=f"**Theme:** {themename}\n**Status:** Active and loaded\n\nThe bot is now using this theme.",
-                color=theme.emColor3
-            )
-            await interaction.followup.send(embed=embed)
-
-        except Exception as e:
-            logger.error(f"Error activating theme (slash command): {e}")
-            print(f"Error activating theme (slash command): {e}")
-            await interaction.followup.send(f"{theme.deniedIcon} Error activating theme: {e}")
+    def export_file(self, theme_name: str) -> discord.File | None:
+        """The theme as a JSON file, None when it doesn't exist."""
+        with sqlite3.connect(THEME_DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM pimpsettings WHERE themeName=?", (theme_name,)).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        export = {
+            "themeName": theme_name,
+            "themeDescription": data.get('themeDescription', ''),
+            "icons": {icon_name: data.get(icon_name) for icon_name in ICON_NAMES},
+            "dividers": {f"divider{i}": {
+                "start": data.get(f'dividerStart{i}', '━'),
+                "pattern": data.get(f'dividerPattern{i}', '━'),
+                "end": data.get(f'dividerEnd{i}', '━'),
+                "length": data.get(f'dividerLength{i}', 20),
+            } for i in (1, 2, 3)},
+            "colors": {key: data.get(key, default) for key, default in (
+                ("emColorString1", "#0000FF"), ("emColorString2", "#FF0000"), ("emColorString3", "#00FF00"),
+                ("emColorString4", "#FFFF00"), ("headerColor1", "#1F77B4"), ("headerColor2", "#28A745"))},
+        }
+        content = json.dumps(export, indent=2, ensure_ascii=False).encode('utf-8')
+        return discord.File(io.BytesIO(content), filename=f"{theme_name}_theme.json")
 
     async def export_theme(self, interaction: discord.Interaction, themename: str):
-        """Export a theme as JSON file."""
-        try:
-            await interaction.response.defer(thinking=True)
+        file = self.export_file(themename)
+        if file is None:
+            await interaction.response.send_message(f"{theme.deniedIcon} There is no theme called **{themename}**.",
+                                                    ephemeral=True)
+            return
+        await interaction.response.send_message(f"{theme.exportIcon} Theme **{themename}**", file=file)
 
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.cursor()
-                cursor.execute("SELECT * FROM pimpsettings WHERE themeName=?", (themename,))
-                row = cursor.fetchone()
+    def save_import(self, content: bytes, user_id: int) -> str:
+        """Adds the theme from an exported file and returns its name. Raises ValueError when it isn't one."""
+        theme_data = json.loads(content.decode('utf-8'))
+        parts = [theme_data.get(key, {}) for key in ("icons", "dividers", "colors")] if isinstance(theme_data, dict) else []
+        if not any(parts) or not all(isinstance(part, dict) for part in parts):
+            raise ValueError("not a theme")
+        theme_name = str(theme_data.get("themeName") or "imported_theme")[:50]
 
-                if not row:
-                    await interaction.followup.send(f"{theme.deniedIcon} Theme '{themename}' not found.")
-                    return
+        # Don't allow overwriting default
+        if theme_name.lower() == "default":
+            theme_name = "imported_default"
 
-                theme_dict = dict(row)
+        # Save to database
+        with sqlite3.connect(THEME_DB_PATH) as conn:
+            cursor = conn.cursor()
 
-            export_data = {
-                "themeName": themename,
-                "themeDescription": theme_dict.get('themeDescription', ''),
-                "icons": {},
-                "dividers": {},
-                "colors": {}
+            # Check if theme exists and make unique name if needed
+            cursor.execute("SELECT COUNT(*) FROM pimpsettings WHERE themeName=?", (theme_name,))
+            exists = cursor.fetchone()[0] > 0
+
+            if exists:
+                base_name = theme_name
+                counter = 1
+                while exists:
+                    theme_name = f"{base_name}_{counter}"
+                    cursor.execute("SELECT COUNT(*) FROM pimpsettings WHERE themeName=?", (theme_name,))
+                    exists = cursor.fetchone()[0] > 0
+                    counter += 1
+
+            # Build insert values from import data
+            icons, dividers, colors = parts
+
+            # Get all column names
+            cursor.execute("PRAGMA table_info(pimpsettings)")
+            columns_info = cursor.fetchall()
+            column_names = [col[1] for col in columns_info]
+
+            # Build values dict
+            values_dict = {
+                'themeName': theme_name,
+                'themeCreator': user_id,
+                'is_active': 0,
+                'themeDescription': theme_data.get('themeDescription', '')
             }
 
-            for icon_name in ICON_NAMES:
-                export_data["icons"][icon_name] = theme_dict.get(icon_name)
+            # Add icons (handle both flat strings and nested dict formats)
+            for icon_name, icon_value in icons.items():
+                if icon_name in column_names:
+                    # Handle nested format: {"emoji": "<:...>", "name": "...", "id": "..."}
+                    if isinstance(icon_value, dict):
+                        icon_value = icon_value.get('emoji') or icon_value.get('value') or icon_value.get('url')
+                    values_dict[icon_name] = icon_value
 
-            for i in [1, 2, 3]:
-                export_data["dividers"][f"divider{i}"] = {
-                    "start": theme_dict.get(f'dividerStart{i}', '━'),
-                    "pattern": theme_dict.get(f'dividerPattern{i}', '━'),
-                    "end": theme_dict.get(f'dividerEnd{i}', '━'),
-                    "length": theme_dict.get(f'dividerLength{i}', 20)
-                }
+            # Add dividers (handle both nested and flat formats)
+            for div_key, div_data in dividers.items():
+                if isinstance(div_data, dict):
+                    # Nested format: {"start": "━", "pattern": "━", "end": "━", "length": 20, "codeBlock": false}
+                    # or old format: {"raw": "━"}
+                    num = div_key[-1]  # divider1 -> 1
+                    if f'dividerStart{num}' in column_names:
+                        if 'raw' in div_data:
+                            # Old export format - just has raw value
+                            values_dict[f'dividerStart{num}'] = div_data.get('raw', '━')
+                            values_dict[f'dividerPattern{num}'] = div_data.get('raw', '━')
+                            values_dict[f'dividerEnd{num}'] = div_data.get('raw', '━')
+                            values_dict[f'dividerLength{num}'] = 20
+                            values_dict[f'dividerCodeBlock{num}'] = 0
+                        else:
+                            # New export format (from gallery)
+                            values_dict[f'dividerStart{num}'] = div_data.get('start', '━')
+                            values_dict[f'dividerPattern{num}'] = div_data.get('pattern', '━')
+                            values_dict[f'dividerEnd{num}'] = div_data.get('end', '━')
+                            values_dict[f'dividerLength{num}'] = div_data.get('length', 20)
+                            # Handle codeBlock (bool from gallery -> int for db)
+                            values_dict[f'dividerCodeBlock{num}'] = 1 if div_data.get('codeBlock') else 0
+                elif div_key.startswith('divider') and div_key in column_names:
+                    # Flat format from old export: dividerLength1, dividerStart1, etc.
+                    values_dict[div_key] = div_data
 
-            export_data["colors"] = {
-                "emColorString1": theme_dict.get('emColorString1', '#0000FF'),
-                "emColorString2": theme_dict.get('emColorString2', '#FF0000'),
-                "emColorString3": theme_dict.get('emColorString3', '#00FF00'),
-                "emColorString4": theme_dict.get('emColorString4', '#FFFF00'),
-                "headerColor1": theme_dict.get('headerColor1', '#1F77B4'),
-                "headerColor2": theme_dict.get('headerColor2', '#28A745')
-            }
+            # Add colors
+            for color_key, color_value in colors.items():
+                if color_key in column_names:
+                    values_dict[color_key] = color_value
 
-            json_str = json.dumps(export_data, indent=2, ensure_ascii=False)
-            file = discord.File(
-                io.BytesIO(json_str.encode('utf-8')),
-                filename=f"{themename}_theme.json"
+            # Insert new theme
+            insert_columns = [c for c in column_names if c != 'id' and c in values_dict]
+            insert_values = [values_dict.get(c) for c in insert_columns]
+
+            placeholders = ', '.join(['?' for _ in insert_columns])
+            columns_str = ', '.join(insert_columns)
+
+            cursor.execute(
+                f"INSERT INTO pimpsettings ({columns_str}) VALUES ({placeholders})",
+                insert_values
             )
-
-            embed = discord.Embed(
-                title=f"{theme.exportIcon} Theme Exported",
-                description=f"**Theme:** {themename}\n**Icons:** {len(export_data['icons'])}",
-                color=theme.emColor1
-            )
-            await interaction.followup.send(embed=embed, file=file)
-
-        except Exception as e:
-            logger.error(f"Error exporting theme (slash command): {e}")
-            print(f"Error exporting theme (slash command): {e}")
-            await interaction.followup.send(f"{theme.deniedIcon} Error exporting theme: {e}")
+            conn.commit()
+        return theme_name
 
     async def import_theme(self, interaction: discord.Interaction, import_file: discord.Attachment):
-        """Import a theme from a JSON file attachment."""
+        """Adds a theme from a file and answers with the result. Returns its name, None when it failed."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            await interaction.response.defer(thinking=True)
-
-            if not import_file.filename.endswith('.json'):
-                await interaction.followup.send(f"{theme.deniedIcon} Please provide a valid JSON file.")
-                return
-
-            json_data = await import_file.read()
-            theme_data = json.loads(json_data.decode('utf-8'))
-
-            theme_name = theme_data.get("themeName", "imported_theme")
-
-            # Don't allow overwriting default
-            if theme_name.lower() == "default":
-                theme_name = "imported_default"
-
-            # Save to database
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-
-                # Check if theme exists and make unique name if needed
-                cursor.execute("SELECT COUNT(*) FROM pimpsettings WHERE themeName=?", (theme_name,))
-                exists = cursor.fetchone()[0] > 0
-
-                if exists:
-                    base_name = theme_name
-                    counter = 1
-                    while exists:
-                        theme_name = f"{base_name}_{counter}"
-                        cursor.execute("SELECT COUNT(*) FROM pimpsettings WHERE themeName=?", (theme_name,))
-                        exists = cursor.fetchone()[0] > 0
-                        counter += 1
-
-                # Build insert values from import data
-                icons = theme_data.get("icons", {})
-                dividers = theme_data.get("dividers", {})
-                colors = theme_data.get("colors", {})
-
-                # Get all column names
-                cursor.execute("PRAGMA table_info(pimpsettings)")
-                columns_info = cursor.fetchall()
-                column_names = [col[1] for col in columns_info]
-
-                # Build values dict
-                values_dict = {
-                    'themeName': theme_name,
-                    'themeCreator': interaction.user.id,
-                    'is_active': 0,
-                    'themeDescription': theme_data.get('themeDescription', '')
-                }
-
-                # Add icons (handle both flat strings and nested dict formats)
-                for icon_name, icon_value in icons.items():
-                    if icon_name in column_names:
-                        # Handle nested format: {"emoji": "<:...>", "name": "...", "id": "..."}
-                        if isinstance(icon_value, dict):
-                            icon_value = icon_value.get('emoji') or icon_value.get('value') or icon_value.get('url')
-                        values_dict[icon_name] = icon_value
-
-                # Add dividers (handle both nested and flat formats)
-                for div_key, div_data in dividers.items():
-                    if isinstance(div_data, dict):
-                        # Nested format: {"start": "━", "pattern": "━", "end": "━", "length": 20, "codeBlock": false}
-                        # or old format: {"raw": "━"}
-                        num = div_key[-1]  # divider1 -> 1
-                        if f'dividerStart{num}' in column_names:
-                            if 'raw' in div_data:
-                                # Old export format - just has raw value
-                                values_dict[f'dividerStart{num}'] = div_data.get('raw', '━')
-                                values_dict[f'dividerPattern{num}'] = div_data.get('raw', '━')
-                                values_dict[f'dividerEnd{num}'] = div_data.get('raw', '━')
-                                values_dict[f'dividerLength{num}'] = 20
-                                values_dict[f'dividerCodeBlock{num}'] = 0
-                            else:
-                                # New export format (from gallery)
-                                values_dict[f'dividerStart{num}'] = div_data.get('start', '━')
-                                values_dict[f'dividerPattern{num}'] = div_data.get('pattern', '━')
-                                values_dict[f'dividerEnd{num}'] = div_data.get('end', '━')
-                                values_dict[f'dividerLength{num}'] = div_data.get('length', 20)
-                                # Handle codeBlock (bool from gallery -> int for db)
-                                values_dict[f'dividerCodeBlock{num}'] = 1 if div_data.get('codeBlock') else 0
-                    elif div_key.startswith('divider') and div_key in column_names:
-                        # Flat format from old export: dividerLength1, dividerStart1, etc.
-                        values_dict[div_key] = div_data
-
-                # Add colors
-                for color_key, color_value in colors.items():
-                    if color_key in column_names:
-                        values_dict[color_key] = color_value
-
-                # Insert new theme
-                insert_columns = [c for c in column_names if c != 'id' and c in values_dict]
-                insert_values = [values_dict.get(c) for c in insert_columns]
-
-                placeholders = ', '.join(['?' for _ in insert_columns])
-                columns_str = ', '.join(insert_columns)
-
-                cursor.execute(
-                    f"INSERT INTO pimpsettings ({columns_str}) VALUES ({placeholders})",
-                    insert_values
-                )
-                conn.commit()
-
-            await interaction.followup.send(
-                f"{theme.verifiedIcon} Theme **{theme_name}** imported successfully! "
-                f"Use the Theme Manager to activate or edit it."
-            )
-
-        except json.JSONDecodeError:
-            await interaction.followup.send(f"{theme.deniedIcon} Invalid JSON file format.")
-        except Exception as e:
+            theme_name = self.save_import(await import_file.read(), interaction.user.id)
+        except ValueError:
+            await interaction.followup.send(f"{theme.deniedIcon} That isn't an exported theme file.", ephemeral=True)
+            return None
+        except (sqlite3.Error, discord.HTTPException) as e:
             logger.error(f"Theme import error: {e}")
             print(f"Theme import error: {e}")
-            await interaction.followup.send(f"{theme.deniedIcon} Error importing theme: {e}")
+            await interaction.followup.send(f"{theme.deniedIcon} The theme couldn't be imported.", ephemeral=True)
+            return None
+        await interaction.followup.send(f"{theme.verifiedIcon} Theme **{theme_name}** imported.", ephemeral=True)
+        return theme_name
 
-    async def fetch_theme_info(self, interaction: discord.Interaction, themename: str, is_new_theme: bool = False, from_menu: bool = False):
-        try:
-            if not interaction.response.is_done():
-                await interaction.response.defer(thinking=True)
-
-            icons = self._get_theme_data(themename)
-            if not icons:
-                await interaction.followup.send(f"Theme '{themename}' not found.")
-                return
-
-            if themename == "default":
-                lines = self._build_default_theme_lines()
-            else:
-                lines = [f"{name} = {value} = \\{value}" for name, value in icons.items()]
-
-            embeds = self._build_embeds_from_lines(lines, themename)
-            pages = [embeds[i:i+10] for i in range(0, len(embeds), 10)]
-            all_emoji_names = [line.split(" = ")[0] for line in lines]
-
-            view = PaginationView(pages, 0, all_emoji_names, themename, self, interaction.user.id, from_menu=from_menu)
-
-            if is_new_theme:
-                first = pages[0][0]
-                first.description = f"{theme.verifiedIcon} **Theme '{themename}' created.**\n\n{first.description or ''}"
-            await interaction.followup.send(embeds=pages[0], view=view)
-
-        except Exception as e:
-            logger.error(f"Fetch theme info error: {e}")
-            print(f"Fetch theme info error: {e}")
-            await interaction.followup.send("An error occurred while fetching theme info.")
-
-    async def show_theme_menu(self, interaction: discord.Interaction):
-        """Show the theme menu from settings - called by alliance.py."""
-        guild_id = interaction.guild_id if interaction.guild else None
-        view = ThemeMenuView(self, interaction.user.id, guild_id)
-        embed = view.build_embed()
-        await interaction.response.edit_message(embed=embed, view=view)
-
-    async def _handle_theme_import(self, message, session, session_key):
-        """Handle theme import from JSON file attachment."""
-        # Check for JSON attachment
-        json_attachment = None
-        for attachment in message.attachments:
-            if attachment.filename.endswith('.json'):
-                json_attachment = attachment
-                break
-
-        if not json_attachment:
-            return  # Not a JSON file, ignore
-
-        del self.emoji_edit_sessions[session_key]
-
-        try:
-            # Read and parse JSON
-            json_data = await json_attachment.read()
-            theme_data = json.loads(json_data.decode('utf-8'))
-
-            theme_name = theme_data.get("themeName", "imported_theme")
-
-            # Don't allow overwriting default
-            if theme_name.lower() == "default":
-                theme_name = "imported_default"
-
-            # Check if theme exists
-            with sqlite3.connect(THEME_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM pimpsettings WHERE themeName=?", (theme_name,))
-                exists = cursor.fetchone()[0] > 0
-
-                if exists:
-                    # Append number to make unique
-                    base_name = theme_name
-                    counter = 1
-                    while exists:
-                        theme_name = f"{base_name}_{counter}"
-                        cursor.execute("SELECT COUNT(*) FROM pimpsettings WHERE themeName=?", (theme_name,))
-                        exists = cursor.fetchone()[0] > 0
-                        counter += 1
-
-                # Build insert values from import data
-                icons = theme_data.get("icons", {})
-                dividers = theme_data.get("dividers", {})
-                colors = theme_data.get("colors", {})
-
-                # Get all column names
-                cursor.execute("PRAGMA table_info(pimpsettings)")
-                columns_info = cursor.fetchall()
-                column_names = [col[1] for col in columns_info]
-
-                # Build values dict
-                values_dict = {
-                    'themeName': theme_name,
-                    'themeCreator': message.author.id,
-                    'is_active': 0,
-                    'themeDescription': theme_data.get('themeDescription', '')
-                }
-
-                # Add icons (handle both flat strings and nested dict formats)
-                for icon_name, icon_value in icons.items():
-                    if icon_name in column_names:
-                        # Handle nested format: {"emoji": "<:...>", "name": "...", "id": "..."}
-                        if isinstance(icon_value, dict):
-                            icon_value = icon_value.get('emoji') or icon_value.get('value') or icon_value.get('url')
-                        values_dict[icon_name] = icon_value
-
-                # Add dividers (handle both nested and flat formats)
-                for div_key, div_data in dividers.items():
-                    if isinstance(div_data, dict):
-                        # Nested format: {"start": "━", "pattern": "━", "end": "━", "length": 20, "codeBlock": false}
-                        # or old format: {"raw": "━"}
-                        num = div_key[-1]  # divider1 -> 1
-                        if f'dividerStart{num}' in column_names:
-                            if 'raw' in div_data:
-                                # Old export format - just has raw value
-                                values_dict[f'dividerStart{num}'] = div_data.get('raw', '━')
-                                values_dict[f'dividerPattern{num}'] = div_data.get('raw', '━')
-                                values_dict[f'dividerEnd{num}'] = div_data.get('raw', '━')
-                                values_dict[f'dividerLength{num}'] = 20
-                                values_dict[f'dividerCodeBlock{num}'] = 0
-                            else:
-                                # New export format (from gallery)
-                                values_dict[f'dividerStart{num}'] = div_data.get('start', '━')
-                                values_dict[f'dividerPattern{num}'] = div_data.get('pattern', '━')
-                                values_dict[f'dividerEnd{num}'] = div_data.get('end', '━')
-                                values_dict[f'dividerLength{num}'] = div_data.get('length', 20)
-                                # Handle codeBlock (bool from gallery -> int for db)
-                                values_dict[f'dividerCodeBlock{num}'] = 1 if div_data.get('codeBlock') else 0
-                    elif div_key.startswith('divider') and div_key in column_names:
-                        # Flat format from old export: dividerLength1, dividerStart1, etc.
-                        values_dict[div_key] = div_data
-
-                # Add colors
-                for color_key, color_value in colors.items():
-                    if color_key in column_names:
-                        values_dict[color_key] = color_value
-
-                # Insert new theme
-                insert_columns = [c for c in column_names if c != 'id' and c in values_dict]
-                insert_values = [values_dict.get(c) for c in insert_columns]
-
-                placeholders = ', '.join(['?' for _ in insert_columns])
-                columns_str = ', '.join(insert_columns)
-
-                cursor.execute(
-                    f"INSERT INTO pimpsettings ({columns_str}) VALUES ({placeholders})",
-                    insert_values
-                )
-                conn.commit()
-
-            # Send success message
-            await message.channel.send(
-                f"{theme.verifiedIcon} Theme **{theme_name}** imported successfully! "
-                f"Use the Theme Manager to activate or edit it.",
-                delete_after=15
-            )
-
-            # Delete the user's message with the JSON file
-            try:
-                await message.delete()
-            except Exception:
-                pass  # May fail due to permissions
-
-            # Update menu view if available
-            menu_view = session.get('menu_view')
-            original_message = session.get('original_message')
-            if menu_view and original_message:
-                menu_view.selected_theme = theme_name
-                menu_view._build_components()
-                try:
-                    await original_message.edit(embed=menu_view.build_embed(), view=menu_view)
-                except Exception:
-                    pass
-
-        except json.JSONDecodeError:
-            await message.add_reaction(theme.deniedIcon)
-            await message.channel.send(
-                f"{theme.deniedIcon} Invalid JSON file format.",
-                delete_after=10
-            )
-        except Exception as e:
-            logger.error(f"Theme import error: {e}")
-            print(f"Theme import error: {e}")
-            await message.add_reaction(theme.deniedIcon)
-            await message.channel.send(
-                f"{theme.deniedIcon} Error importing theme: {e}",
-                delete_after=10
-            )
+    async def show_theme_menu(self, interaction: discord.Interaction, selected: str = None, notice: str = ""):
+        from .pimp_my_bot_menu import ThemeMenuView
+        await ThemeMenuView(self, interaction.user.id, interaction.guild_id, selected, notice).display(interaction)
 
     def claim_emoji_session(self, session_key):
         """Return the session if it exists and hasn't expired; expired ones are dropped."""
@@ -3520,15 +1636,8 @@ class Theme(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        """Listen for emoji messages when user is editing, or theme imports."""
+        """Takes the emoji or picture someone sends for the icon they are changing."""
         if message.author.bot:
-            return
-
-        # Check for theme import session
-        import_key = f"import_{message.author.id}_{message.channel.id}"
-        session = self.claim_emoji_session(import_key)
-        if session is not None and session.get('type') == 'theme_import':
-            await self._handle_theme_import(message, session, import_key)
             return
 
         session_key = f"{message.author.id}_{message.channel.id}"
@@ -3560,50 +1669,8 @@ class Theme(commands.Cog):
         del self.emoji_edit_sessions[session_key]
 
         try:
-            # Build appropriate view update callback based on flow type
-            if 'category_view' in session:
-                # New editor flow
-                category_view = session['category_view']
-                wizard_session = session.get('session')
-                original_message = session.get('original_message')
-
-                async def update_category_view():
-                    if wizard_session:
-                        wizard_session.load_theme_data()
-                    if original_message and category_view:
-                        # Rebuild dropdown options to show updated emoji values
-                        category_view._build_components()
-                        embed = category_view.build_category_embed()
-                        await original_message.edit(embed=embed, view=category_view)
-
-                view_callback = update_category_view
-            else:
-                # Old pagination flow
-                pagination_view = session['pagination_view']
-                original_message = session.get('original_message')
-                themename = session['themename']
-
-                async def update_pagination_view():
-                    new_icons = self._get_theme_data(themename)
-                    if themename == "default":
-                        new_lines = self._build_default_theme_lines()
-                    else:
-                        new_lines = [f"{name} = {value} = \\{value}" for name, value in new_icons.items()]
-                    new_embeds = self._build_embeds_from_lines(new_lines, themename)
-                    pagination_view.pages = [new_embeds[i:i+10] for i in range(0, len(new_embeds), 10)]
-                    pagination_view.all_emoji_names = [line.split(" = ")[0] for line in new_lines]
-                    pagination_view.update_buttons()
-                    if original_message:
-                        await original_message.edit(embeds=pagination_view.pages[pagination_view.current_page], view=pagination_view)
-
-                view_callback = update_pagination_view
-
             success = await self._process_emoji_update(
-                session['emoji_name'],
-                emoji_url or message.content.strip(),
-                session['themename'],
-                view_callback
-            )
+                session['icon_name'], emoji_url or message.content.strip(), session['theme_name'], session['on_change'])
 
             # On success, delete the message immediately. On failure, react with X.
             if success:

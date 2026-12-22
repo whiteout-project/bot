@@ -224,13 +224,12 @@ def test_health_settings_modal_saves_the_menu_timeout(settings_db, monkeypatch):
     saved = {}
     cog = types.SimpleNamespace(update_config=lambda **kw: saved.update(kw))
     config = {'cleanup_hour': 3, 'cleanup_minute': 0, 'monthly_optimization_day': 0, 'notify_user_id': None}
-    edits = []
+    shown = []
 
-    async def edit_message(**kw):
-        edits.append(kw)
+    async def show_health_menu(interaction, notice=""):
+        shown.append(notice)
 
-    inter = types.SimpleNamespace(response=types.SimpleNamespace(edit_message=edit_message))
-    monkeypatch.setattr(bot_health, "HealthMenuView", lambda cog: "view")
+    cog.show_health_menu = show_health_menu
 
     async def submit():
         modal = bot_health.HealthSettingsModal(cog, config)
@@ -238,8 +237,8 @@ def test_health_settings_modal_saves_the_menu_timeout(settings_db, monkeypatch):
         assert modal.confirm_timeout.default == "60"
         modal.menu_timeout._value = "0"
         modal.confirm_timeout._value = "120"
-        await modal.on_submit(inter)
+        await modal.on_submit(None)
 
     asyncio.run(submit())
     assert pmb.menu_timeout() is None and pmb.confirm_timeout() == 120.0
-    assert "Never" in edits[0]["embed"].description
+    assert "Settings saved." in shown[0]

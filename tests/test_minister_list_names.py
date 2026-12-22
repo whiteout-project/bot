@@ -110,17 +110,16 @@ def test_clear_log_uses_those_lines():
     lines, _ = cog.generate_time_list(GUILD, cog.booked_times(GUILD, day))
     logged = []
 
-    async def post_log(guild_id, embed):
-        logged.append(embed)
+    async def send_log(guild_id, title, text, **_):
+        logged.append((title, text))
 
-    cog.bot = SimpleNamespace(get_cog=lambda name: SimpleNamespace(post_log=post_log) if name == "MinisterPost" else None)
+    cog.bot = SimpleNamespace(get_cog=lambda name: SimpleNamespace(send_log=send_log) if name == "MinisterPost" else None)
 
     cleared = asyncio.run(cog.log_and_clear_day(GUILD, day))
 
     header = f"**Previous {day} schedule** (before clearing):"
     assert cleared == 2
-    assert logged[0].title == f"Cleared {day}"
-    assert logged[0].description == header + "\n" + "\n".join(lines)
+    assert logged == [(f"Cleared {day}", header + "\n" + "\n".join(lines))]
     assert lines[0] == _line("00:00", "TestAlli", "Ann\\`e", 1)
     assert lines[1] == _line("00:30", "TestAlli", "Bo b", 2)
     assert cog.svs_conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0

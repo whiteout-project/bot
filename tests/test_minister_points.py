@@ -1,10 +1,9 @@
-import asyncio
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
-from cogs.minister_leaders import FieldsView, application_line
+from cogs.minister_leaders import FieldsPage, application_line
 from cogs.minister_points import (
     POINTS_LABEL, SLOT_BONUS, SPEED_LABEL, SPEEDUPS_LABEL, TROOPS_LABEL, parse_troops, training_points, troops_text,
 )
@@ -14,6 +13,7 @@ from cogs.minister_signup import (
     set_fields,
 )
 from cogs.minister_slots import rank_label
+from v2_text import v2_labels, v2_select, v2_text
 
 GUILD = 1
 DAY = "Troops Training Day"
@@ -99,24 +99,21 @@ def test_advanced_scoring_only_on_training_day_and_keeps_own_fields(conn):
     assert rank_label(conn, GUILD, DAY) == "Gems"
 
 
-def _view(conn, day=DAY):
-    async def build():
-        return FieldsView(SimpleNamespace(svs_conn=conn), GUILD, day, back=None)
-    return asyncio.run(build())
+def _page(conn, day=DAY):
+    return FieldsPage(SimpleNamespace(svs_conn=conn), GUILD, day, back=None)
 
 
-def test_fields_view_toggle_only_on_training_day(conn):
-    assert "Advanced Scoring: Off" in [b.label for b in _view(conn).children]
-    assert not any("Advanced" in b.label for b in _view(conn, "Research Day").children)
+def test_advanced_scoring_shows_only_on_training_day(conn):
+    assert "Advanced Scoring" in v2_text(_page(conn))
+    assert "Advanced Scoring" not in v2_text(_page(conn, "Research Day"))
 
 
-def test_fields_view_locks_field_buttons_when_advanced(conn):
+def test_own_fields_cannot_be_changed_with_advanced_scoring(conn):
+    v2_select(_page(conn), "Add a field")
     set_advanced_scoring(conn, GUILD, True)
-    view = _view(conn)
-    buttons = {b.label: b for b in view.children}
-    assert buttons["Advanced Scoring: On"]
-    assert all(buttons[label].disabled for label in ("Add Preset", "Add Custom", "Remove", "Rank By"))
-    assert "Advanced Scoring ranks them" in view.build_embed().description
+    page = _page(conn)
+    assert v2_labels(page) == ["On", "Back"]
+    assert "Advanced Scoring ranks them by the" in v2_text(page)
 
 
 def test_application_line_shows_tier_and_points():
@@ -125,10 +122,3 @@ def test_application_line_shows_tier_and_points():
            "tag": "ABC", "name": "Tom"}
     line = application_line(1, app, [{"label": TROOPS_LABEL}])
     assert "Troop tier T9 to T10" in line and "Training points 1,234,567" in line
-
-
-def test_fields_view_has_no_bonus_setting(conn):
-    set_advanced_scoring(conn, GUILD, True)
-    view = _view(conn)
-    assert "Slot Bonus" not in [b.label for b in view.children]
-    assert "Advanced Scoring ranks them by the" in view.build_embed().description

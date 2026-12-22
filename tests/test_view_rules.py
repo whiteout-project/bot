@@ -8,10 +8,12 @@ import ast
 import re
 from pathlib import Path
 
+import discord
+
 REPO = Path(__file__).resolve().parent.parent
 COG_FILES = sorted((REPO / "cogs").glob("*.py"))
 
-VIEW_BASES = {"View", "ui.View", "discord.ui.View"}
+VIEW_BASES = {"View", "ui.View", "discord.ui.View", "discord.ui.LayoutView"}
 MENU_TIMEOUT = "menu_timeout()"  # bot-wide setting, pimp_my_bot.menu_timeout
 CONFIRM_TIMEOUT = "confirm_timeout()"  # bot-wide setting, pimp_my_bot.confirm_timeout
 ALLOWED_TIMEOUTS = {MENU_TIMEOUT, CONFIRM_TIMEOUT}
@@ -19,15 +21,12 @@ DISCORD_DEFAULT_TIMEOUT = 180
 TIMEOUT_EXCEPTIONS = {
     "MainMenuView": "top-level settings hub never expires (CLAUDE.md)",
     "UploadWaitView": "stays open for the backup upload window",
-    "ScheduleBoardPaginationView": "lives on the public schedule board message",
+    "BoardPost": "lives on the public schedule board message",
+    "MenuLayout": "base of every v2 menu, each menu passes its own timeout",
+    "GlobalAdminLayout": "base of v2 menus for Global Admins, each menu passes its own timeout",
     "BearSessionView": "lives on the public bear session message",
 }
-CONTENT_EXCEPTIONS = {
-    ("pimp_my_bot.py", "content"): "safe_edit_message passes content through",
-    ("notification_editor.py", "mention_preview"): "preview shows the ping as it will be sent",
-    ("notification_system.py", "mention_preview"): "preview shows the ping as it will be sent",
-    ("notification_system.py", "content"): "embed editor help sits above the user's own embed preview",
-}
+CONTENT_EXCEPTIONS = {}
 
 TREES = {f: ast.parse(f.read_text(encoding="utf-8")) for f in COG_FILES}
 
@@ -323,3 +322,12 @@ def test_button_rows_fit_on_one_line():
                 bad.append(f"{f.name}:{cls.lineno} {cls.name} row {row}: {len(labels)} buttons, width {width}")
     assert not bad, ("button rows too wide for one line; rebalance the rows (move buttons so counts stay "
                      "even, e.g. 4/4 or 3/3/2) instead of adding to a full row:\n  " + "\n  ".join(bad))
+
+
+def test_v2_menus_do_not_replace_discord_internals():
+    """A method like _refresh on a menu breaks discord.py's own handling of that menu."""
+    internals = {name for name in dir(discord.ui.LayoutView) if name.startswith("_") and not name.startswith("__")}
+    bad = [f"{f.name}:{method.lineno} {cls.name}.{method.name}" for f, cls in VIEWS
+           if any(ast.unparse(base) == "ui_v2.MenuLayout" for base in cls.bases)
+           for method in cls.body if getattr(method, "name", None) in internals]
+    assert not bad, "rename these methods:\n  " + "\n  ".join(bad)

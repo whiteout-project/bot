@@ -8,9 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 from harness import fake_player_api
+from v2_text import v2_text
 
 id_channel = importlib.import_module("cogs.alliance_id_channel")
 member_ops = importlib.import_module("cogs.alliance_member_operations")
+members_menu = importlib.import_module("cogs.alliance_members")
 sync = importlib.import_module("cogs.alliance_api_sync")
 gift_state_resolver = importlib.import_module("cogs.gift_state_resolver")
 
@@ -58,8 +60,8 @@ class _Message:
     async def remove_reaction(self, emoji, member):
         self.reactions.remove(emoji)
 
-    async def reply(self, content=None, embed=None, **kwargs):
-        self.replies.append(content if embed is None else embed.description)
+    async def reply(self, content=None, view=None, **kwargs):
+        self.replies.append(content if view is None else v2_text(view))
 
 
 def _id_channel_cog():
@@ -308,22 +310,12 @@ def test_bulk_add_keeps_placeholders_once_the_budget_runs_out(dbs, monkeypatch):
 
 
 @pytest.mark.parametrize("ready", [True, False])
-def test_member_list_hints_mention_player_sync_only_when_ready(ready):
-    members = [(1, "", 30, 245)]
-    view = member_ops.ManageMembersView.__new__(member_ops.ManageMembersView)
-    view.all_members = [{"fid": 1, "nickname": "", "furnace_lv": 30, "kid": 245, "power": 5, "combat_power": None}]
-    view.sync_ready = ready
-    view.sort_idx = view.current_page = 0
-    view.cog = SimpleNamespace(level_mapping={})
-    view.pending_selections = set()
-    view.filter_name = view.filter_id = view.filter_state = view.filter_discord = view.filter_tier = ""
-    view.filter_unnamed = False
-    view.alliance_name = "A"
-    view.alliance_id = 1
-    view._sorted_filtered = lambda: []
-    view._unnamed = lambda: view.all_members
-    text = view.build_embed().description
-    assert ("Player Sync" in text) == ready
+def test_member_list_hints_mention_player_sync_only_when_ready(dbs, monkeypatch, ready):
+    monkeypatch.setattr(members_menu, "alliance_options", lambda user_id, guild_id: [])
+    monkeypatch.setattr(members_menu, "load_members", lambda alliance_id: [
+        dict.fromkeys(members_menu.MEMBER_COLUMNS) | {"fid": 1, "nickname": "Player 1", "furnace_lv": 30, "kid": 245}])
+    text = v2_text(members_menu.ManageMembersView(None, 1, 1, 1, "A", player_sync=ready))
+    assert "1 member without a name" in text and ("Player Sync" in text) == ready
 
 
 def test_id_channel_info_says_name_and_level_are_filled_in_when_the_api_is_on(dbs, monkeypatch):

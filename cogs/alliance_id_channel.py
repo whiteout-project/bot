@@ -11,9 +11,9 @@ import os
 import asyncio
 import time
 from discord.ext import tasks
-from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout
-from .bot_level_mapping import LEVEL_MAPPING, format_furnace_level, parse_state
+from . import ui_v2
+from .pimp_my_bot import theme
+from .bot_level_mapping import format_furnace_level, parse_state
 from . import alliance_api_sync
 from .alliance_api_sync import LookupBatch, look_up_new_member, store_new_member
 from .alliance_member_edit import api_state_refusal, parse_edit_line
@@ -150,8 +150,6 @@ class AllianceIDChannel(commands.Cog):
         self._seen = set()
         self._backlog_task = None
 
-        self.level_mapping = LEVEL_MAPPING
-
     def cog_unload(self):
         if self.check_channels_loop.is_running():
             self.check_channels_loop.cancel()
@@ -216,6 +214,14 @@ class AllianceIDChannel(commands.Cog):
         result.update(dict(row))
         return result
 
+    def save_guild_setting(self, guild_id, setting, value):
+        """Setting is a column of id_channel_settings. A delete_after of 0 is stored as NULL, which keeps replies."""
+        self.ensure_guild_settings(guild_id)
+        if setting == "delete_after":
+            value = value or None
+        with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
+            db.execute(f"UPDATE id_channel_settings SET {setting} = ? WHERE guild_id = ?", (value, guild_id))
+
     def ensure_guild_settings(self, guild_id):
         with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
             cursor = db.cursor()
@@ -232,19 +238,18 @@ class AllianceIDChannel(commands.Cog):
         except discord.HTTPException:
             pass
 
-    async def _safe_react_reply(self, message, emoji=None, content=None, *, delete_after=None, embed=None):
+    async def _safe_react_reply(self, message, emoji=None, content=None, *, delete_after=None):
         """Best-effort reaction/reply that won't raise if the bot lacks channel perms."""
         if emoji is not None:
             try:
                 await message.add_reaction(emoji)
             except discord.HTTPException:
                 pass
-        if content is not None or embed is not None:
+        if content is not None:
             try:
-                await message.reply(content, embed=embed, delete_after=delete_after)
+                await message.reply(content, delete_after=delete_after)
             except discord.HTTPException:
                 pass
-
 
     def _looks_like_info_message(self, msg):
         """True if this is a bot-authored ID channel info message."""
@@ -633,19 +638,12 @@ class AllianceIDChannel(commands.Cog):
             await store_new_member(member, fid)
 
             await message.add_reaction(theme.verifiedIcon)
-            success_embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Member Successfully Added",
-                description=(
-                    f"{theme.upperDivider}\n"
-                    f"**{theme.fidIcon} ID:** `{fid}`\n"
-                    f"**{theme.userIcon} Name:** `{nickname}`\n"
-                    + (f"**{theme.levelIcon} Level:** `{format_furnace_level(furnace_lv)}`\n" if furnace_lv else "")
-                    + f"**{theme.globeIcon} State:** `{kid if kid is not None else 'pending resolution'}`\n"
-                    f"{theme.lowerDivider}"
-                ),
-                color=theme.emColor3
-            )
-            await message.reply(embed=success_embed)
+            level = f"{theme.levelIcon} Level: {format_furnace_level(furnace_lv)}\n" if furnace_lv else ""
+            await message.reply(view=ui_v2.post(
+                f"{theme.verifiedIcon} {nickname} was added",
+                f"{theme.fidIcon} ID: `{fid}`\n{level}"
+                f"{theme.globeIcon} State: {kid if kid is not None else 'not known yet'}",
+                color=theme.emColor3), allowed_mentions=ui_v2.NO_PINGS)
 
             await self.log_action(
                 "ADD_MEMBER",
@@ -686,842 +684,35 @@ class AllianceIDChannel(commands.Cog):
     async def before_check_channels_loop(self):
         await self.bot.wait_until_ready()
 
-    async def show_id_channel_for(self, interaction: discord.Interaction, alliance_id: int):
-        """Hub-context entry: show + manage the ID channel for one alliance."""
-        try:
-            with closing(sqlite3.connect('db/alliance.sqlite')) as alliance_db, alliance_db:
-                cursor = alliance_db.cursor()
-                cursor.execute(
-                    "SELECT name FROM alliance_list WHERE alliance_id = ?",
-                    (alliance_id,),
-                )
-                row = cursor.fetchone()
-            if not row:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Alliance not found.", ephemeral=True
-                )
-                return
-            alliance_name = row[0]
 
-            with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-                cursor = db.cursor()
-                cursor.execute(
-                    "SELECT channel_id FROM id_channels "
-                    "WHERE guild_id = ? AND alliance_id = ?",
-                    (interaction.guild_id, alliance_id),
-                )
-                ch_row = cursor.fetchone()
-            current_channel_id = ch_row[0] if ch_row else None
-            current_channel = (
-                interaction.guild.get_channel(current_channel_id)
-                if current_channel_id else None
-            )
+class _NumberModal(discord.ui.Modal):
+    """Asks for one whole number and saves it as an ID channel setting of this server."""
 
-            if current_channel:
-                state_line = f"{theme.verifiedIcon} Current channel: {current_channel.mention}"
-            elif current_channel_id:
-                state_line = f"{theme.warnIcon} Configured channel `{current_channel_id}` is no longer accessible."
-            else:
-                state_line = f"{theme.deniedIcon} No ID channel configured for this alliance."
-
-            post_info, pin_info = await asyncio.to_thread(info_settings, alliance_id)
-            multistate = await asyncio.to_thread(asks_for_state, alliance_id)
-            plain, detailed = id_format_examples(multistate)
-            if multistate:
-                format_lines = (
-                    f"This alliance spans several states, so members post their ID **and** "
-                    f"state together: {plain}.\n"
-                    f"To fill in their details too: {detailed}.\n"
-                )
-            else:
-                format_lines = (
-                    f"Members post just their ID: {plain}.\n"
-                    f"To fill in their details too: {detailed}.\n"
-                )
-
-            if not post_info:
-                info_line = f"{theme.deniedIcon} Info message: off"
-            elif pin_info:
-                info_line = f"{theme.verifiedIcon} Info message: posted and pinned"
-            else:
-                info_line = f"{theme.verifiedIcon} Info message: posted (not pinned)"
-
-            embed = discord.Embed(
-                title=f"{theme.fidIcon} {alliance_name} — ID Channel",
-                description=(
-                    f"Players can post their in-game ID in this channel and the "
-                    f"bot will verify and add them to the alliance.\n"
-                    f"{format_lines}"
-                    f"{theme.upperDivider}\n"
-                    f"{state_line}\n"
-                    f"{info_line}\n"
-                    f"{theme.lowerDivider}"
-                ),
-                color=theme.emColor1,
-            )
-            view = AllianceIDChannelView(self, alliance_id, alliance_name,
-                                         bool(current_channel_id), post_info, pin_info)
-            await safe_edit_message(interaction, embed=embed, view=view, content=None)
-
-        except Exception as e:
-            logger.error(f"Error in show_id_channel_for: {e}")
-            print(f"Error in show_id_channel_for: {e}")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} An error occurred while loading the ID channel.",
-                    ephemeral=True,
-                )
-
-    async def show_id_channel_menu(self, interaction: discord.Interaction):
-        try:
-            is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-
-            if not is_admin:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} You don't have permission to use this feature.",
-                    ephemeral=True
-                )
-                return
-
-            embed = discord.Embed(
-                title=f"{theme.fidIcon} ID Channel Management",
-                description=(
-                    f"Set up channels where players post their in-game ID to "
-                    f"join an alliance.\n\n"
-                    f"**Available Operations**\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.addIcon} **Create Channel**\n"
-                    f"└ Pick a channel and link it to an alliance\n\n"
-                    f"{theme.listIcon} **View Channels**\n"
-                    f"└ List the ID channels set up on this server\n\n"
-                    f"{theme.trashIcon} **Delete Channel**\n"
-                    f"└ Stop using a channel for ID registration\n\n"
-                    f"{theme.settingsIcon} **Settings**\n"
-                    f"└ Adjust scanning and auto-delete behaviour\n"
-                    f"{theme.lowerDivider}"
-                ),
-                color=theme.emColor1
-            )
-            
-            view = IDChannelView(self)
-
-            await safe_edit_message(interaction, embed=embed, view=view)
-                
-        except Exception as e:
-            logger.error(f"Error in show_id_channel_menu: {e}")
-            print(f"Error in show_id_channel_menu: {e}")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} An error occurred. Please try again.",
-                    ephemeral=True
-                )
-
-class ScanLimitModal(discord.ui.Modal):
-    def __init__(self, cog, current_value, refresh=None):
-        super().__init__(title="Set Scan Message Limit")
-        self.cog = cog
-        self.refresh = refresh  # async callable(interaction) — overrides default refresh
-        self.limit_input = discord.ui.TextInput(
-            label="Max messages to scan per channel (1-200)",
-            placeholder="50",
-            default=str(current_value),
-            required=True,
-            max_length=3
-        )
-        self.add_item(self.limit_input)
+    def __init__(self, view, title: str, setting: str, label: str, value: int, lowest: int, highest: int):
+        super().__init__(title=title)
+        self.view = view
+        self.setting = setting
+        self.lowest, self.highest = lowest, highest
+        self.number = discord.ui.TextInput(label=f"{label} ({lowest}-{highest})", default=str(value), max_length=3)
+        self.add_item(self.number)
 
     async def on_submit(self, interaction: discord.Interaction):
-        try:
-            value = int(self.limit_input.value.strip())
-            if value < 1 or value > 200:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Please enter a value between 1 and 200.",
-                    ephemeral=True
-                )
-                return
-
-            self.cog.ensure_guild_settings(interaction.guild_id)
-            with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-                cursor = db.cursor()
-                cursor.execute("UPDATE id_channel_settings SET scan_limit = ? WHERE guild_id = ?",
-                              (value, interaction.guild_id))
-                db.commit()
-
-            if self.refresh is not None:
-                await self.refresh(interaction)
-            else:
-                await IDChannelSettingsView(self.cog).show(interaction)
-        except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Please enter a valid number.",
-                ephemeral=True
-            )
-
-
-class DeleteAfterModal(discord.ui.Modal):
-    def __init__(self, cog, current_value, refresh=None):
-        super().__init__(title="Set Auto-Delete Timer")
-        self.cog = cog
-        self.refresh = refresh  # async callable(interaction) — overrides default refresh
-        self.timer_input = discord.ui.TextInput(
-            label="Auto-delete delay in seconds (0-300)",
-            placeholder="e.g. 10; set 0 to keep replies forever",
-            default=str(current_value),
-            required=True,
-            max_length=3
-        )
-        self.add_item(self.timer_input)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        try:
-            value = int(self.timer_input.value.strip())
-            if value < 0 or value > 300:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Please enter a value between 0 and 300 seconds.",
-                    ephemeral=True
-                )
-                return
-
-            # 0 means no auto-delete (None in the DB)
-            db_value = None if value == 0 else value
-
-            self.cog.ensure_guild_settings(interaction.guild_id)
-            with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-                cursor = db.cursor()
-                cursor.execute("UPDATE id_channel_settings SET delete_after = ? WHERE guild_id = ?",
-                              (db_value, interaction.guild_id))
-                db.commit()
-
-            if self.refresh is not None:
-                await self.refresh(interaction)
-            else:
-                await IDChannelSettingsView(self.cog).show(interaction)
-        except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Please enter a valid number.",
-                ephemeral=True
-            )
-
-
-class IDChannelSettingsView(discord.ui.View):
-    def __init__(self, cog):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-
-    def build_embed(self, settings):
-        scan_status = f"{theme.verifiedIcon} Enabled" if settings['scan_enabled'] else f"{theme.deniedIcon} Disabled"
-        scan_limit = settings['scan_limit']
-        delete_after = settings['delete_after']
-        delete_text = "Permanent (no auto-delete)" if delete_after is None else f"{delete_after} seconds"
-
-        return discord.Embed(
-            title=f"{theme.settingsIcon} ID Channel Settings",
-            description=(
-                f"Configure how ID channels behave on this server.\n\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.settingsIcon} **Startup Scan:** {scan_status}\n"
-                f"└ Scan for missed IDs when the bot starts or every 5 minutes\n\n"
-                f"{theme.listIcon} **Scan Limit:** `{scan_limit}` messages per channel\n"
-                f"└ Max messages checked per scan (lower = fewer API calls)\n\n"
-                f"{theme.editListIcon} **Auto-Delete:** `{delete_text}`\n"
-                f"└ How long bot replies (errors, warnings) stay visible\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
-
-    async def show(self, interaction: discord.Interaction):
-        settings = self.cog.get_guild_settings(interaction.guild_id)
-        embed = self.build_embed(settings)
-        await safe_edit_message(interaction, embed=embed, view=self)
-
-    @discord.ui.button(label="Toggle Scan", style=discord.ButtonStyle.primary, row=0)
-    async def toggle_scan(self, interaction: discord.Interaction, button: discord.ui.Button):
-        settings = self.cog.get_guild_settings(interaction.guild_id)
-        new_value = 0 if settings['scan_enabled'] else 1
-
-        self.cog.ensure_guild_settings(interaction.guild_id)
-        with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-            cursor = db.cursor()
-            cursor.execute("UPDATE id_channel_settings SET scan_enabled = ? WHERE guild_id = ?",
-                          (new_value, interaction.guild_id))
-            db.commit()
-
-        settings['scan_enabled'] = new_value
-        embed = self.build_embed(settings)
-        await safe_edit_message(interaction, embed=embed, view=self)
-
-    @discord.ui.button(label="Scan Limit", style=discord.ButtonStyle.secondary, row=0)
-    async def set_scan_limit(self, interaction: discord.Interaction, button: discord.ui.Button):
-        settings = self.cog.get_guild_settings(interaction.guild_id)
-        await interaction.response.send_modal(ScanLimitModal(self.cog, settings['scan_limit']))
-
-    @discord.ui.button(label="Auto-Delete Timer", style=discord.ButtonStyle.secondary, row=0)
-    async def set_delete_after(self, interaction: discord.Interaction, button: discord.ui.Button):
-        settings = self.cog.get_guild_settings(interaction.guild_id)
-        current = settings['delete_after'] if settings['delete_after'] is not None else 0
-        await interaction.response.send_modal(DeleteAfterModal(self.cog, current))
-
-    @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, row=1)
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.cog.show_id_channel_menu(interaction)
-
-
-class AllianceIDChannelView(discord.ui.View):
-    """Per-alliance ID Channel management — alliance is already known."""
-
-    def __init__(self, cog, alliance_id: int, alliance_name: str, has_channel: bool,
-                 post_info: bool = False, pin_info: bool = True):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.alliance_id = alliance_id
-        self.alliance_name = alliance_name
-        self.has_channel = has_channel
-        self.post_info = post_info
-        self.pin_info = pin_info
-
-        set_btn = discord.ui.Button(
-            label="Change Channel" if has_channel else "Set Channel",
-            emoji=f"{theme.editListIcon}",
-            style=discord.ButtonStyle.primary,
-            row=0,
-        )
-        set_btn.callback = self._on_set
-        self.add_item(set_btn)
-
-        if has_channel:
-            remove_btn = discord.ui.Button(
-                label="Remove Channel",
-                emoji=f"{theme.trashIcon}",
-                style=discord.ButtonStyle.danger,
-                row=0,
-            )
-            remove_btn.callback = self._on_remove
-            self.add_item(remove_btn)
-
-        if has_channel:
-            info_btn = discord.ui.Button(
-                label=f"Info Message: {'On' if post_info else 'Off'}",
-                emoji=f"{theme.announceIcon}",
-                style=(discord.ButtonStyle.success if post_info
-                       else discord.ButtonStyle.secondary),
-                row=1,
-            )
-            info_btn.callback = self._on_toggle_info
-            self.add_item(info_btn)
-
-            pin_btn = discord.ui.Button(
-                label=f"Pin Message: {'On' if pin_info else 'Off'}",
-                emoji=f"{theme.pinIcon}",
-                style=(discord.ButtonStyle.success if pin_info
-                       else discord.ButtonStyle.secondary),
-                row=1,
-                disabled=not post_info,
-            )
-            pin_btn.callback = self._on_toggle_pin
-            self.add_item(pin_btn)
-
-        back_btn = discord.ui.Button(
-            label="Back to Hub",
-            emoji=f"{theme.backIcon}",
-            style=discord.ButtonStyle.secondary,
-            row=2,
-        )
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
-
-    async def _on_toggle_info(self, interaction: discord.Interaction):
-        await self._apply_info_setting(interaction, post=not self.post_info)
-
-    async def _on_toggle_pin(self, interaction: discord.Interaction):
-        await self._apply_info_setting(interaction, pin=not self.pin_info)
-
-    async def _apply_info_setting(self, interaction: discord.Interaction, **change):
-        await interaction.response.defer()
-        await asyncio.to_thread(set_info_settings, self.alliance_id, **change)
-        await self.cog.refresh_alliance_info_message(interaction.guild_id, self.alliance_id)
-        await self.cog.show_id_channel_for(interaction, self.alliance_id)
-
-    async def _on_set(self, interaction: discord.Interaction):
-        cog = self.cog
-        alliance_id = self.alliance_id
-        alliance_name = self.alliance_name
-
-        class _ChannelSelect(discord.ui.ChannelSelect):
-            def __init__(self):
-                super().__init__(
-                    placeholder="Pick the channel to use as the ID channel",
-                    channel_types=[discord.ChannelType.text],
-                )
-
-            async def callback(self, channel_interaction: discord.Interaction):
-                selected_channel = self.values[0]
-                try:
-                    with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-                        cursor = db.cursor()
-                        cursor.execute(
-                            "DELETE FROM id_channels WHERE guild_id = ? AND alliance_id = ?",
-                            (channel_interaction.guild_id, alliance_id),
-                        )
-                        cursor.execute(
-                            "INSERT INTO id_channels "
-                            "(guild_id, alliance_id, channel_id, created_at, created_by) "
-                            "VALUES (?, ?, ?, ?, ?)",
-                            (
-                                channel_interaction.guild_id,
-                                alliance_id,
-                                selected_channel.id,
-                                datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                                channel_interaction.user.id,
-                            ),
-                        )
-                        db.commit()
-                    await cog.log_action(
-                        "CREATE_CHANNEL",
-                        channel_interaction.user.id,
-                        channel_interaction.guild_id,
-                        {
-                            "alliance_id": alliance_id,
-                            "channel_id": selected_channel.id,
-                            "channel_name": selected_channel.name,
-                        },
-                    )
-                except Exception as e:
-                    logger.error(f"ID channel set error: {e}")
-                    print(f"ID channel set error: {e}")
-                    await channel_interaction.response.send_message(
-                        f"{theme.deniedIcon} Failed to set the ID channel.",
-                        ephemeral=True,
-                    )
-                    return
-                await cog.refresh_alliance_info_message(channel_interaction.guild_id, alliance_id)
-                await cog.show_id_channel_for(channel_interaction, alliance_id)
-
-        select_view = discord.ui.View(timeout=menu_timeout())
-        select_view.add_item(_ChannelSelect())
-        select_embed = discord.Embed(
-            title=f"{theme.fidIcon} {alliance_name} — Pick ID Channel",
-            description="Pick the text channel members will post their IDs in.",
-            color=theme.emColor1,
-        )
-        await interaction.response.edit_message(embed=select_embed, view=select_view)
-
-    async def _on_remove(self, interaction: discord.Interaction):
-        try:
-            # Drop the info message first - once the row is gone we can't find it.
-            row = await asyncio.to_thread(
-                channel_row_for_alliance, interaction.guild_id, self.alliance_id)
-            if row:
-                await self.cog.remove_info_message(row[0], row[1])
-            with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-                cursor = db.cursor()
-                cursor.execute(
-                    "DELETE FROM id_channels WHERE guild_id = ? AND alliance_id = ?",
-                    (interaction.guild_id, self.alliance_id),
-                )
-                db.commit()
-            await self.cog.log_action(
-                "DELETE_CHANNEL",
-                interaction.user.id,
-                interaction.guild_id,
-                {"alliance_id": self.alliance_id},
-            )
-        except Exception as e:
-            logger.error(f"ID channel remove error: {e}")
-            print(f"ID channel remove error: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Failed to remove the ID channel.",
-                ephemeral=True,
-            )
+        text = self.number.value.strip()
+        if not text.isdecimal() or not self.lowest <= int(text) <= self.highest:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Enter a whole number between {self.lowest} "
+                                          f"and {self.highest}.")
             return
-        await self.cog.show_id_channel_for(interaction, self.alliance_id)
-
-    async def _on_back(self, interaction: discord.Interaction):
-        main_menu = self.cog.bot.get_cog("MainMenu")
-        if main_menu and hasattr(main_menu, "show_alliance_hub"):
-            await main_menu.show_alliance_hub(interaction, self.alliance_id)
-        else:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Hub not available.", ephemeral=True
-            )
+        self.view.save(self.setting, int(text))
+        await self.view.refresh(interaction)
 
 
-class IDChannelView(discord.ui.View):
-    def __init__(self, cog):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
+def scan_limit_modal(view, value: int) -> discord.ui.Modal:
+    return _NumberModal(view, "Scan Limit", "scan_limit", "Messages per channel", value, 1, 200)
 
-    @discord.ui.button(
-        label="View Channels",
-        emoji=f"{theme.listIcon}",
-        style=discord.ButtonStyle.secondary,
-        custom_id="view_id_channels",
-        row=0
-    )
-    async def view_channels_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            channels = []
-            with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-                cursor = db.cursor()
-                cursor.execute("""
-                    SELECT channel_id, alliance_id, created_at, created_by
-                    FROM id_channels 
-                    WHERE guild_id = ?
-                """, (interaction.guild_id,))
-                id_channels = cursor.fetchall()
 
-            with closing(sqlite3.connect('db/alliance.sqlite')) as alliance_db, alliance_db:
-                alliance_cursor = alliance_db.cursor()
-                for channel_id, alliance_id, created_at, created_by in id_channels:
-                    alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
-                    alliance_name = alliance_cursor.fetchone()
-                    if alliance_name:
-                        channels.append((channel_id, alliance_name[0], created_at, created_by))
+def delete_after_modal(view, value: int | None) -> discord.ui.Modal:
+    return _NumberModal(view, "Delete Replies", "delete_after", "Seconds, 0 = never", value or 0, 0, 300)
 
-            if not channels:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} No active ID channels found in this server.",
-                    ephemeral=True
-                )
-                return
-
-            embed = discord.Embed(
-                title=f"{theme.listIcon} Active ID Channels",
-                color=theme.emColor1
-            )
-
-            for channel_id, alliance_name, created_at, created_by in channels:
-                channel = interaction.guild.get_channel(channel_id)
-                if channel:
-                    creator = None
-                    try:
-                        creator = await interaction.guild.fetch_member(created_by)
-                    except Exception:
-                        try:
-                            creator = await interaction.client.fetch_user(created_by)
-                        except Exception:
-                            pass
-
-                    creator_text = creator.mention if creator else f"Unknown (ID: {created_by})"
-                    
-                    embed.add_field(
-                        name=f"#{channel.name}",
-                        value=f"**Alliance:** {alliance_name}\n"
-                              f"**Created At:** {created_at}\n"
-                              f"**Created By:** {creator_text}",
-                        inline=False
-                    )
-
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-
-        except Exception as e:
-            logger.error(f"Error in view_channels_button: {e}")
-            print(f"Error in view_channels_button: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} An error occurred. Please try again.",
-                ephemeral=True
-            )
-
-    @discord.ui.button(
-        label="Delete Channel",
-        emoji=f"{theme.trashIcon}",
-        style=discord.ButtonStyle.danger,
-        custom_id="delete_id_channel",
-        row=1
-    )
-    async def delete_channel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            channels = []
-            with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-                cursor = db.cursor()
-                cursor.execute("SELECT channel_id, alliance_id FROM id_channels WHERE guild_id = ?", (interaction.guild_id,))
-                id_channels = cursor.fetchall()
-
-            with closing(sqlite3.connect('db/alliance.sqlite')) as alliance_db, alliance_db:
-                alliance_cursor = alliance_db.cursor()
-                for channel_id, alliance_id in id_channels:
-                    alliance_cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
-                    alliance_name = alliance_cursor.fetchone()
-                    if alliance_name:
-                        channels.append((channel_id, alliance_name[0]))
-
-            if not channels:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} No active ID channels found in this server.",
-                    ephemeral=True
-                )
-                return
-
-            options = []
-            for channel_id, alliance_name in channels:
-                channel = interaction.guild.get_channel(channel_id)
-                if channel:
-                    options.append(
-                        discord.SelectOption(
-                            label=f"#{channel.name}",
-                            value=str(channel_id),
-                            description=f"Alliance: {alliance_name}"
-                        )
-                    )
-
-            class ChannelSelect(discord.ui.Select):
-                def __init__(self):
-                    super().__init__(
-                        placeholder="Select ID channel to delete",
-                        options=options,
-                        custom_id="delete_channel_select"
-                    )
-
-                async def callback(self, select_interaction: discord.Interaction):
-                    try:
-                        channel_id = int(self.values[0])
-
-                        with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-                            cursor = db.cursor()
-                            cursor.execute("DELETE FROM id_channels WHERE channel_id = ?", (channel_id,))
-                            db.commit()
-
-                        channel = select_interaction.guild.get_channel(channel_id)
-                        
-                        await self.view.cog.log_action(
-                            "DELETE_CHANNEL",
-                            select_interaction.user.id,
-                            select_interaction.guild_id,
-                            {
-                                "channel_id": channel_id,
-                                "channel_name": channel.name if channel else "Unknown"
-                            }
-                        )
-
-                        success_embed = discord.Embed(
-                            title=f"{theme.verifiedIcon} ID Channel Deleted",
-                            description=f"**Channel:** {channel.mention if channel else 'Deleted Channel'}\n\n"
-                                      f"This channel will no longer be used as an ID channel.",
-                            color=theme.emColor3
-                        )
-                        
-                        if not select_interaction.response.is_done():
-                            await select_interaction.response.edit_message(embed=success_embed, view=None)
-                        else:
-                            await select_interaction.message.edit(embed=success_embed, view=None)
-                            
-                    except Exception as e:
-                        logger.error(f"Error in delete channel select callback: {e}")
-                        print(f"Error in delete channel select callback: {e}")
-                        error_embed = discord.Embed(
-                            title=f"{theme.deniedIcon} Error",
-                            description="An error occurred while deleting the channel.",
-                            color=theme.emColor2
-                        )
-                        if not select_interaction.response.is_done():
-                            await select_interaction.response.edit_message(embed=error_embed, view=None)
-                        else:
-                            await select_interaction.message.edit(embed=error_embed, view=None)
-
-            view = discord.ui.View(timeout=menu_timeout())
-            view.cog = self.cog
-            view.add_item(ChannelSelect())
-            
-            select_embed = discord.Embed(
-                title=f"{theme.trashIcon} Delete ID Channel",
-                description="Select the ID channel you want to delete:",
-                color=theme.emColor2
-            )
-            
-            await interaction.response.send_message(
-                embed=select_embed,
-                view=view,
-                ephemeral=True
-            )
-
-        except Exception as e:
-            logger.error(f"Error in delete_channel_button: {e}")
-            print(f"Error in delete_channel_button: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} An error occurred. Please try again.",
-                ephemeral=True
-            )
-
-    @discord.ui.button(
-        label="Create Channel",
-        emoji=f"{theme.addIcon}",
-        style=discord.ButtonStyle.success,
-        custom_id="create_id_channel",
-        row=0
-    )
-    async def create_channel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            with closing(sqlite3.connect('db/alliance.sqlite')) as alliance_db, alliance_db:
-                cursor = alliance_db.cursor()
-                cursor.execute("SELECT alliance_id, name FROM alliance_list")
-                alliances = cursor.fetchall()
-
-            if not alliances:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} No alliances found.", 
-                    ephemeral=True
-                )
-                return
-
-            options = [
-                discord.SelectOption(
-                    label=name,
-                    value=str(alliance_id),
-                    description=f"Alliance ID: {alliance_id}"
-                ) for alliance_id, name in alliances
-            ]
-
-            class AllianceSelect(discord.ui.Select):
-                def __init__(self):
-                    super().__init__(
-                        placeholder="Select an alliance",
-                        options=options,
-                        custom_id="alliance_select"
-                    )
-
-                async def callback(self, select_interaction: discord.Interaction):
-                    alliance_id = int(self.values[0])
-                    
-                    class ChannelSelect(discord.ui.ChannelSelect):
-                        def __init__(self):
-                            super().__init__(
-                                placeholder="Select a channel to use as ID channel",
-                                channel_types=[discord.ChannelType.text]
-                            )
-
-                        async def callback(self, channel_interaction: discord.Interaction):
-                            selected_channel = self.values[0]
-                            
-                            try:
-                                with closing(sqlite3.connect('db/id_channel.sqlite')) as db, db:
-                                    cursor = db.cursor()
-                                    cursor.execute("""
-                                        INSERT INTO id_channels 
-                                        (guild_id, alliance_id, channel_id, created_at, created_by)
-                                        VALUES (?, ?, ?, ?, ?)
-                                    """, (
-                                        channel_interaction.guild_id,
-                                        alliance_id,
-                                        selected_channel.id,
-                                        datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                                        channel_interaction.user.id
-                                    ))
-                                    db.commit()
-
-                                await self.view.cog.log_action(
-                                    "CREATE_CHANNEL",
-                                    channel_interaction.user.id,
-                                    channel_interaction.guild_id,
-                                    {
-                                        "alliance_id": alliance_id,
-                                        "channel_id": selected_channel.id,
-                                        "channel_name": selected_channel.name
-                                    }
-                                )
-
-                                success_embed = discord.Embed(
-                                    title=f"{theme.verifiedIcon} ID Channel Created",
-                                    description=f"**Channel:** {selected_channel.mention}\n"
-                                              f"**Alliance:** {dict(alliances)[alliance_id]}\n\n"
-                                              f"This channel will now automatically check and add IDs to the alliance.",
-                                    color=theme.emColor3
-                                )
-                                await channel_interaction.response.edit_message(embed=success_embed, view=None)
-
-                            except sqlite3.IntegrityError:
-                                error_embed = discord.Embed(
-                                    title=f"{theme.deniedIcon} Error",
-                                    description="This channel is already being used as an ID channel!",
-                                    color=theme.emColor2
-                                )
-                                await channel_interaction.response.edit_message(embed=error_embed, view=None)
-                            except Exception as e:
-                                logger.error(f"Error in channel select callback: {e}")
-                                print(f"Error in channel select callback: {e}")
-                                error_embed = discord.Embed(
-                                    title=f"{theme.deniedIcon} Error",
-                                    description="An error occurred while creating the channel.",
-                                    color=theme.emColor2
-                                )
-                                await channel_interaction.response.edit_message(embed=error_embed, view=None)
-
-                    channel_view = discord.ui.View(timeout=menu_timeout())
-                    channel_view.cog = self.view.cog
-                    channel_view.add_item(ChannelSelect())
-                    
-                    select_embed = discord.Embed(
-                        title=f"{theme.settingsIcon} ID Channel Setup",
-                        description="Select a channel to use as ID channel:",
-                        color=theme.emColor1
-                    )
-                    await select_interaction.response.edit_message(embed=select_embed, view=channel_view)
-
-            alliance_view = discord.ui.View(timeout=menu_timeout())
-            alliance_view.cog = self.cog
-            alliance_view.add_item(AllianceSelect())
-
-            initial_embed = discord.Embed(
-                title=f"{theme.settingsIcon} ID Channel Setup",
-                description="Select an alliance for the ID channel:",
-                color=theme.emColor1
-            )
-            await interaction.response.send_message(
-                embed=initial_embed,
-                view=alliance_view,
-                ephemeral=True
-            )
-
-        except Exception as e:
-            logger.error(f"Error in create_channel_button: {e}")
-            print(f"Error in create_channel_button: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} An error occurred. Please try again.",
-                ephemeral=True
-            )
-
-    @discord.ui.button(
-        label="Settings",
-        emoji=f"{theme.settingsIcon}",
-        style=discord.ButtonStyle.secondary,
-        custom_id="id_channel_settings",
-        row=1
-    )
-    async def settings_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await IDChannelSettingsView(self.cog).show(interaction)
-        except Exception as e:
-            logger.error(f"Error opening ID channel settings: {e}")
-            print(f"Error opening ID channel settings: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} An error occurred opening settings.",
-                ephemeral=True
-            )
-
-    @discord.ui.button(
-        label="Back",
-        emoji=f"{theme.backIcon}",
-        style=discord.ButtonStyle.secondary,
-        custom_id="back_to_self_registration",
-        row=1
-    )
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Navigate back to Self-Registration sub-menu."""
-        try:
-            main_menu_cog = self.cog.bot.get_cog("MainMenu")
-            if main_menu_cog:
-                await main_menu_cog.show_self_registration(interaction)
-            else:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Menu module not found.",
-                    ephemeral=True
-                )
-        except Exception as e:
-            logger.error(f"Error in back_button: {e}")
-            print(f"Error in back_button: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} An error occurred while navigating back.",
-                ephemeral=True
-            )
 
 async def setup(bot):
     await bot.add_cog(AllianceIDChannel(bot)) 

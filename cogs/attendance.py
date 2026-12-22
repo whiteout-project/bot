@@ -5,12 +5,14 @@ import discord
 from discord.ext import commands
 import sqlite3
 import logging
+import re
 import asyncio
 from datetime import datetime
 import os
 import uuid
 from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, menu_timeout, confirm_timeout
+from . import ui_v2
+from .pimp_my_bot import theme, menu_timeout, confirm_timeout, count_text
 from .bot_level_mapping import LEVEL_MAPPING as FC_LEVEL_MAPPING
 
 logger = logging.getLogger('bot')
@@ -68,6 +70,20 @@ def event_type_display(event_type: str) -> tuple:
 # Event types that support legion selection (Legion 1, Legion 2)
 LEGION_EVENT_TYPES = ["Foundry", "Canyon Clash"]
 
+LEVEL_NAME = "FC"
+
+REPORT_TYPES = {
+    "text": ("Text", "A list, page by page"),
+    "matplotlib": ("Picture", "One table with every player"),
+}
+SORT_ORDERS = {
+    "points_desc": ("By Points", "Present first, highest points on top"),
+    "name_asc": ("Name A-Z", "Present first, then absent"),
+    "name_asc_all": ("Name A-Z, Everyone", "Present and absent mixed"),
+    "last_attended_first": ("Last Attended First", "Who came last time on top"),
+}
+
+
 def parse_points(points_str):
     try:
         points_str = points_str.strip().upper()
@@ -83,1572 +99,536 @@ def parse_points(points_str):
     except (ValueError, TypeError):
         raise ValueError("Invalid points format")
 
-class AttendanceSettingsView(discord.ui.View):
-    def __init__(self, cog):
+class AttendanceSettingsView(ui_v2.MenuLayout):
+    """How this user's reports look and how they are sorted."""
+
+    def __init__(self, cog, user_id, alliance_id=None):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
-
-    @discord.ui.button(
-        label="Report Type",
-        emoji=theme.averageIcon,
-        style=discord.ButtonStyle.primary,
-        custom_id="report_type"
-    )
-    async def report_type_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Toggle between text and matplotlib reports"""
-        try:
-            # Get current setting
-            current_setting = await self.cog.get_user_report_preference(interaction.user.id)
-            
-            # Create selection view
-            select_view = ReportTypeSelectView(self.cog, current_setting)
-            
-            embed = discord.Embed(
-                title=f"{theme.chartIcon} Report Type Settings",
-                description=(
-                    f"**Current Setting:** {current_setting.title()}\n\n"
-                    "**Available Options:**\n"
-                    "• **Text** - Text-based reports (faster, no requirements)\n"
-                    "• **Matplotlib** - Visual table reports (requires matplotlib)\n\n"
-                    f"**Matplotlib Status:** {theme.verifiedIcon + ' Available' if MATPLOTLIB_AVAILABLE else theme.deniedIcon + ' Not Available'}\n\n"
-                    "Select your preferred report type below:"
-                ),
-                color=theme.emColor1
-            )
-            
-            await interaction.response.edit_message(embed=embed, view=select_view)
-            
-        except Exception as e:
-            error_embed = self.cog._create_error_embed(
-                f"{theme.deniedIcon} Error", 
-                "An error occurred while loading settings."
-            )
-            await interaction.response.edit_message(embed=error_embed, view=None)
-
-    @discord.ui.button(
-        label="Sort Order",
-        emoji=theme.retryIcon,
-        style=discord.ButtonStyle.primary,
-        custom_id="sort_order"
-    )
-    async def sort_order_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Configure report sort order"""
-        try:
-            # Get current setting from attendance_report cog
-            report_cog = self.cog.bot.get_cog("AttendanceReport")
-            if not report_cog:
-                await interaction.response.send_message(f"{theme.deniedIcon} Attendance report system not available.", ephemeral=True)
-                return
-
-            current_setting = await report_cog.get_user_sort_preference(interaction.user.id)
-
-            # Create selection view
-            select_view = ReportSortSelectView(self.cog, report_cog, current_setting)
-
-            embed = discord.Embed(
-                title=f"{theme.refreshIcon} Sort Order Settings",
-                description=(
-                    f"**Current Setting:** {self._format_sort_name(current_setting)}\n\n"
-                    "**Available Options:**\n"
-                    "• **By Points** - Highest points first (Present → Absent)\n"
-                    "• **Name A-Z** - Alphabetical order (Present → Absent)\n"
-                    "• **Name A-Z (All)** - Alphabetical order (All Users)\n"
-                    "• **Last Attended First** - Most recent attendance first\n\n"
-                    "Select your preferred sort order below:"
-                ),
-                color=theme.emColor1
-            )
-
-            await interaction.response.edit_message(embed=embed, view=select_view)
-
-        except Exception as e:
-            error_embed = self.cog._create_error_embed(
-                f"{theme.deniedIcon} Error",
-                "An error occurred while loading settings."
-            )
-            await interaction.response.edit_message(embed=error_embed, view=None)
-
-    def _format_sort_name(self, sort_type):
-        """Format sort type name for display"""
-        return {
-            "points_desc": "By Points",
-            "name_asc": "Name A-Z",
-            "name_asc_all": "Name A-Z (All)",
-            "last_attended_first": "Last Attended First"
-        }.get(sort_type, sort_type)
-
-    @discord.ui.button(
-        label="Back", emoji=f"{theme.backIcon}",
-        style=discord.ButtonStyle.secondary,
-        custom_id="back_to_main"
-    )
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.cog.show_attendance_menu(interaction)
-
-class ReportTypeSelectView(discord.ui.View):
-    def __init__(self, cog, current_setting):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.current_setting = current_setting
-
-    @discord.ui.button(
-        label="Text Reports",
-        emoji=theme.editListIcon,
-        style=discord.ButtonStyle.secondary,
-        custom_id="text_reports"
-    )
-    async def text_reports_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.set_report_preference(interaction, "text")
-
-    @discord.ui.button(
-        label="Matplotlib Reports",
-        emoji=theme.averageIcon,
-        style=discord.ButtonStyle.primary,
-        custom_id="matplotlib_reports"
-    )
-    async def matplotlib_reports_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not MATPLOTLIB_AVAILABLE:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Matplotlib is not available on this system.",
-                ephemeral=True
-            )
-            return
-        await self.set_report_preference(interaction, "matplotlib")
-
-    @discord.ui.button(
-        label="Back", emoji=f"{theme.backIcon}",
-        style=discord.ButtonStyle.secondary,
-        custom_id="attendance_back_to_settings"
-    )
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        settings_view = AttendanceSettingsView(self.cog)
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Attendance Settings",
-            description=(
-                f"Configure your attendance system preferences:\n\n"
-                f"**Available Settings**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.chartIcon} **Report Type**\n"
-                f"└ Choose between text or visual reports\n\n"
-                f"{theme.refreshIcon} **Sort Order**\n"
-                f"└ Choose how to sort players in the reports\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
-        await interaction.response.edit_message(embed=embed, view=settings_view)
-
-    async def set_report_preference(self, interaction: discord.Interaction, preference: str):
-        """Set user's report preference"""
-        try:
-            await self.cog.set_user_report_preference(interaction.user.id, preference)
-            
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Settings Updated",
-                description=f"Report type has been set to: **{preference.title()}**",
-                color=theme.emColor3
-            )
-            
-            back_view = self.cog._create_back_view(
-                lambda i: self.cog.show_attendance_menu(i)
-            )
-            
-            await interaction.response.edit_message(embed=embed, view=back_view)
-            
-        except Exception as e:
-            error_embed = self.cog._create_error_embed(
-                f"{theme.deniedIcon} Error", 
-                "Failed to update settings."
-            )
-            await interaction.response.edit_message(embed=error_embed, view=None)
-
-class ReportSortSelectView(discord.ui.View):
-    def __init__(self, cog, report_cog, current_setting):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.report_cog = report_cog
-        self.current_setting = current_setting
-
-    @discord.ui.button(
-        label="By Points",
-        emoji=theme.totalIcon,
-        style=discord.ButtonStyle.primary,
-        custom_id="sort_points"
-    )
-    async def points_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.set_sort_preference(interaction, "points_desc")
-
-    @discord.ui.button(
-        label="Name A-Z",
-        emoji=theme.listIcon,
-        style=discord.ButtonStyle.primary,
-        custom_id="sort_name"
-    )
-    async def name_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.set_sort_preference(interaction, "name_asc")
-
-    @discord.ui.button(
-        label="Name A-Z (All)",
-        emoji=theme.editListIcon,
-        style=discord.ButtonStyle.primary,
-        custom_id="sort_name_all"
-    )
-    async def name_all_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.set_sort_preference(interaction, "name_asc_all")
-
-    @discord.ui.button(
-        label="Last Attended First",
-        emoji=theme.calendarIcon,
-        style=discord.ButtonStyle.primary,
-        custom_id="sort_last_attended"
-    )
-    async def last_attended_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.set_sort_preference(interaction, "last_attended_first")
-
-    @discord.ui.button(
-        label="Back", emoji=f"{theme.backIcon}",
-        style=discord.ButtonStyle.secondary,
-        custom_id="attendance_sort_back"
-    )
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        settings_view = AttendanceSettingsView(self.cog)
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Attendance Settings",
-            description=(
-                f"Configure your attendance system preferences:\n\n"
-                f"**Available Settings**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.chartIcon} **Report Type**\n"
-                f"└ Choose between text or visual reports\n\n"
-                f"{theme.refreshIcon} **Sort Order**\n"
-                f"└ Choose how to sort players in the reports\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
-        await interaction.response.edit_message(embed=embed, view=settings_view)
-
-    async def set_sort_preference(self, interaction: discord.Interaction, preference: str):
-        """Set user's sort preference"""
-        try:
-            success = await self.report_cog.set_user_sort_preference(interaction.user.id, preference)
-
-            if success:
-                sort_name = {
-                    "points_desc": "By Points",
-                    "name_asc": "Name A-Z",
-                    "name_asc_all": "Name A-Z (All)",
-                    "last_attended_first": "Last Attended First"
-                }.get(preference, preference)
-
-                embed = discord.Embed(
-                    title=f"{theme.verifiedIcon} Settings Updated",
-                    description=f"Sort order has been set to: **{sort_name}**",
-                    color=theme.emColor3
-                )
-
-                back_view = self.cog._create_back_view(
-                    lambda i: self.cog.show_attendance_menu(i)
-                )
-
-                await interaction.response.edit_message(embed=embed, view=back_view)
-            else:
-                raise Exception("Failed to save preference")
-
-        except Exception as e:
-            error_embed = self.cog._create_error_embed(
-                f"{theme.deniedIcon} Error",
-                "Failed to update settings."
-            )
-            await interaction.response.edit_message(embed=error_embed, view=None)
-
-class AttendanceHubView(discord.ui.View):
-    """Alliance-scoped attendance hub. The row-0 dropdown selects the alliance;
-    actions then act on it directly (no per-action picker), and are disabled
-    until one is picked. Settings is always global."""
-
-    _SCOPED_LABELS = ("Mark Attendance", "View Attendance", "Player History", "Screenshot Upload", "No-Shows")
-
-    def __init__(self, cog, user_id, guild_id, alliance_id, alliance_name, alliances_with_counts):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.user_id = user_id
-        self.guild_id = guild_id
+        self.original_user_id = user_id
         self.alliance_id = alliance_id
-        self.alliance_name = alliance_name
-        self.alliances = alliances_with_counts  # [(aid, name, count), ...]
-        self._build_select()
-        # Gray out per-alliance actions until an alliance is chosen.
-        if self.alliance_id is None:
-            for item in self.children:
-                if isinstance(item, discord.ui.Button) and item.label in self._SCOPED_LABELS:
-                    item.disabled = True
+        self._build()
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Only the user who opened this menu can use it.",
-                ephemeral=True,
-            )
-            return False
-        return True
+    def _build(self):
+        report_type, sort_order = self.cog.get_report_preferences(self.original_user_id)
+        if not MATPLOTLIB_AVAILABLE:
+            report_type = "text"
+        types = [discord.SelectOption(label=label, value=value, description=description, default=value == report_type)
+                 for value, (label, description) in REPORT_TYPES.items()
+                 if value == "text" or MATPLOTLIB_AVAILABLE]
+        orders = [discord.SelectOption(label=label, value=value, description=description, default=value == sort_order)
+                  for value, (label, description) in SORT_ORDERS.items()]
+        self.show(
+            ui_v2.header(theme.settingsIcon, "Attendance Settings"),
+            ui_v2.note("These are your own choices. Other admins have theirs."),
+            ui_v2.separator(),
+            ui_v2.text(f"{theme.chartIcon} **Report Type**"),
+            ui_v2.select("Pick a report type", types, self._on_type),
+            ui_v2.text(f"{theme.listIcon} **Sort Order**"),
+            ui_v2.select("Pick a sort order", orders, self._on_sort),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
 
-    def _build_select(self):
-        for item in self.children[:]:
-            if isinstance(item, discord.ui.Select):
-                self.remove_item(item)
-        if self.alliance_id is None:
-            choices = self.alliances            # nothing chosen yet → list all
-            placeholder = f"{theme.allianceIcon} Select an alliance…"
-        else:
-            choices = [a for a in self.alliances if a[0] != self.alliance_id]  # switchable
-            placeholder = f"{theme.refreshIcon} Switch alliance…"
-            if not choices:
-                return                          # single alliance → nothing to switch
-        options = [
-            discord.SelectOption(
-                label=name[:50], value=str(aid),
-                description=f"ID: {aid} · {count} member{'s' if count != 1 else ''}"[:100],
-                emoji=theme.allianceIcon,
-            )
-            for aid, name, count in sorted(choices, key=lambda a: a[1].lower())[:25]
-        ]
-        select = discord.ui.Select(placeholder=placeholder, options=options, row=0)
-        select.callback = self._on_switch
-        self.add_item(select)
+    async def _on_type(self, interaction: discord.Interaction):
+        self.cog.set_report_preference(interaction.user.id, "report_type", interaction.data["values"][0])
+        self._build()
+        await self.display(interaction)
 
-    async def _on_switch(self, interaction: discord.Interaction):
-        select = next(c for c in self.children if isinstance(c, discord.ui.Select))
-        await self.cog.show_attendance_hub(interaction, int(select.values[0]))
+    async def _on_sort(self, interaction: discord.Interaction):
+        self.cog.set_report_preference(interaction.user.id, "sort_preference", interaction.data["values"][0])
+        self._build()
+        await self.display(interaction)
 
-    @discord.ui.button(label="Mark Attendance", emoji=theme.editListIcon,
-                       style=discord.ButtonStyle.primary, row=1)
-    async def mark_attendance(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _back(self, interaction: discord.Interaction):
+        await self.cog.show_attendance_hub(interaction, self.alliance_id)
+
+
+class AttendanceHubView(ui_v2.MenuLayout):
+    """Everything works on the alliance picked in the dropdown. Settings are the user's own."""
+
+    def __init__(self, cog, user_id, alliance_id, alliances):
+        super().__init__(timeout=menu_timeout())
+        self.cog = cog
+        self.original_user_id = user_id
+        self.alliance_id = alliance_id
+        self.alliances = sorted(alliances, key=lambda a: a[1].lower())  # [(id, name, member count)]
+        ids = [a[0] for a in self.alliances]
+        self.page = ids.index(alliance_id) // 25 if alliance_id in ids else 0
+        self._build()
+
+    def _build(self):
+        def entry(icon, name, description, callback):
+            return ui_v2.setting_row(icon, name, description, ui_v2.button(
+                "Open", callback, style=discord.ButtonStyle.primary, disabled=self.alliance_id is None))
+
+        options = [discord.SelectOption(label=name[:100], value=str(aid), description=count_text(count, "member"),
+                                        emoji=theme.allianceIcon, default=aid == self.alliance_id)
+                   for aid, name, count in self.alliances]
+        self.show(
+            ui_v2.header(theme.listIcon, "Attendance"),
+            *([ui_v2.note("Pick an alliance to start.")] if self.alliances and self.alliance_id is None else []),
+            *ui_v2.paged_select("Pick an alliance", options, self._on_alliance, self.page, self._on_page,
+                                name="Alliances", empty="No alliances yet"),
+            ui_v2.separator(),
+            entry(theme.editListIcon, "Mark Attendance", "Create a session or change one", self._mark),
+            entry(theme.eyesIcon, "View Attendance", "Session reports to read, export or post", self._view),
+            entry(theme.userIcon, "Player History", "One player's events and power", self._history),
+            entry(theme.deniedIcon, "No-Shows", "Who registered and didn't play", self._no_shows),
+            entry(theme.importIcon, "Screenshot Upload", "Channels where the bot reads event screenshots",
+                  self._upload),
+            ui_v2.open_row(theme.settingsIcon, "Settings", "How your reports look", self._settings),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Main Menu", self._main_menu, emoji=theme.homeIcon)))
+
+    async def _on_alliance(self, interaction: discord.Interaction):
+        self.alliance_id = int(interaction.data["values"][0])
+        self._build()
+        await self.display(interaction)
+
+    async def _on_page(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        self._build()
+        await self.display(interaction)
+
+    async def _mark(self, interaction: discord.Interaction):
         await self.cog.show_session_selection_for_marking(interaction, self.alliance_id)
 
-    @discord.ui.button(label="View Attendance", emoji=theme.eyesIcon,
-                       style=discord.ButtonStyle.secondary, row=1)
-    async def view_attendance(self, interaction: discord.Interaction, button: discord.ui.Button):
-        report_cog = self.cog.bot.get_cog("AttendanceReport")
-        if report_cog is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Attendance Report module not loaded.", ephemeral=True)
-            return
-        await report_cog.show_session_selection(interaction, self.alliance_id)
+    async def _view(self, interaction: discord.Interaction):
+        await self.cog.bot.get_cog("AttendanceReport").show_session_selection(interaction, self.alliance_id)
 
-    @discord.ui.button(label="Player History", emoji=theme.listIcon,
-                       style=discord.ButtonStyle.secondary, row=1)
-    async def player_history(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _history(self, interaction: discord.Interaction):
         await self.cog.show_player_history_for(interaction, self.alliance_id)
 
-    @discord.ui.button(label="Screenshot Upload", emoji=theme.importIcon,
-                       style=discord.ButtonStyle.success, row=2)
-    async def screenshot_upload(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ocr_cog = self.cog.bot.get_cog("AttendanceOCR")
-        if ocr_cog is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Screenshot Upload module not loaded.", ephemeral=True)
-            return
-        await ocr_cog.show_channel_setup_menu(interaction, alliance_id=self.alliance_id)
-
-    @discord.ui.button(label="No-Shows", emoji=theme.deniedIcon,
-                       style=discord.ButtonStyle.secondary, row=2)
-    async def no_shows(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _no_shows(self, interaction: discord.Interaction):
         await self.cog.show_no_shows_for(interaction, self.alliance_id)
 
-    @discord.ui.button(label="Settings", emoji=theme.settingsIcon,
-                       style=discord.ButtonStyle.secondary, row=2)
-    async def settings(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Attendance Settings",
-            description=(
-                f"Configure your attendance system preferences:\n\n"
-                f"**Available Settings**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.chartIcon} **Report Type**\n"
-                f"└ Choose between text or visual reports\n\n"
-                f"{theme.refreshIcon} **Sort Order**\n"
-                f"└ Choose how to sort players in the reports\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1,
-        )
-        await interaction.response.edit_message(embed=embed, view=AttendanceSettingsView(self.cog))
+    async def _upload(self, interaction: discord.Interaction):
+        await self.cog.bot.get_cog("AttendanceOCR").show_channel_setup_menu(
+            interaction, alliance_id=self.alliance_id)
 
-    @discord.ui.button(label="Main Menu", emoji=theme.homeIcon,
-                       style=discord.ButtonStyle.secondary, row=3)
-    async def main_menu(self, interaction: discord.Interaction, button: discord.ui.Button):
-        main_menu_cog = self.cog.bot.get_cog("MainMenu")
-        if main_menu_cog:
-            await main_menu_cog.show_main_menu(interaction)
+    async def _settings(self, interaction: discord.Interaction):
+        await AttendanceSettingsView(self.cog, self.original_user_id, self.alliance_id).display(interaction)
+
+    async def _main_menu(self, interaction: discord.Interaction):
+        await self.cog.bot.get_cog("MainMenu").show_main_menu(interaction)
 
 
-class EventTypeSelectView(discord.ui.View):
-    def __init__(self, session_data, cog, alliance_id, alliance_name):
+def event_type_options(current: str | None) -> list[discord.SelectOption]:
+    return [discord.SelectOption(label=name, value=name, emoji=EVENT_TYPE_ICONS.get(name, "📋"),
+                                 default=name == current) for name in EVENT_TYPES]
+
+
+def legion_options(current: str | None) -> list[discord.SelectOption]:
+    return [discord.SelectOption(label="Legion 1", value="Legion 1", emoji=theme.num1Icon,
+                                 default=current == "Legion 1"),
+            discord.SelectOption(label="Legion 2", value="Legion 2", emoji=theme.num2Icon,
+                                 default=current == "Legion 2")]
+
+
+def event_text(event_type: str, legion: str | None = None) -> str:
+    label, icon = event_type_display(event_type)
+    return f"{icon} {label}" + (f" · {legion}" if legion else "")
+
+
+def date_text(value) -> str:
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M UTC")
+    return value or "Not set"
+
+
+def parse_event_date(raw: str) -> datetime | None:
+    """The date from a form, None when it was left empty. ValueError when it can't be read."""
+    raw = raw.strip()
+    return datetime.strptime(raw, "%Y-%m-%d %H:%M") if raw else None
+
+
+DATE_HINT = "Write the date like 2024-03-15 14:30."
+
+
+class NewSessionView(ui_v2.MenuLayout):
+    """Asks for the event type, and the legion where the event has them, then opens the player list."""
+
+    def __init__(self, cog, user_id, alliance_id, name, event_date):
         super().__init__(timeout=menu_timeout())
-        self.session_data = session_data
         self.cog = cog
+        self.original_user_id = user_id
         self.alliance_id = alliance_id
-        self.alliance_name = alliance_name
-        self.selected_event_type = None
-        self.selected_legion = None
+        self.name = name
+        self.event_date = event_date
+        self.event_type = None
+        self._build()
 
-        # Add the event type dropdown
-        self.event_type_select = self.create_event_type_select()
-        self.add_item(self.event_type_select)
+    def _build(self):
+        blocks = [
+            ui_v2.header(theme.addIcon, "New Session"),
+            ui_v2.text(f"**{self.name}**\n{theme.calendarIcon} "
+                       f"{date_text(self.event_date) if self.event_date else 'Today'}"),
+            ui_v2.separator(),
+            ui_v2.select("Pick the event type", event_type_options(self.event_type), self._on_type)]
+        if self.event_type in LEGION_EVENT_TYPES:
+            blocks.append(ui_v2.select("Pick the legion", legion_options(None), self._on_legion))
+        self.show(*blocks, ui_v2.separator(), ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
 
-        # Legion select (initially not added, added dynamically when needed)
-        self.legion_select = None
-
-        # Add back button
-        back_button = discord.ui.Button(label="Back", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary, row=2)
-        back_button.callback = self.back_to_sessions
-        self.add_item(back_button)
-
-    def create_event_type_select(self):
-        options = []
-        for event_type in EVENT_TYPES:
-            emoji = EVENT_TYPE_ICONS.get(event_type, "📋")
-            is_default = event_type == "Other"
-            options.append(discord.SelectOption(label=event_type, value=event_type, emoji=emoji, default=is_default))
-
-        select = discord.ui.Select(
-            placeholder=f"{theme.pinIcon} Select Event Type...",
-            options=options,
-            row=0
-        )
-        select.callback = self.on_event_type_select
-        return select
-
-    def create_legion_select(self):
-        select = discord.ui.Select(
-            placeholder=f"{theme.medalIcon} Select Legion...",
-            options=[
-                discord.SelectOption(label="Legion 1", value="Legion 1", emoji=theme.num1Icon),
-                discord.SelectOption(label="Legion 2", value="Legion 2", emoji=theme.num2Icon)
-            ],
-            row=1
-        )
-        select.callback = self.on_legion_select
-        return select
-
-    async def on_event_type_select(self, interaction: discord.Interaction):
-        event_type = self.event_type_select.values[0]
-        self.selected_event_type = event_type
-        self.session_data['event_type'] = event_type
-
-        # Check if this event type requires legion selection
-        if event_type in LEGION_EVENT_TYPES:
-            # Add legion dropdown if not already present
-            if self.legion_select is None:
-                self.legion_select = self.create_legion_select()
-                self.add_item(self.legion_select)
-
-            # Update embed to prompt for legion selection
-            embed = discord.Embed(
-                title=f"{theme.medalIcon} Select Legion",
-                description=f"**Event Type:** {EVENT_TYPE_ICONS.get(event_type, '📋')} {event_type}\n\nPlease select the legion for this attendance session:",
-                color=theme.emColor1
-            )
-            await interaction.response.edit_message(embed=embed, view=self)
+    async def _on_type(self, interaction: discord.Interaction):
+        self.event_type = interaction.data["values"][0]
+        if self.event_type in LEGION_EVENT_TYPES:
+            self._build()
+            await self.display(interaction)
         else:
-            # No legion needed, proceed to player marking
-            self.selected_legion = None
-            await self.cog.show_attendance_marking(
-                interaction,
-                self.alliance_id,
-                self.alliance_name,
-                self.session_data['name'],
-                session_id=None,
-                is_edit=False,
-                event_type=event_type,
-                event_date=self.session_data.get('event_date'),
-                event_subtype=None
-            )
+            await self._open(interaction, None)
 
-    async def on_legion_select(self, interaction: discord.Interaction):
-        self.selected_legion = self.legion_select.values[0]
+    async def _on_legion(self, interaction: discord.Interaction):
+        await self._open(interaction, interaction.data["values"][0])
 
-        # Proceed to player marking with legion
+    async def _open(self, interaction: discord.Interaction, legion: str | None):
         await self.cog.show_attendance_marking(
-            interaction,
-            self.alliance_id,
-            self.alliance_name,
-            self.session_data['name'],
-            session_id=None,
-            is_edit=False,
-            event_type=self.selected_event_type,
-            event_date=self.session_data.get('event_date'),
-            event_subtype=self.selected_legion
-        )
+            interaction, self.alliance_id, await self.cog._get_alliance_name(self.alliance_id), self.name,
+            event_type=self.event_type, event_date=self.event_date, event_subtype=legion)
 
-    async def back_to_sessions(self, interaction: discord.Interaction):
+    async def _back(self, interaction: discord.Interaction):
         await self.cog.show_session_selection_for_marking(interaction, self.alliance_id)
 
-class SessionNameModal(discord.ui.Modal, title="Attendance Session"):
+
+class SessionNameModal(discord.ui.Modal, title="New Session"):
     def __init__(self, alliance_id, cog):
         super().__init__()
         self.alliance_id = alliance_id
         self.cog = cog
-        
-        self.session_name = discord.ui.TextInput(
-            label="Session Name",
-            placeholder="Enter a name for this attendance session",
-            required=True,
-            max_length=50
-        )
-        self.add_item(self.session_name)
-        
+        self.session_name = discord.ui.TextInput(label="Session Name", max_length=50)
         self.event_date = discord.ui.TextInput(
-            label="Event Date/Time (UTC)",
-            placeholder="YYYY-MM-DD HH:MM (Leave empty for current time)",
-            required=False,
-            max_length=16
-        )
+            label="Event Date/Time (UTC)", placeholder="YYYY-MM-DD HH:MM (empty = now)",
+            required=False, max_length=16)
+        self.add_item(self.session_name)
         self.add_item(self.event_date)
 
     async def on_submit(self, interaction: discord.Interaction):
-        session_name = self.session_name.value.strip()
-        if not session_name:
-            error_embed = discord.Embed(
-                title=f"{theme.deniedIcon} Error",
-                description="Session name cannot be empty.",
-                color=theme.emColor2
-            )
-            await interaction.response.edit_message(embed=error_embed, view=None)
+        name = self.session_name.value.strip()
+        if not name:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} The session needs a name.")
             return
-        
-        # Parse event date if provided
-        event_date = None
-        if self.event_date.value.strip():
-            try:
-                event_date = datetime.strptime(self.event_date.value.strip(), "%Y-%m-%d %H:%M")
-            except ValueError:
-                error_embed = discord.Embed(
-                    title=f"{theme.deniedIcon} Invalid Date Format",
-                    description="Please use the format: YYYY-MM-DD HH:MM (e.g., 2024-03-15 14:30)",
-                    color=theme.emColor2
-                )
-                await interaction.response.edit_message(embed=error_embed, view=None)
-                return
-            
-        # Get alliance name
-        alliance_name = await self.cog._get_alliance_name(self.alliance_id)
-        
-        # Show event type selection
-        session_data = {
-            'name': session_name,
-            'event_date': event_date
-        }
-        
-        event_view = EventTypeSelectView(session_data, self.cog, self.alliance_id, alliance_name)
-        embed = discord.Embed(
-            title=f"{theme.pinIcon} Select Event Type",
-            description=f"**Session:** {session_name}\n**Alliance:** {alliance_name}\n\nPlease select the event type for this attendance session:",
-            color=theme.emColor1
-        )
-        
-        await interaction.response.edit_message(embed=embed, view=event_view)
+        try:
+            event_date = parse_event_date(self.event_date.value)
+        except ValueError:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} {DATE_HINT}")
+            return
+        await NewSessionView(self.cog, interaction.user.id, self.alliance_id, name, event_date).display(interaction)
 
-class EditEventDetailsView(discord.ui.View):
-    def __init__(self, session_id, session_name, current_event_type, current_event_date, parent_view, is_edit=True, current_event_subtype=None):
+
+class EditSessionView(ui_v2.MenuLayout):
+    """A session's name, date, event type and legion. Every change is saved as it is made."""
+
+    def __init__(self, parent_view):
         super().__init__(timeout=menu_timeout())
-        self.session_id = session_id
-        self.session_name = session_name
-        self.current_event_type = current_event_type
-        self.current_event_date = current_event_date
-        self.current_event_subtype = current_event_subtype
-        self.parent_view = parent_view
-        self.selected_event_type = current_event_type
-        self.selected_event_subtype = current_event_subtype
-        self.new_event_date = None
-        self.is_edit = is_edit
+        self.parent_view = parent_view  # the PlayerSelectView this was opened from
+        self.original_user_id = parent_view.original_user_id
+        self._build()
 
-        # Create event type dropdown with dynamic options
-        options = []
-        for event_type in EVENT_TYPES:
-            emoji = EVENT_TYPE_ICONS.get(event_type, "📋")
-            is_default = (event_type == current_event_type) or (event_type == "Other" and not current_event_type)
-            options.append(discord.SelectOption(label=event_type, value=event_type, emoji=emoji, default=is_default))
+    def _unmatched_count(self) -> int:
+        if not self.parent_view.is_edit:
+            return 0
+        with sqlite3.connect('db/attendance.sqlite') as db:
+            return db.execute("SELECT COUNT(*) FROM attendance_records WHERE session_id = ? AND player_id LIKE '-%'",
+                              (self.parent_view.session_id,)).fetchone()[0]
 
-        self.event_type_select = discord.ui.Select(
-            placeholder=f"Event Type: {current_event_type or 'Select...'}",
-            options=options,
-            row=1
-        )
-        self.event_type_select.callback = self.on_event_type_select
-        self.add_item(self.event_type_select)
+    def _build(self, notice: str = ""):
+        session, primary = self.parent_view, discord.ButtonStyle.primary
+        unmatched = self._unmatched_count()
+        blocks = [
+            ui_v2.header(theme.settingsIcon, "Edit Session"),
+            *([ui_v2.text(notice)] if notice else []),
+            ui_v2.setting_row(theme.editListIcon, "Name", session.session_name,
+                              ui_v2.button("Rename", self._rename, style=primary)),
+            ui_v2.setting_row(theme.calendarIcon, "Date", date_text(session.event_date),
+                              ui_v2.button("Change", self._date, style=primary)),
+        ]
+        if unmatched:
+            blocks.append(ui_v2.setting_row(
+                theme.refreshIcon, "Unmatched Players", f"{unmatched} without a member. Try again after a rename.",
+                ui_v2.button("Match Again", self._rematch, style=primary)))
+        blocks += [ui_v2.separator(),
+                   ui_v2.select("Pick the event type", event_type_options(session.event_type or "Other"),
+                                self._on_type)]
+        if session.event_type in LEGION_EVENT_TYPES:
+            blocks.append(ui_v2.select("Pick the legion", [
+                *legion_options(session.event_subtype),
+                discord.SelectOption(label="No legion", value="none", default=not session.event_subtype)],
+                self._on_legion))
+        buttons = [ui_v2.button("Back", self._back, emoji=theme.backIcon)]
+        if session.is_edit:
+            buttons.append(ui_v2.button("Delete Session", self._delete, emoji=theme.trashIcon,
+                                        style=discord.ButtonStyle.danger))
+        self.show(*blocks, ui_v2.separator(), ui_v2.row(*buttons))
 
-        # Create legion dropdown only for legion events (Foundry, Canyon Clash)
-        self.legion_select = None
-        if current_event_type in LEGION_EVENT_TYPES:
-            self._add_legion_select(current_event_subtype)
-
-        # Remove delete button if not in edit mode
-        if not self.is_edit:
-            for item in self.children:
-                if hasattr(item, 'label') and item.label == "🗑️ Delete Event":
-                    item.disabled = True
-
-    def _add_legion_select(self, subtype=None):
-        """Add legion select dropdown"""
-        self.legion_select = discord.ui.Select(
-            placeholder=f"Legion: {subtype or 'Not Set'}",
-            options=[
-                discord.SelectOption(label="Not Set", value="none", emoji=theme.trashIcon, default=(not subtype)),
-                discord.SelectOption(label="Legion 1", value="Legion 1", emoji=theme.num1Icon, default=(subtype == "Legion 1")),
-                discord.SelectOption(label="Legion 2", value="Legion 2", emoji=theme.num2Icon, default=(subtype == "Legion 2"))
-            ],
-            row=2
-        )
-        self.legion_select.callback = self.on_legion_select
-        self.add_item(self.legion_select)
-
-    def _remove_legion_select(self):
-        """Remove legion select dropdown"""
-        if self.legion_select is not None:
-            self.remove_item(self.legion_select)
-            self.legion_select = None
-
-    def _rebuild_event_type_select(self):
-        """Rebuild the event type select with updated default"""
-        # Remove old select
-        self.remove_item(self.event_type_select)
-
-        # Create new options with updated default
-        options = []
-        for event_type in EVENT_TYPES:
-            emoji = EVENT_TYPE_ICONS.get(event_type, "📋")
-            is_default = (event_type == self.selected_event_type)
-            options.append(discord.SelectOption(label=event_type, value=event_type, emoji=emoji, default=is_default))
-
-        self.event_type_select = discord.ui.Select(
-            placeholder=f"Event Type: {self.selected_event_type}",
-            options=options,
-            row=1
-        )
-        self.event_type_select.callback = self.on_event_type_select
-        self.add_item(self.event_type_select)
-
-    def _rebuild_legion_select(self):
-        """Rebuild legion select to reset its state, or remove if not a legion event"""
-        # Always remove the old one first
-        self._remove_legion_select()
-
-        # Only add back if this is a legion event type
-        if self.selected_event_type in LEGION_EVENT_TYPES:
-            self._add_legion_select(self.selected_event_subtype)
-        else:
-            self.selected_event_subtype = None
-
-    async def on_event_type_select(self, interaction: discord.Interaction):
-        self.selected_event_type = self.event_type_select.values[0]
-
-        # Rebuild both selects to maintain consistent view state
-        self._rebuild_event_type_select()
-        self._rebuild_legion_select()
-
-        # Rebuild embed with updated event type
-        legion_display = f" [{self.selected_event_subtype[:1]}{self.selected_event_subtype[-1]}]" if self.selected_event_subtype else ""
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Edit Event",
-            description=(
-                f"**Session:** {self.session_name}\n"
-                f"**Event Type:** {self.selected_event_type}{legion_display}\n"
-                f"**Date:** {self.current_event_date.strftime('%Y-%m-%d %H:%M UTC') if isinstance(self.current_event_date, datetime) else self.current_event_date or 'Not set'}\n\n"
-                "Select a new event type from the dropdown and/or edit the date."
-            ),
-            color=theme.emColor1
-        )
-        await interaction.response.edit_message(embed=embed, view=self)
-
-    async def on_legion_select(self, interaction: discord.Interaction):
-        value = self.legion_select.values[0]
-        self.selected_event_subtype = value if value != "none" else None
-        await interaction.response.defer()
-        
-    @discord.ui.button(label="✏️ Rename Session", style=discord.ButtonStyle.secondary, row=0)
-    async def rename_session_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        rename_modal = RenameSessionModal(self.session_id, self.session_name, self)
-        await interaction.response.send_modal(rename_modal)
-    
-    @discord.ui.button(label="Edit Date", emoji=theme.calendarIcon, style=discord.ButtonStyle.secondary, row=0)
-    async def edit_date_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        date_modal = EventDateModal(self.current_event_date, self)
-        await interaction.response.send_modal(date_modal)
-
-    @discord.ui.button(label="Re-match Unmatched", emoji=theme.refreshIcon, style=discord.ButtonStyle.secondary, row=0)
-    async def rematch_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Re-run roster matching (incl. learned aliases) on this event's
-        unmatched OCR rows — e.g. after a player was synced or renamed."""
-        if not self.is_edit:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Save the event first, then re-match.", ephemeral=True)
-            return
-        alliance_id = getattr(self.parent_view, "alliance_id", None)
-        if not alliance_id:
-            with sqlite3.connect("db/attendance.sqlite") as db:
-                row = db.execute(
-                    "SELECT alliance_id FROM attendance_sessions WHERE session_id = ?",
-                    (self.session_id,)).fetchone()
-            alliance_id = int(row[0]) if row and row[0] else None
-        if not alliance_id:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Couldn't determine the alliance for this event.", ephemeral=True)
-            return
-        from .attendance_ocr_parsers import rematch_unmatched_rows
-        try:
-            resolved = rematch_unmatched_rows(self.session_id, int(alliance_id))
-        except Exception as e:
-            logger.error(f"Re-match unmatched failed for session {self.session_id}: {e}")
-            print(f"Re-match unmatched failed for session {self.session_id}: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Re-match failed. See logs.", ephemeral=True)
-            return
-        if resolved:
-            msg = (f"{theme.verifiedIcon} Re-matched **{resolved}** previously-unmatched "
-                   f"player(s) to the roster.")
-        else:
-            msg = (f"{theme.infoIcon} No unmatched rows could be resolved. The roster "
-                   f"still has no confident match for them.")
-        await interaction.response.send_message(msg, ephemeral=True)
-
-    @discord.ui.button(label="💾 Save", style=discord.ButtonStyle.primary, row=3)
-    async def save_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            # Use the selected event type and subtype
-            event_type = self.selected_event_type
-            event_subtype = self.selected_event_subtype
-
-            # Use new date if set, otherwise keep current
-            event_date = self.new_event_date if self.new_event_date else self.current_event_date
-            if isinstance(event_date, str):
-                try:
-                    event_date = datetime.fromisoformat(event_date.replace('Z', '+00:00'))
-                except Exception:
-                    event_date = datetime.utcnow()
-            elif event_date is None:
-                # If no date is set, use current datetime
-                event_date = datetime.utcnow()
-
-            # Update the database
+    async def save(self, interaction: discord.Interaction, notice: str, **changes):
+        """Changes the open session, and its records when it was saved before. `changes` are column names."""
+        for name, value in changes.items():
+            setattr(self.parent_view, name, value)
+        if self.parent_view.is_edit:
+            values = [v.isoformat() if isinstance(v, datetime) else v for v in changes.values()]
             with sqlite3.connect('db/attendance.sqlite') as db:
-                cursor = db.cursor()
-                cursor.execute("""
-                    UPDATE attendance_records
-                    SET event_type = ?, event_subtype = ?, event_date = ?
-                    WHERE session_id = ?
-                """, (event_type, event_subtype, event_date.isoformat(), self.session_id))
-                db.commit()
+                db.execute(f"UPDATE attendance_records SET {', '.join(f'{name} = ?' for name in changes)} "
+                           f"WHERE session_id = ?", (*values, self.parent_view.session_id))
+        self._build(f"{theme.verifiedIcon} {notice}")
+        await self.display(interaction)
 
-            # Update parent view and refresh
-            self.parent_view.event_type = event_type
-            self.parent_view.event_subtype = event_subtype
-            self.parent_view.event_date = event_date
-            await self.parent_view.update_main_embed(interaction)
+    async def _rename(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(RenameSessionModal(self))
 
-        except Exception as e:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error updating event details: {str(e)}",
-                ephemeral=True
-            )
+    async def _date(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(EventDateModal(self))
 
-    @discord.ui.button(label=f"{theme.deniedIcon} Cancel", style=discord.ButtonStyle.danger, row=3)
-    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.parent_view.update_main_embed(interaction)
+    async def _on_type(self, interaction: discord.Interaction):
+        event_type = interaction.data["values"][0]
+        legion = self.parent_view.event_subtype if event_type in LEGION_EVENT_TYPES else None
+        await self.save(interaction, f"Event type set to {event_type}.", event_type=event_type, event_subtype=legion)
 
-    @discord.ui.button(label="🗑️ Delete Event", style=discord.ButtonStyle.danger, row=4)
-    async def delete_event_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Only show for edit mode
-        if not self.is_edit:
-            button.disabled = True
-            return
-            
-        # Confirm deletion
-        confirm_embed = discord.Embed(
-            title=f"{theme.warnIcon} Confirm Deletion",
-            description=f"Are you sure you want to delete the session **{self.session_name}**?\n\nThis action cannot be undone.",
-            color=discord.Color.orange()
-        )
-        
-        # Get alliance_id from parent_view (PlayerSelectView)
-        alliance_id = self.parent_view.alliance_id if hasattr(self.parent_view, 'alliance_id') else None
-        confirm_view = ConfirmDeleteView(self.session_id, self.parent_view, alliance_id)
-        await interaction.response.edit_message(embed=confirm_embed, view=confirm_view)
+    async def _on_legion(self, interaction: discord.Interaction):
+        legion = interaction.data["values"][0]
+        legion = None if legion == "none" else legion
+        await self.save(interaction, f"Legion set to {legion}." if legion else "Legion removed.",
+                        event_subtype=legion)
 
-class EventDateModal(discord.ui.Modal, title="Edit Event Date"):
-    def __init__(self, current_event_date, parent_view):
+    async def _rematch(self, interaction: discord.Interaction):
+        from .attendance_ocr_parsers import rematch_unmatched_rows
+        matched = rematch_unmatched_rows(self.parent_view.session_id, int(self.parent_view.alliance_id))
+        self._build(f"{theme.verifiedIcon} Matched {count_text(matched, 'player')}." if matched
+                    else f"{theme.infoIcon} No member's name is close enough.")
+        await self.display(interaction)
+
+    async def _delete(self, interaction: discord.Interaction):
+        await ConfirmDeleteView(self).display(interaction)
+
+    async def _back(self, interaction: discord.Interaction):
+        await self.parent_view.refresh(interaction)
+
+
+class EventDateModal(discord.ui.Modal, title="Session Date"):
+    def __init__(self, parent_view: EditSessionView):
         super().__init__()
-        self.current_event_date = current_event_date
         self.parent_view = parent_view
-        
-        # Add event date input
-        current_date_str = ""
-        if current_event_date:
-            if isinstance(current_event_date, str):
-                # Parse ISO format to display format
-                try:
-                    dt = datetime.fromisoformat(current_event_date.replace('Z', '+00:00'))
-                    current_date_str = dt.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    current_date_str = current_event_date
-            elif isinstance(current_event_date, datetime):
-                current_date_str = current_event_date.strftime("%Y-%m-%d %H:%M")
-                
+        current = parent_view.parent_view.event_date
         self.event_date_input = discord.ui.TextInput(
-            label="Event Date/Time (UTC)",
-            placeholder="YYYY-MM-DD HH:MM (Leave empty to keep current)",
-            default=current_date_str,
-            required=False,
-            max_length=16
-        )
+            label="Event Date/Time (UTC)", placeholder="YYYY-MM-DD HH:MM", max_length=16,
+            default=current.strftime("%Y-%m-%d %H:%M") if isinstance(current, datetime) else None)
         self.add_item(self.event_date_input)
-        
+
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            # Parse event date if provided
-            if self.event_date_input.value.strip():
-                try:
-                    event_date = datetime.strptime(self.event_date_input.value.strip(), "%Y-%m-%d %H:%M")
-                    self.parent_view.new_event_date = event_date
-                    await interaction.response.send_message(
-                        f"{theme.verifiedIcon} Date updated to: {event_date.strftime('%Y-%m-%d %H:%M')} UTC",
-                        ephemeral=True
-                    )
-                except ValueError:
-                    await interaction.response.send_message(
-                        f"{theme.deniedIcon} Invalid date format. Please use: YYYY-MM-DD HH:MM",
-                        ephemeral=True
-                    )
-            else:
-                await interaction.response.send_message(
-                    f"{theme.infoIcon} Date unchanged.",
-                    ephemeral=True
-                )
-        except Exception as e:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error: {str(e)}",
-                ephemeral=True
-            )
+            event_date = parse_event_date(self.event_date_input.value)
+        except ValueError:
+            event_date = None
+        if event_date is None:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} {DATE_HINT}")
+            return
+        await self.parent_view.save(interaction, "Date changed.", event_date=event_date)
+
 
 class RenameSessionModal(discord.ui.Modal, title="Rename Session"):
-    def __init__(self, session_id, current_name, parent_view):
+    def __init__(self, parent_view: EditSessionView):
         super().__init__()
-        self.session_id = session_id
-        self.current_name = current_name
         self.parent_view = parent_view
-        
         self.new_name = discord.ui.TextInput(
-            label="New Session Name",
-            placeholder="Enter new name for the session",
-            default=current_name,
-            required=True,
-            max_length=50
-        )
+            label="Session Name", default=parent_view.parent_view.session_name[:50], max_length=50)
         self.add_item(self.new_name)
-        
+
     async def on_submit(self, interaction: discord.Interaction):
-        try:
-            new_name = self.new_name.value.strip()
-            if not new_name:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Session name cannot be empty.",
-                    ephemeral=True
-                )
-                return
-                
-            # Update session name in database
-            with sqlite3.connect('db/attendance.sqlite') as db:
-                cursor = db.cursor()
-                cursor.execute("""
-                    UPDATE attendance_records 
-                    SET session_name = ? 
-                    WHERE session_id = ?
-                """, (new_name, self.session_id))
-                db.commit()
-                
-            # Update parent views
-            self.parent_view.session_name = new_name
-            if hasattr(self.parent_view, 'parent_view'):
-                self.parent_view.parent_view.session_name = new_name
+        name = self.new_name.value.strip()
+        if not name:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} The session needs a name.")
+            return
+        await self.parent_view.save(interaction, "Session renamed.", session_name=name)
 
-            await self.parent_view.parent_view.update_main_embed(interaction)
-            
-        except Exception as e:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error renaming session: {str(e)}",
-                ephemeral=True
-            )
 
-class ConfirmDeleteView(discord.ui.View):
-    def __init__(self, session_id, parent_view, alliance_id):
+class ConfirmDeleteView(ui_v2.MenuLayout):
+    def __init__(self, parent_view: EditSessionView):
         super().__init__(timeout=confirm_timeout())
-        self.session_id = session_id
         self.parent_view = parent_view
-        self.alliance_id = alliance_id
-        
-    @discord.ui.button(label="🗑️ Delete", style=discord.ButtonStyle.danger)
-    async def confirm_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            from .attendance_ocr_parsers import delete_session
-            delete_session(self.session_id)
+        self.original_user_id = parent_view.original_user_id
+        self.show(
+            ui_v2.header(theme.warnIcon, "Delete Session"),
+            ui_v2.text(f"**{parent_view.parent_view.session_name}** and its attendance will be deleted for good."),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
+                      ui_v2.button("Delete", self._delete, emoji=theme.trashIcon,
+                                   style=discord.ButtonStyle.danger)),
+            color=theme.emColor2)
 
-            # Show success message
-            success_embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Session Deleted",
-                description="The attendance session has been permanently deleted.",
-                color=theme.emColor3
-            )
-            
-            # Create back button to return to session list
-            back_view = discord.ui.View(timeout=menu_timeout())
-            back_button = discord.ui.Button(
-                label="Back", emoji=f"{theme.backIcon}",
-                style=discord.ButtonStyle.secondary
-            )
-            async def back_callback(i: discord.Interaction):
-                # Get cog directly from parent_view (PlayerSelectView)
-                cog = self.parent_view.cog
-                await cog.show_attendance_menu(i)
-            back_button.callback = back_callback
-            back_view.add_item(back_button)
-            
-            await interaction.response.edit_message(embed=success_embed, view=back_view)
-            
-        except Exception as e:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Error deleting session: {str(e)}",
-                ephemeral=True
-            )
-    
-    @discord.ui.button(label=f"{theme.deniedIcon} Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # parent_view is PlayerSelectView, which has update_main_embed
-        await self.parent_view.update_main_embed(interaction)
+    async def _delete(self, interaction: discord.Interaction):
+        from .attendance_ocr_parsers import delete_session
+        session = self.parent_view.parent_view
+        delete_session(session.session_id)
+        await session.cog.show_session_selection_for_marking(
+            interaction, session.alliance_id, notice=f"{theme.verifiedIcon} **{session.session_name}** deleted.")
 
-class PlayerFilterModal(discord.ui.Modal, title="Filter Players"):
+    async def _back(self, interaction: discord.Interaction):
+        await self.parent_view.display(interaction)
+
+
+class PlayerFilterModal(discord.ui.Modal, title="Search Players"):
     def __init__(self, parent_view):
         super().__init__()
         self.parent_view = parent_view
-        
         self.filter_input = discord.ui.TextInput(
-            label="Filter by ID or Name",
-            placeholder="Enter player ID or name (partial match supported)",
-            required=False,
-            max_length=100,
-            default=self.parent_view.filter_text
-        )
+            label="Name or ID", placeholder="Part of it is enough", required=False, max_length=100,
+            default=parent_view.filter_text)
         self.add_item(self.filter_input)
-    
-    async def on_submit(self, interaction: discord.Interaction):
-        self.parent_view.filter_text = self.filter_input.value.strip()
-        self.parent_view.page = 0  # Reset to first page when filtering
-        self.parent_view.apply_filter()
-        self.parent_view.update_select_menu()
-        self.parent_view.update_clear_button_visibility()
-        await self.parent_view.update_main_embed(interaction)
 
-class PlayerSelectView(discord.ui.View):
-    def __init__(self, players, alliance_name, session_name, cog, alliance_id=None, session_id=None, is_edit=False, page=0, event_type="Other", event_date=None, event_subtype=None):
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.parent_view.search(interaction, self.filter_input.value.strip())
+
+
+class PlayerSelectView(ui_v2.MenuLayout):
+    """Marks players as present or absent. Nothing is stored until Save."""
+
+    PAGE_SIZE = 25
+
+    def __init__(self, players, alliance_name, session_name, cog, user_id, alliance_id, session_id=None,
+                 is_edit=False, event_type="Other", event_date=None, event_subtype=None):
         super().__init__(timeout=menu_timeout())
-        self.players = players
+        self.players = players  # [(fid, nickname, furnace level, status, points)]
         self.alliance_name = alliance_name
         self.session_name = session_name
         self.cog = cog
-        self.alliance_id = alliance_id if alliance_id is not None else 0  # Default for backward compat
+        self.original_user_id = user_id
+        self.alliance_id = alliance_id
         self.session_id = session_id
         self.is_edit = is_edit
         self.event_type = event_type
         self.event_date = event_date
         self.event_subtype = event_subtype
-        self.selected_players = {}
-        
-        # Pre-populate selected_players if in edit mode
-        if is_edit and players:
-            for player in players:
-                if len(player) >= 5:
-                    fid, nickname, furnace_lv, status, points = player[:5]
-                    if status in ['present', 'absent', 'not_recorded']:
-                        self.selected_players[fid] = {
-                            'nickname': nickname,
-                            'attendance_type': status,
-                            'points': points,
-                            'last_event_attendance': None  # This will be fetched if needed
-                        }
-        
-        self.page = page
-        self.max_page = (len(players) - 1) // 25 if players else 0
-        self.current_select = None
-        
-        # Filter-related attributes
-        self.filter_text = ""
-        self.filtered_players = self.players.copy()
-
-        # Selection tracking
-        self.pending_selections = set()  # Store FIDs of selected players
-
-        self.update_select_menu()
-        self.update_clear_button_visibility()
-        self.update_action_buttons()
-        
-    def apply_filter(self):
-        """Apply the filter to the players list"""
-        if not self.filter_text:
-            self.filtered_players = self.players.copy()
-        else:
-            filter_lower = self.filter_text.lower()
-            self.filtered_players = []
-            
-            for player in self.players:
-                # Handle both dict and tuple formats
-                if isinstance(player, dict):
-                    fid = str(player['fid'])
-                    nickname = player['nickname']
-                else:
-                    fid = str(player[0])
-                    nickname = player[1] if len(player) > 1 else ""
-                
-                # Check if filter matches ID or nickname (partial, case-insensitive)
-                if filter_lower in fid.lower() or filter_lower in nickname.lower():
-                    self.filtered_players.append(player)
-        
-        # Update max page based on filtered results
-        self.max_page = (len(self.filtered_players) - 1) // 25 if self.filtered_players else 0
-        
-        # Ensure current page is valid
-        if self.page > self.max_page:
-            self.page = self.max_page
-    
-    def update_clear_button_visibility(self):
-        """Enable/disable the Clear button based on filter status"""
-        clear_button = next((item for item in self.children if hasattr(item, 'label') and item.label == f"{theme.deniedIcon} Clear"), None)
-        if clear_button:
-            clear_button.disabled = not bool(self.filter_text)
-
-    def update_select_menu(self):
-        # Remove existing select menu
-        for item in self.children[:]:
-            if isinstance(item, discord.ui.Select):
-                self.remove_item(item)
-
-        start_idx = self.page * 25
-        end_idx = min(start_idx + 25, len(self.filtered_players))
-        current_players = self.filtered_players[start_idx:end_idx]
-
-        # Create options with status emojis
-        options = []
-        for player in current_players:
-            if isinstance(player, dict):
-                fid = player['fid']
-                nickname = player['nickname']
-                furnace_lv = player.get('furnace_lv', 0)
-                # Check if we have an updated status in selected_players
-                if fid in self.selected_players:
-                    status = self.selected_players[fid]['attendance_type']
-                else:
-                    status = player.get('status', 'not_recorded')
-                status_emoji = self.cog._get_status_emoji(status)
-
-                # Add checkmark for selected players
-                if fid in self.pending_selections:
-                    label = f"☑️ {status_emoji} {nickname[:40]}"
-                else:
-                    label = f"{status_emoji} {nickname[:40]}"
-                description = f"ID: {fid} | FC: {FC_LEVEL_MAPPING.get(furnace_lv, str(furnace_lv))}"
-            else:
-                # Handle tuple format with 3 or 5 elements
-                if len(player) == 3:
-                    fid, nickname, furnace_lv = player
-                    if fid in self.selected_players:
-                        status = self.selected_players[fid]['attendance_type']
-                    else:
-                        status = 'not_recorded'
-                    status_emoji = self.cog._get_status_emoji(status)
-                elif len(player) >= 5:
-                    fid, nickname, furnace_lv, status, points = player[:5]
-                    if fid in self.selected_players:
-                        status = self.selected_players[fid]['attendance_type']
-                    status_emoji = self.cog._get_status_emoji(status)
-                else:
-                    # Fallback
-                    fid = player[0]
-                    nickname = player[1] if len(player) > 1 else "Unknown"
-                    furnace_lv = player[2] if len(player) > 2 else 0
-                    if fid in self.selected_players:
-                        status = self.selected_players[fid]['attendance_type']
-                    else:
-                        status = 'not_recorded'
-                    status_emoji = self.cog._get_status_emoji(status)
-
-                # Add checkmark for selected players
-                if fid in self.pending_selections:
-                    label = f"☑️ {status_emoji} {nickname[:40]}"
-                else:
-                    label = f"{status_emoji} {nickname[:40]}"
-                description = f"ID: {fid} | FC: {FC_LEVEL_MAPPING.get(furnace_lv, str(furnace_lv))}"
-                
-            options.append(discord.SelectOption(
-                label=label,
-                value=str(fid),
-                description=description[:100],
-                emoji=theme.avatarIcon,
-                default=(fid in self.pending_selections)
-            ))
-        
-        # Update placeholder to show filter status
-        if self.filter_text:
-            if not options:
-                # No results found - create a dummy option
-                placeholder = f"{theme.deniedIcon} No results for '{self.filter_text}'"
-                options = [discord.SelectOption(
-                    label="No players found",
-                    value="none",
-                    description="Clear the filter to see all players",
-                    emoji=theme.deniedIcon
-                )]
-            else:
-                placeholder = f"{theme.userIcon} Filtered: '{self.filter_text}' - {len(self.filtered_players)} results (Page {self.page + 1}/{self.max_page + 1})"
-        else:
-            placeholder = f"{theme.userIcon} Select players to mark attendance (Page {self.page + 1}/{self.max_page + 1})"
-
-        # Always use multi-select
-        max_vals = min(len(options), 25)
-        select = discord.ui.Select(
-            placeholder=placeholder,
-            options=options,
-            max_values=max_vals,
-            min_values=0
-        )
-
-        async def select_callback(interaction: discord.Interaction):
-            try:
-                self.current_select = select
-
-                # Handle selection with "none" option
-                if len(select.values) > 0 and select.values[0] == "none":
-                    await interaction.response.send_message(
-                        "No players found with the current filter. Use the Clear button to remove the filter.",
-                        ephemeral=True
-                    )
-                    return
-
-                # Get FIDs on current page
-                current_page_fids = set()
-                for player in current_players:
-                    if isinstance(player, dict):
-                        current_page_fids.add(player['fid'])
-                    else:
-                        current_page_fids.add(player[0])
-
-                # Remove selections from current page
-                self.pending_selections -= current_page_fids
-
-                # Add new selections from dropdown
-                for val in select.values:
-                    if val != "none":
-                        self.pending_selections.add(int(val))
-
-                # Update UI
-                self.update_select_menu()
-                self.update_action_buttons()
-                await self.update_main_embed(interaction)
-
-            except Exception as e:
-                error_embed = discord.Embed(
-                    title=f"{theme.deniedIcon} Error",
-                    description="An error occurred while selecting players. Please try again.",
-                    color=theme.emColor2
-                )
-                try:
-                    await interaction.response.edit_message(embed=error_embed, view=self)
-                except Exception:
-                    # If response already sent, try followup
-                    await interaction.followup.send(embed=error_embed, ephemeral=True)
-        
-        select.callback = select_callback
-        self.add_item(select)
-        self.current_select = select
-
-        # Update navigation button states
-        prev_button = next((item for item in self.children if hasattr(item, 'label') and item.label == "◀️"), None)
-        next_button = next((item for item in self.children if hasattr(item, 'label') and item.label == "▶️"), None)
-        
-        if prev_button:
-            prev_button.disabled = self.page == 0
-        if next_button:
-            next_button.disabled = self.page == self.max_page
-
-    @discord.ui.button(label="", emoji=f"{theme.prevIcon}", style=discord.ButtonStyle.secondary, row=1)
-    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.page = max(0, self.page - 1)
-        self.update_select_menu()
-        await self.update_main_embed(interaction)
-
-    @discord.ui.button(label="", emoji=f"{theme.nextIcon}", style=discord.ButtonStyle.secondary, row=1)
-    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.page = min(self.max_page, self.page + 1)
-        self.update_select_menu()
-        await self.update_main_embed(interaction)
-    
-    @discord.ui.button(label="Filter", emoji=theme.searchIcon, style=discord.ButtonStyle.secondary, row=1)
-    async def filter_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        modal = PlayerFilterModal(self)
-        await interaction.response.send_modal(modal)
-    
-    @discord.ui.button(label=f"{theme.deniedIcon} Clear", style=discord.ButtonStyle.danger, row=1, disabled=True)
-    async def clear_filter_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.selected_players = {
+            fid: {'nickname': nickname, 'attendance_type': status, 'points': points, 'last_event_attendance': None}
+            for fid, nickname, _, status, points in players} if is_edit else {}
+        self.pending_selections = set()  # picked in the dropdown, on any page
         self.filter_text = ""
         self.page = 0
-        self.apply_filter()
-        self.update_select_menu()
-        self.update_clear_button_visibility()
-        await self.update_main_embed(interaction)
-    
-    @discord.ui.button(label="Edit Event", emoji=f"{theme.settingsIcon}", style=discord.ButtonStyle.secondary, row=1)
-    async def edit_event_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Show view to edit event type and date
-        view = EditEventDetailsView(self.session_id, self.session_name, self.event_type, self.event_date, self, is_edit=self.is_edit, current_event_subtype=self.event_subtype)
-        legion_display = f" [{self.event_subtype[:1]}{self.event_subtype[-1]}]" if self.event_subtype else ""
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Edit Event",
-            description=(
-                f"**Session:** {self.session_name}\n"
-                f"**Event Type:** {self.event_type}{legion_display}\n"
-                f"**Date:** {self.event_date.strftime('%Y-%m-%d %H:%M UTC') if isinstance(self.event_date, datetime) else self.event_date or 'Not set'}\n\n"
-                "Select a new event type from the dropdown and/or edit the date."
-            ),
-            color=theme.emColor1
-        )
-        await interaction.response.edit_message(embed=embed, view=view)
+        self._build()
 
-    @discord.ui.button(label="Present", emoji=theme.verifiedIcon, style=discord.ButtonStyle.success, row=2, disabled=True)
-    async def mark_present(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Mark all selected players as present"""
-        if not self.pending_selections:
-            await interaction.response.send_message("No players selected", ephemeral=True)
-            return
+    def _status(self, fid) -> str:
+        return self.selected_players.get(fid, {}).get('attendance_type', 'not_recorded')
 
-        modal = BulkAttendanceModal(self.pending_selections, "present", self)
-        await interaction.response.send_modal(modal)
+    def _filtered(self) -> list[tuple]:
+        wanted = self.filter_text.lower()
+        return [p for p in self.players if wanted in str(p[0]) or wanted in p[1].lower()]
 
-    @discord.ui.button(label="Absent", emoji=theme.deniedIcon, style=discord.ButtonStyle.danger, row=2, disabled=True)
-    async def mark_absent(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Mark all selected players as absent"""
-        if not self.pending_selections:
-            await interaction.response.send_message("No players selected", ephemeral=True)
-            return
+    def _build(self, notice: str = ""):
+        players = self._filtered()
+        self.page = min(self.page, max(0, (len(players) - 1) // self.PAGE_SIZE))
+        shown = players[self.page * self.PAGE_SIZE:(self.page + 1) * self.PAGE_SIZE]
+        self._page_fids = {p[0] for p in shown}
+        statuses = [self._status(p[0]) for p in self.players]
+        present, absent = statuses.count('present'), statuses.count('absent')
+        picked = len(self.pending_selections)
+        options = [discord.SelectOption(
+            label=nickname[:100], value=str(fid), emoji=self.cog._get_status_emoji(self._status(fid)),
+            description=f"ID {fid} · {LEVEL_NAME} {FC_LEVEL_MAPPING.get(level, str(level))}",
+            default=fid in self.pending_selections) for fid, nickname, level, _, _ in players]
+        lines = [f"**{self.session_name}** · {event_text(self.event_type, self.event_subtype)}",
+                 f"{theme.verifiedIcon} {present} present · {theme.deniedIcon} {absent} absent · "
+                 f"⚪ {len(statuses) - present - absent} not marked"]
+        if self.filter_text:
+            lines.append(f"{theme.searchIcon} {count_text(len(players), 'player')} for \"{self.filter_text}\"")
+        if picked:
+            lines.append(f"{theme.pinIcon} {count_text(picked, 'player')} picked")
+        nothing = picked == 0
+        self.show(
+            ui_v2.header(theme.editListIcon, f"Mark Attendance · {self.alliance_name}"),
+            *([ui_v2.text(notice)] if notice else []),
+            ui_v2.text("\n".join(lines)),
+            ui_v2.separator(),
+            *ui_v2.paged_select("Pick players", options, self._on_pick, self.page, self._on_page,
+                                name="Players", empty="No players found", min_values=0, max_values=len(shown) or 1),
+            ui_v2.row(ui_v2.button("Present", self._present, emoji=theme.verifiedIcon, disabled=nothing,
+                                   style=discord.ButtonStyle.success),
+                      ui_v2.button("Absent", self._absent, emoji=theme.deniedIcon, disabled=nothing,
+                                   style=discord.ButtonStyle.danger),
+                      ui_v2.button("Unpick All", self._unpick, disabled=nothing),
+                      ui_v2.button("Clear Search" if self.filter_text else "Search",
+                                   self._clear_search if self.filter_text else self._search,
+                                   emoji=theme.searchIcon)),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
+                      ui_v2.button("Edit Session", self._edit, emoji=theme.settingsIcon),
+                      ui_v2.button("Preview", self._preview, emoji=theme.chartIcon, disabled=not present + absent),
+                      ui_v2.button("Save", self._save, emoji=theme.saveIcon, disabled=not present + absent,
+                                   style=discord.ButtonStyle.primary)))
 
-        await self.bulk_mark_attendance(interaction, "absent", 0)
+    async def refresh(self, interaction: discord.Interaction, notice: str = ""):
+        self._build(notice)
+        await self.display(interaction)
 
-    @discord.ui.button(label="Clear", emoji=theme.trashIcon, style=discord.ButtonStyle.secondary, row=2, disabled=True)
-    async def clear_selection(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Clear all selected players"""
+    async def search(self, interaction: discord.Interaction, wanted: str):
+        self.filter_text, self.page = wanted, 0
+        await self.refresh(interaction)
+
+    async def _on_pick(self, interaction: discord.Interaction):
+        self.pending_selections -= self._page_fids
+        self.pending_selections |= {int(value) for value in interaction.data["values"]}
+        await self.refresh(interaction)
+
+    async def _on_page(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        await self.refresh(interaction)
+
+    async def _search(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(PlayerFilterModal(self))
+
+    async def _clear_search(self, interaction: discord.Interaction):
+        await self.search(interaction, "")
+
+    async def _unpick(self, interaction: discord.Interaction):
         self.pending_selections.clear()
-        self.update_select_menu()
-        self.update_action_buttons()
-        await self.update_main_embed(interaction)
+        await self.refresh(interaction)
 
-    @discord.ui.button(label="View Summary", emoji=theme.chartIcon, style=discord.ButtonStyle.primary, row=3)
-    async def view_summary_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not self.selected_players:
-            # Show error in the same message
-            error_embed = discord.Embed(
-                title=f"{theme.deniedIcon} No Data",
-                description="No attendance has been marked yet.",
-                color=discord.Color.orange()
-            )
-            back_view = discord.ui.View(timeout=menu_timeout())
-            back_button = discord.ui.Button(
-                label="Close", emoji=f"{theme.backIcon}",
-                style=discord.ButtonStyle.secondary
-            )
-            back_button.callback = lambda i: self.update_main_embed(i)
-            back_view.add_item(back_button)
+    async def _present(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(BulkAttendanceModal(self))
 
-            await interaction.response.edit_message(embed=error_embed, view=back_view)
-            return
+    async def _absent(self, interaction: discord.Interaction):
+        await self.mark(interaction, "absent", 0)
 
-        await self.show_summary(interaction)
+    async def mark(self, interaction: discord.Interaction, status: str, points: int):
+        """Gives every picked player the same status and points."""
+        names = {p[0]: p[1] for p in self.players}
+        for fid in self.pending_selections:
+            self.selected_players[fid] = {'nickname': names[fid], 'attendance_type': status, 'points': points,
+                                          'last_event_attendance': None}
+        notice = f"{theme.verifiedIcon} {count_text(len(self.pending_selections), 'player')} marked {status}"
+        self.pending_selections.clear()
+        await self.refresh(interaction, notice + (f" with {points:,} points." if points else "."))
 
-    @discord.ui.button(label=f"{theme.verifiedIcon} Finish Attendance", style=discord.ButtonStyle.success, row=3)
-    async def finish_attendance_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            if not self.selected_players:
-                error_embed = discord.Embed(
-                    title=f"{theme.deniedIcon} No Data",
-                    description="No attendance has been marked yet.",
-                    color=discord.Color.orange()
-                )
-                back_view = discord.ui.View(timeout=menu_timeout())
-                back_button = discord.ui.Button(
-                    label="Close", emoji=f"{theme.backIcon}",
-                    style=discord.ButtonStyle.secondary
-                )
-                back_button.callback = lambda i: self.update_main_embed(i)
-                back_view.add_item(back_button)
+    async def _edit(self, interaction: discord.Interaction):
+        await EditSessionView(self).display(interaction)
 
-                await interaction.response.edit_message(embed=error_embed, view=back_view)
-                return
+    async def _preview(self, interaction: discord.Interaction):
+        await self.cog.bot.get_cog("AttendanceReport").show_attendance_report(
+            interaction, self.alliance_id, self.session_name, session_id=self.session_id, is_preview=True,
+            selected_players=self.selected_players, marking_view=self)
 
-            await interaction.response.defer()
-            await self.cog.process_attendance_results(
-                interaction,
-                self.selected_players,
-                self.alliance_name,
-                self.session_name,
-                use_defer=True,
-                session_id=self.session_id,
-                is_edit=self.is_edit,
-                event_type=self.event_type,
-                event_date=self.event_date,
-                alliance_id=self.alliance_id,
-                event_subtype=self.event_subtype
-            )
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            await interaction.edit_original_response(
-                content=f"{theme.deniedIcon} An error occurred while processing attendance: {str(e)}",
-                embed=None,
-                view=None
-            )
+    async def _save(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        await self.cog.process_attendance_results(interaction, self)
 
-    @discord.ui.button(label="Back", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary, row=3)
-    async def back_to_alliance_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.cog.show_attendance_menu(interaction)
-    
-    def update_action_buttons(self):
-        """Update visibility and state of action buttons based on selections"""
-        has_selections = len(self.pending_selections) > 0
+    async def _back(self, interaction: discord.Interaction):
+        await self.cog.show_session_selection_for_marking(interaction, self.alliance_id)
 
-        # Find and update the action buttons
-        for item in self.children:
-            if hasattr(item, 'label') and hasattr(item, 'row') and item.row == 2:
-                if item.label in ["Present", "Absent", "Clear"]:
-                    item.disabled = not has_selections
-
-    async def update_main_embed(self, interaction: discord.Interaction):
-        marked_count = sum(1 for p in self.selected_players.values()
-                          if p['attendance_type'] in ['present', 'absent'])
-        total_count = len(self.players)
-
-        # Build description with filter info
-        description_parts = [
-            f"**Session:** {self.session_name}",
-            f"**Progress:** {marked_count}/{total_count} players marked",
-            f"**Current Page:** {self.page + 1}/{self.max_page + 1}"
-        ]
-
-        if self.filter_text:
-            description_parts.append(f"**Filter Active:** '{self.filter_text}' ({len(self.filtered_players)} results)")
-
-        # Add selection status
-        if self.pending_selections:
-            description_parts.append(f"**{theme.pinIcon} Selected:** {len(self.pending_selections)} players")
-
-        description_parts.extend([
-            "",
-            f"Select players across pages using the dropdown. Selected players show {theme.checkIcon}.",
-            "Use Present/Absent to mark attendance or Clear to deselect all."
-        ])
-
-        embed = discord.Embed(
-            title=f"{theme.listIcon} Marking Attendance - {self.alliance_name}",
-            description="\n".join(description_parts),
-            color=theme.emColor1
-        )
-        
-        if total_count > 0:
-            present = sum(1 for p in self.selected_players.values() if p['attendance_type'] == 'present')
-            absent = sum(1 for p in self.selected_players.values() if p['attendance_type'] == 'absent')
-            not_recorded = total_count - present - absent
-            
-            embed.add_field(
-                name=f"{theme.chartIcon} Current Stats",
-                value=f"Present: {present}\nAbsent: {absent}\nNot Recorded: {not_recorded}",
-                inline=True
-            )
-        
-        await interaction.response.edit_message(embed=embed, view=self, attachments=[])
-
-    async def show_summary(self, interaction: discord.Interaction):
-        """Show attendance summary using unified report function"""
-        try:
-            report_cog = self.cog.bot.get_cog("AttendanceReport")
-            if report_cog:
-                await report_cog.show_attendance_report(
-                    interaction=interaction,
-                    alliance_id=self.alliance_id,
-                    session_name=self.session_name,
-                    session_id=self.session_id,
-                    is_preview=True,
-                    selected_players=self.selected_players,
-                    marking_view=self
-                )
-            else:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Attendance Report module not loaded.",
-                    ephemeral=True
-                )
-        except Exception as e:
-            logger.error(f"ERROR in show_summary: {e}")
-            print(f"ERROR in show_summary: {e}")
-            import traceback
-            traceback.print_exc()
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} An error occurred while generating the summary: {str(e)}",
-                    ephemeral=True
-                )
-    
-    async def bulk_mark_attendance(self, interaction: discord.Interaction, attendance_type: str, points: int):
-        """Mark multiple selected players with the same attendance status"""
-        try:
-            await interaction.response.defer()
-            
-            # Get player details for all selected FIDs
-            players_to_mark = []
-            for fid in self.pending_selections:
-                # Find player in the main list
-                player_data = None
-                if isinstance(self.players[0], dict):
-                    player_data = next((p for p in self.players if p['fid'] == fid), None)
-                else:
-                    player_data = next((p for p in self.players if p[0] == fid), None)
-                
-                if player_data:
-                    if isinstance(player_data, dict):
-                        nickname = player_data['nickname']
-                    else:
-                        nickname = player_data[1] if len(player_data) > 1 else "Unknown"
-                    
-                    players_to_mark.append((fid, nickname))
-                    
-                    # Add to selected_players
-                    self.selected_players[fid] = {
-                        'nickname': nickname,
-                        'attendance_type': attendance_type,
-                        'points': points,
-                        'last_event_attendance': None
-                    }
-            
-            # Clear the pending selections
-            self.pending_selections.clear()
-
-            # Update the UI
-            self.update_select_menu()
-            self.update_action_buttons()
-
-            # Prepare success info for the main embed
-            status_display = "Present" if attendance_type == "present" else "Absent"
-            
-            # Update the main view with success message
-            await self.update_main_embed_from_deferred(
-                interaction, 
-                bulk_marked_count=len(players_to_mark),
-                bulk_marked_status=status_display,
-                bulk_marked_points=points if attendance_type == "present" else None
-            )
-            
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            await interaction.followup.send(
-                f"{theme.deniedIcon} An error occurred while marking bulk attendance: {str(e)}",
-                ephemeral=True
-            )
-    
-    async def update_main_embed_from_deferred(self, interaction: discord.Interaction, 
-                                               bulk_marked_count=None, bulk_marked_status=None, bulk_marked_points=None):
-        """Update main embed after a deferred interaction"""
-        marked_count = sum(1 for p in self.selected_players.values() 
-                          if p['attendance_type'] in ['present', 'absent'])
-        total_count = len(self.players)
-        
-        # Build description with filter info
-        description_parts = [
-            f"**Session:** {self.session_name}",
-            f"**Progress:** {marked_count}/{total_count} players marked",
-            f"**Current Page:** {self.page + 1}/{self.max_page + 1}"
-        ]
-        
-        # Add bulk marking success message if provided
-        if bulk_marked_count and bulk_marked_status:
-            success_msg = f"{theme.verifiedIcon} **{bulk_marked_count} players** marked as **{bulk_marked_status}**"
-            if bulk_marked_points is not None:
-                success_msg += f" with **{bulk_marked_points:,} points**"
-            description_parts.append("")
-            description_parts.append(success_msg)
-        
-        if self.filter_text:
-            description_parts.append(f"**Filter Active:** '{self.filter_text}' ({len(self.filtered_players)} results)")
-
-        # Add selection status
-        if self.pending_selections:
-            description_parts.append(f"**{theme.pinIcon} Selected:** {len(self.pending_selections)} players")
-
-        description_parts.extend([
-            "",
-            f"Select players across pages using the dropdown. Selected players show {theme.checkIcon}.",
-            "Use Present/Absent to mark attendance or Clear to deselect all."
-        ])
-
-        embed = discord.Embed(
-            title=f"{theme.listIcon} Marking Attendance - {self.alliance_name}",
-            description="\n".join(description_parts),
-            color=theme.emColor1
-        )
-
-        if total_count > 0:
-            present = sum(1 for p in self.selected_players.values() if p['attendance_type'] == 'present')
-            absent = sum(1 for p in self.selected_players.values() if p['attendance_type'] == 'absent')
-            not_recorded = total_count - present - absent
-
-            embed.add_field(
-                name=f"{theme.chartIcon} Current Stats",
-                value=f"Present: {present}\nAbsent: {absent}\nNot Recorded: {not_recorded}",
-                inline=True
-            )
-
-        await interaction.edit_original_response(embed=embed, view=self, attachments=[])
 
 class BulkAttendanceModal(discord.ui.Modal):
-    def __init__(self, fid_set, attendance_type, parent_view):
-        player_count = len(fid_set)
-        super().__init__(title=f"Mark {player_count} Players as Present")
-        self.fid_set = fid_set
-        self.attendance_type = attendance_type
+    def __init__(self, parent_view: PlayerSelectView):
+        super().__init__(title=f"Mark {count_text(len(parent_view.pending_selections), 'Player')} Present")
         self.parent_view = parent_view
-        
         self.points_input = discord.ui.TextInput(
-            label="Points for all selected players",
-            placeholder="Enter points (e.g., 100, 4.3K, 2.5M), default is 0",
-            required=False,
-            max_length=15
-        )
+            label="Points for each of them", placeholder="100, 4.3K or 2.5M. Empty = 0.",
+            required=False, max_length=15)
         self.add_item(self.points_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            # Parse points
-            points = 0
-            points_value = self.points_input.value.strip()
-            if points_value:
-                points = parse_points(points_value)
-            
-            # Call bulk marking method
-            await self.parent_view.bulk_mark_attendance(interaction, self.attendance_type, points)
-            
-        except ValueError as e:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Invalid points format: {str(e)}",
-                ephemeral=True
-            )
-        except Exception as e:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} An error occurred: {str(e)}",
-                ephemeral=True
-            )
+            points = parse_points(self.points_input.value) if self.points_input.value.strip() else 0
+        except ValueError:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Write the points like 100, 4.3K or 2.5M.")
+            return
+        await self.parent_view.mark(interaction, "present", points)
+
 
 class Attendance(commands.Cog):
     def __init__(self, bot):
@@ -1658,33 +638,6 @@ class Attendance(commands.Cog):
     def _get_status_emoji(self, status):
         """Helper to get status emoji"""
         return {"present": f"{theme.verifiedIcon}", "absent": f"{theme.deniedIcon}", "not_recorded": "⚪"}.get(status, "❓")
-
-    def _format_last_attendance(self, last_attendance):
-        """Helper to format last attendance with emojis"""
-        if last_attendance == "N/A" or "(" not in last_attendance:
-            return last_attendance
-        
-        replacements = [
-            ("present", f"{theme.verifiedIcon}"), ("Present", f"{theme.verifiedIcon}"),
-            ("absent", f"{theme.deniedIcon}"), ("Absent", f"{theme.deniedIcon}"),
-            ("not_recorded", "⚪"), ("Not Recorded", "⚪"), ("not recorded", "⚪")
-        ]
-        
-        for old, new in replacements:
-            last_attendance = last_attendance.replace(old, new)
-        return last_attendance
-
-    def _create_error_embed(self, title, description, color=theme.emColor2):
-        """Helper to create error embeds"""
-        return discord.Embed(title=title, description=description, color=color)
-
-    def _create_back_view(self, callback):
-        """Helper to create back button view"""
-        view = discord.ui.View(timeout=menu_timeout())
-        back_button = discord.ui.Button(label="Back", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary)
-        back_button.callback = callback
-        view.add_item(back_button)
-        return view
 
     async def _get_alliance_name(self, alliance_id):
         """Helper to get alliance name"""
@@ -1722,33 +675,19 @@ class Attendance(commands.Cog):
 
         return alliances_with_counts
 
-    async def get_user_report_preference(self, user_id):
-        """Get user's report preference"""
-        try:
-            with sqlite3.connect('db/attendance.sqlite') as db:
-                cursor = db.cursor()
-                cursor.execute("""
-                    SELECT report_type FROM user_preferences 
-                    WHERE user_id = ?
-                """, (user_id,))
-                result = cursor.fetchone()
-                return result[0] if result else "text"
-        except Exception:
-            return "text"
+    def get_report_preferences(self, user_id) -> tuple[str, str]:
+        """The user's (report type, sort order)."""
+        with sqlite3.connect('db/attendance.sqlite') as db:
+            row = db.execute("SELECT report_type, sort_preference FROM user_preferences WHERE user_id = ?",
+                             (user_id,)).fetchone()
+        report_type, sort_order = row or (None, None)
+        return report_type or "text", sort_order if sort_order in SORT_ORDERS else "points_desc"
 
-    async def set_user_report_preference(self, user_id, preference):
-        """Set user's report preference"""
-        try:
-            with sqlite3.connect('db/attendance.sqlite') as db:
-                cursor = db.cursor()
-                cursor.execute("""
-                    INSERT INTO user_preferences (user_id, report_type)
-                    VALUES (?, ?)
-                    ON CONFLICT(user_id) DO UPDATE SET report_type = excluded.report_type
-                """, (user_id, preference))
-                db.commit()
-        except Exception as e:
-            raise
+    def set_report_preference(self, user_id, name: str, value: str):
+        """`name` is report_type or sort_preference."""
+        with sqlite3.connect('db/attendance.sqlite') as db:
+            db.execute(f"INSERT INTO user_preferences (user_id, {name}) VALUES (?, ?) "
+                       f"ON CONFLICT(user_id) DO UPDATE SET {name} = excluded.{name}", (user_id, value))
 
     def setup_database(self):
         """Set up simplified attendance database with single table"""
@@ -1928,353 +867,113 @@ class Attendance(commands.Cog):
             pass
 
     async def show_attendance_menu(self, interaction: discord.Interaction):
-        """Entry point — resolve the admin's alliances and open the hub for one
-        (auto-selected when there's only one; a switch dropdown handles the rest)."""
+        """Opens the menu. With several alliances the user picks one first."""
         if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command can only be used in a server, not in DMs.",
-                ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} This works in a server, not in DMs.")
             return
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin:
-            error_embed = self._create_error_embed(
-                f"{theme.deniedIcon} Access Denied",
-                "You do not have permission to use this command.")
-            await self._edit_or_send(interaction, embed=error_embed, view=None)
+        if not PermissionManager.is_admin(interaction.user.id)[0]:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Only bot admins can open Attendance.")
             return
         alliances, _ = PermissionManager.get_admin_alliances(interaction.user.id, interaction.guild.id)
-        if not alliances:
-            error_embed = self._create_error_embed(
-                f"{theme.deniedIcon} No Alliances Found",
-                "No alliances found for your permissions.")
-            await self._edit_or_send(interaction, embed=error_embed, view=None)
-            return
-        # Single alliance → auto-select it; multiple → open with none chosen so
-        # the admin picks from the dropdown (actions stay disabled until then).
-        await self.show_attendance_hub(
-            interaction, alliances[0][0] if len(alliances) == 1 else None)
-
-    async def _edit_or_send(self, interaction, *, embed, view):
-        if interaction.response.is_done():
-            await interaction.edit_original_response(embed=embed, view=view, attachments=[])
-        else:
-            await interaction.response.edit_message(embed=embed, view=view, attachments=[])
+        await self.show_attendance_hub(interaction, alliances[0][0] if len(alliances) == 1 else None)
 
     async def show_attendance_hub(self, interaction: discord.Interaction, alliance_id=None):
-        """Alliance-scoped hub: actions act on `alliance_id` (no per-action
-        picker). `alliance_id=None` opens with them disabled until one is
-        picked. Settings stays global."""
-        if interaction.guild is None:
-            return
         alliances, _ = PermissionManager.get_admin_alliances(interaction.user.id, interaction.guild.id)
-        alliances_with_counts = self._get_alliances_with_counts(alliances)
-        alliance_name = await self._get_alliance_name(alliance_id) if alliance_id is not None else None
-        if alliance_id is None:
-            lead = "Select an alliance from the dropdown to begin."
-            title = f"{theme.listIcon} Attendance"
-        else:
-            lead = f"Acting on **{alliance_name}**. Use the dropdown to switch alliance."
-            title = f"{theme.listIcon} Attendance · {alliance_name}"
-        embed = discord.Embed(
-            title=title,
-            description=(
-                f"{lead}\n\n"
-                f"**Available Operations**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.editListIcon} **Mark Attendance**\n"
-                f"└ Create or modify attendance records manually\n\n"
-                f"{theme.eyesIcon} **View Attendance**\n"
-                f"└ View attendance records and export reports\n\n"
-                f"{theme.listIcon} **Player History**\n"
-                f"└ One player's participation across all events, with current power\n\n"
-                f"{theme.importIcon} **Screenshot Upload**\n"
-                f"└ Configure this alliance's upload channels; the bot OCRs them\n\n"
-                f"{theme.deniedIcon} **No-Shows**\n"
-                f"└ Rank the alliance by Foundry/Canyon no-shows, excuse individual ones\n\n"
-                f"{theme.settingsIcon} **Settings**\n"
-                f"└ Attendance preferences (global)\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
-        view = AttendanceHubView(self, interaction.user.id, interaction.guild.id,
-                                 alliance_id, alliance_name, alliances_with_counts)
-        await self._edit_or_send(interaction, embed=embed, view=view)
+        await AttendanceHubView(self, interaction.user.id, alliance_id,
+                                self._get_alliances_with_counts(alliances)).display(interaction)
 
     async def show_player_history_for(self, interaction: discord.Interaction, alliance_id: int):
-        """Open the per-player attendance history picker for one alliance."""
         from .attendance_history import history_players, HistoryPlayerSelectView
         alliance_name = await self._get_alliance_name(alliance_id)
         players = await asyncio.to_thread(history_players, alliance_id)
-        if not players:
-            empty = discord.Embed(
-                title=f"{theme.listIcon} Player History — {alliance_name}",
-                description=(
-                    f"{theme.warnIcon} No attendance history yet for this alliance.\n"
-                    f"Upload event screenshots first so the bot can record participation."),
-                color=theme.emColor2,
-            )
-            back_view = self._create_back_view(lambda i: self.show_attendance_hub(i, alliance_id))
-            await self._edit_or_send(interaction, embed=empty, view=back_view)
-            return
-        view = HistoryPlayerSelectView(self, interaction.user.id, alliance_id, alliance_name, players)
-        await self._edit_or_send(interaction, embed=view.build_embed(), view=view)
+        await HistoryPlayerSelectView(self, interaction.user.id, alliance_id, alliance_name,
+                                      players).display(interaction)
 
     async def show_no_shows_for(self, interaction: discord.Interaction, alliance_id: int):
-        """Open the ranked No-Shows list for one alliance."""
         from .attendance_no_shows import NoShowsView
         alliance_ids, is_global = PermissionManager.get_admin_alliance_ids(
             interaction.user.id, interaction.guild.id)
         if not is_global and alliance_id not in alliance_ids:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} You do not have permission to manage this alliance.",
-                ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} You don't manage this alliance.")
             return
-        alliance_name = await self._get_alliance_name(alliance_id)
-        view = NoShowsView(self, interaction.user.id, alliance_id, alliance_name)
-        await view._load()
-        await self._edit_or_send(interaction, embed=view.build_embed(), view=view)
-        view.message = await interaction.original_response()
+        view = NoShowsView(self, interaction.user.id, alliance_id, await self._get_alliance_name(alliance_id))
+        await view.reload(interaction)
 
-    async def show_session_selection_for_marking(self, interaction: discord.Interaction, alliance_id: int):
-        """Show available sessions for marking/editing attendance"""
-        try:
-            # Get alliance name
-            alliance_name = await self._get_alliance_name(alliance_id)
+    async def show_session_selection_for_marking(self, interaction: discord.Interaction, alliance_id: int,
+                                                 notice: str = ""):
+        await SessionSelectView(self, interaction.user.id, alliance_id, await self._get_alliance_name(alliance_id),
+                                list_sessions(alliance_id), notice=notice).display(interaction)
 
-            # Query database for sessions of this alliance from single table
-            sessions = []
-            with sqlite3.connect('db/attendance.sqlite') as db:
-                cursor = db.cursor()
-                cursor.execute("""
-                    SELECT
-                        session_id,
-                        session_name,
-                        event_type,
-                        event_subtype,
-                        MIN(event_date) as session_date,
-                        COUNT(DISTINCT player_id) as player_count,
-                        SUM(CASE WHEN status != 'not_recorded' THEN 1 ELSE 0 END) as marked_count
-                    FROM attendance_records
-                    WHERE alliance_id = ?
-                    GROUP BY session_id
-                    ORDER BY session_date DESC
-                """, (str(alliance_id),))
-                raw_sessions = cursor.fetchall()
+    def _session_origin(self, session_id) -> tuple[str | None, str | None]:
+        """('ocr', 'bear' or None for sessions marked by hand, the OCR event type)"""
+        with sqlite3.connect('db/attendance.sqlite') as db:
+            return db.execute("SELECT origin, event_type FROM attendance_sessions WHERE session_id = ?",
+                              (session_id,)).fetchone() or (None, None)
 
-                # Convert tuples to dictionaries for SessionSelectView
-                sessions = [
-                    {
-                        'session_id': row[0],
-                        'name': row[1],
-                        'event_type': row[2],
-                        'event_subtype': row[3],
-                        'date': row[4].split('T')[0] if row[4] else "Unknown",
-                        'player_count': row[5],
-                        'marked_count': row[6]
-                    }
-                    for row in raw_sessions
-                ]
+    async def show_attendance_marking(self, interaction: discord.Interaction, alliance_id: int, alliance_name: str,
+                                      session_name: str, session_id: str = None, is_edit: bool = False,
+                                      event_type: str = "Other", event_date: datetime = None,
+                                      event_subtype: str = None):
+        """The player list of a new session, or of a saved one. Sessions the bot read from screenshots open in
+        their own editor, and bear hunts are changed in Bear Tracking."""
+        async def back(i: discord.Interaction):
+            await self.show_session_selection_for_marking(i, alliance_id)
 
-            # Create session selection view with new session option
-            if sessions:
-                description = (
-                    "Please select an existing session or create a new one:\n\n"
-                    f"**Alliance:** {alliance_name}\n"
-                    f"**Available Sessions:** {len(sessions)}\n\n"
-                    "Sessions are sorted by date (newest first)."
-                )
-            else:
-                description = (
-                    f"**Alliance:** {alliance_name}\n"
-                    f"**Available Sessions:** No sessions found\n\n"
-                    "Click the **New Session** button below to create your first attendance session for this alliance."
-                )
-            
-            embed = discord.Embed(
-                title=f"{theme.editListIcon} Mark Attendance - {alliance_name}",
-                description=description,
-                color=theme.emColor1
-            )
+        async def explain(title: str, content: str):
+            await ui_v2.back_page(title, content, back, user_id=interaction.user.id,
+                                  color=theme.emColor2).display(interaction)
 
-            view = SessionSelectView(sessions, alliance_id, self, is_viewing=False)
-            await interaction.response.edit_message(embed=embed, view=view)
-
-        except Exception as e:
-            error_embed = self._create_error_embed(
-                f"{theme.deniedIcon} Error",
-                "An error occurred while loading sessions."
-            )
-            await interaction.response.edit_message(embed=error_embed, view=None)
-
-    async def show_attendance_marking(self, interaction: discord.Interaction, alliance_id: int, alliance_name: str, session_name: str, session_id: int = None, is_edit: bool = False, event_type: str = "Other", event_date: datetime = None, event_subtype: str = None):
-        """Show attendance marking interface with status display"""
-        try:
-            # Get all alliance members
-            players = []
-            attendance_records = {}
-            
-            with sqlite3.connect('db/users.sqlite') as db:
-                cursor = db.cursor()
-                cursor.execute("""
-                    SELECT fid, nickname, furnace_lv 
-                    FROM users 
-                    WHERE alliance = ? 
-                    ORDER BY furnace_lv DESC, nickname
-                """, (alliance_id,))
-                alliance_members = cursor.fetchall()
-            
-            # If editing existing session, get attendance records
-            if is_edit and session_id:
-                with sqlite3.connect('db/attendance.sqlite') as db:
-                    cursor = db.cursor()
-                    # OCR sessions hold rich data the legacy Mark UI can't show;
-                    # reopen them in the post-upload review editor instead.
-                    cursor.execute(
-                        "SELECT origin, event_type FROM attendance_sessions WHERE session_id = ?",
-                        (session_id,)
-                    )
-                    origin_row = cursor.fetchone()
-                    if origin_row and origin_row[0] == 'bear':
-                        notice = discord.Embed(
-                            title=f"{theme.warnIcon} Managed by Bear Track",
-                            description=(
-                                "This event is created from a Bear Trap submission. "
-                                "To change who took part or their damage, edit the hunt "
-                                "on the Bear side (Bear Damage review or records); the "
-                                "attendance event updates automatically."
-                            ),
-                            color=theme.emColor2,
-                        )
-                        back_view = self._create_back_view(
-                            lambda i: self.show_session_selection_for_marking(i, alliance_id)
-                        )
-                        if interaction.response.is_done():
-                            await interaction.edit_original_response(embed=notice, view=back_view)
-                        else:
-                            await interaction.response.edit_message(embed=notice, view=back_view)
-                        return
-                    if origin_row and origin_row[0] == 'ocr':
-                        ocr_cog = self.bot.get_cog("AttendanceOCR")
-                        opened = False
-                        if ocr_cog and hasattr(ocr_cog, "open_existing_session_editor"):
-                            opened = await ocr_cog.open_existing_session_editor(
-                                interaction, session_id=session_id,
-                                event_type=origin_row[1], alliance_id=alliance_id)
-                        if opened:
-                            return
-                        # Fallback (parser unavailable): point back to re-upload.
-                        notice = discord.Embed(
-                            title=f"{theme.warnIcon} Edit via Screenshot Upload",
-                            description=(
-                                f"This event was captured via **Screenshot Upload**. "
-                                f"Re-upload any screenshot from the same "
-                                f"event/legion/date in your Screenshot Upload channel "
-                                f"to reopen it in the review editor."
-                            ),
-                            color=theme.emColor2,
-                        )
-                        back_view = self._create_back_view(
-                            lambda i: self.show_session_selection_for_marking(i, alliance_id)
-                        )
-                        if interaction.response.is_done():
-                            await interaction.edit_original_response(embed=notice, view=back_view)
-                        else:
-                            await interaction.response.edit_message(embed=notice, view=back_view)
-                        return
-
-                    cursor.execute("""
-                        SELECT player_id, status, points, event_type, event_date
-                        FROM attendance_records
-                        WHERE session_id = ?
-                    """, (session_id,))
-
-                    for record in cursor.fetchall():
-                        try:
-                            pid = int(record[0])
-                        except (TypeError, ValueError):
-                            # Defensive: synthetic placeholder strings from any
-                            # legacy data — skip them so the view doesn't crash.
-                            continue
-                        attendance_records[pid] = {
-                            'status': record[1],
-                            'points': record[2]
-                        }
-                        # Get event type and date from first record
-                        if not event_type or event_type == "Other":
-                            event_type = record[3]
-                        if not event_date and record[4]:
-                            try:
-                                event_date = datetime.fromisoformat(record[4])
-                            except Exception:
-                                pass
-            
-            # Combine member data with attendance status
-            for fid, nickname, furnace_lv in alliance_members:
-                status = 'not_recorded'
-                points = 0
-                
-                if fid in attendance_records:
-                    status = attendance_records[fid]['status']
-                    points = attendance_records[fid]['points']
-                
-                players.append((fid, nickname, furnace_lv, status, points))
-            
-            if not players:
-                error_embed = discord.Embed(
-                    title=f"{theme.deniedIcon} No Members Found",
-                    description="This alliance has no members.",
-                    color=theme.emColor2
-                )
-                back_view = self._create_back_view(lambda i: self.show_session_selection_for_marking(i, alliance_id))
-                if interaction.response.is_done():
-                    await interaction.edit_original_response(embed=error_embed, view=back_view)
-                else:
-                    await interaction.response.edit_message(embed=error_embed, view=back_view)
+        records = {}
+        if is_edit and session_id:
+            origin, ocr_event_type = self._session_origin(session_id)
+            if origin == 'bear':
+                await explain(f"{theme.bearTrapIcon} Managed by Bear Tracking",
+                              "This event comes from a bear hunt. Change the hunt's players or damage in "
+                              "**Bear Tracking** and it updates here.")
                 return
-            
-            # Calculate counts
-            present_count = sum(1 for p in players if p[3] == 'present')
-            absent_count = sum(1 for p in players if p[3] == 'absent')
-            not_recorded_count = sum(1 for p in players if p[3] == 'not_recorded')
-            
-            event_icon = EVENT_TYPE_ICONS.get(event_type, "📋")
-            legion_display = f" [{event_subtype[:1]}{event_subtype[-1]}]" if event_subtype else ""
-            embed = discord.Embed(
-                title=f"{theme.editListIcon} Mark Attendance - {alliance_name}",
-                description=(
-                    f"**Session:** {session_name}\n"
-                    f"**Event Type:** {event_icon} {event_type}{legion_display}\n"
-                    f"**Mode:** {'Edit Existing' if is_edit else 'New Session'}\n"
-                    f"**Total Members:** {len(players)}\n"
-                    f"**Status:** {theme.verifiedIcon} Present: {present_count} | {theme.deniedIcon} Absent: {absent_count} | {theme.questionIcon} Not Recorded: {not_recorded_count}\n\n"
-                    "Select players to mark their attendance:"
-                ),
-                color=theme.emColor1
-            )
+            if origin == 'ocr':
+                ocr_cog = self.bot.get_cog("AttendanceOCR")
+                if ocr_cog and await ocr_cog.open_existing_session_editor(
+                        interaction, session_id=session_id, event_type=ocr_event_type, alliance_id=alliance_id):
+                    return
+                await explain(f"{theme.warnIcon} Edit With a Screenshot",
+                              "This event was read from screenshots. Upload one of them again in the Screenshot "
+                              "Upload channel to change it.")
+                return
+            with sqlite3.connect('db/attendance.sqlite') as db:
+                rows = db.execute("SELECT player_id, status, points, event_type, event_date, event_subtype "
+                                  "FROM attendance_records WHERE session_id = ?", (session_id,)).fetchall()
+            for player_id, status, points, _, _, _ in rows:
+                if player_id.lstrip('-').isdigit():
+                    records[int(player_id)] = (status, points)
+            if rows:
+                event_type, event_subtype = rows[0][3], rows[0][5]
+                try:
+                    event_date = event_date or datetime.fromisoformat(rows[0][4])
+                except (TypeError, ValueError):
+                    pass
 
-            view = PlayerSelectView(players, alliance_name, session_name, self, alliance_id, session_id, is_edit, event_type=event_type, event_date=event_date, event_subtype=event_subtype)
-            
-            if interaction.response.is_done():
-                await interaction.edit_original_response(embed=embed, view=view)
-            else:
-                await interaction.response.edit_message(embed=embed, view=view)
-            
-        except Exception as e:
-            error_embed = self._create_error_embed(
-                f"{theme.deniedIcon} Error",
-                "An error occurred while loading the attendance interface."
-            )
-            await interaction.response.edit_message(embed=error_embed, view=None)
+        with sqlite3.connect('db/users.sqlite') as db:
+            members = db.execute("SELECT fid, nickname, furnace_lv FROM users WHERE alliance = ? "
+                                 "ORDER BY furnace_lv DESC, nickname", (alliance_id,)).fetchall()
+        if not members:
+            await explain(f"{theme.warnIcon} No Members",
+                          f"**{alliance_name}** has no members to mark yet.")
+            return
+        players = [(fid, nickname, level, *records.get(fid, ('not_recorded', 0))) for fid, nickname, level in members]
+        await PlayerSelectView(players, alliance_name, session_name, self, interaction.user.id, alliance_id,
+                               session_id, is_edit, event_type=event_type, event_date=event_date,
+                               event_subtype=event_subtype).display(interaction)
 
-    async def process_attendance_results(self, interaction: discord.Interaction, selected_players: dict, alliance_name: str, session_name: str, use_defer: bool = True, session_id: int = None, is_edit: bool = False, event_type: str = "Other", event_date: datetime = None, alliance_id: int = None, event_subtype: str = None):
-        """Process and display final attendance results"""
+    async def process_attendance_results(self, interaction: discord.Interaction, marking: PlayerSelectView):
+        """Saves what was marked and shows the result. The interaction is already deferred."""
+        selected_players, session_id, is_edit = marking.selected_players, marking.session_id, marking.is_edit
+        session_name, alliance_id, alliance_name = marking.session_name, marking.alliance_id, marking.alliance_name
+        event_type, event_subtype, event_date = marking.event_type, marking.event_subtype, marking.event_date
         try:
             # Count attendance types
             present_count = sum(1 for p in selected_players.values() if p['attendance_type'] == 'present')
             absent_count = sum(1 for p in selected_players.values() if p['attendance_type'] == 'absent')
-            not_recorded_count = sum(1 for p in selected_players.values() if p['attendance_type'] == 'not_recorded')
 
             # Create new session ID if not editing
             if not is_edit:
@@ -2361,10 +1060,6 @@ class Attendance(commands.Cog):
                 
                 db.commit()
             
-            # Show completion report based on user preference
-            if hasattr(interaction, 'guild') and interaction.guild:
-                pass
-
             # Calculate total players
             if not is_edit:
                 total_players = len(all_members)
@@ -2379,205 +1074,108 @@ class Attendance(commands.Cog):
             
             actual_not_recorded = total_players - present_count - absent_count
             
-            # Format event date
-            event_date_str = "Not set"
-            if event_date:
-                try:
-                    if isinstance(event_date, str):
-                        event_date_obj = datetime.fromisoformat(event_date.replace('Z', '+00:00'))
-                    else:
-                        event_date_obj = event_date
-                    event_date_str = event_date_obj.strftime('%Y-%m-%d %H:%M')
-                except Exception:
-                    event_date_str = str(event_date)
-            
-            # Show simple success message
-            success_embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Attendance Saved Successfully",
-                description=(
-                    f"**Session:** {session_name}\n"
-                    f"**Alliance:** {alliance_name}\n"
-                    f"**Event Type:** {event_type}\n"
-                    f"**Event Date:** {event_date_str}\n\n"
-                    f"**Summary:**\n"
-                    f"{theme.verifiedIcon} Present: {present_count}\n"
-                    f"{theme.deniedIcon} Absent: {absent_count}\n"
-                    f"{theme.questionIcon} Not Recorded: {actual_not_recorded}\n"
-                    f"**Total Players:** {total_players}"
-                ),
-                color=theme.emColor3
-            )
-            success_embed.set_footer(text=f"Marked by {interaction.user.name}")
-            
-            # Create a simple back button
-            back_view = self._create_back_view(lambda i: self.show_attendance_menu(i))
-            
-            # Update the original message
-            if use_defer:
-                await interaction.edit_original_response(embed=success_embed, view=back_view)
-            else:
-                await interaction.response.edit_message(embed=success_embed, view=back_view)
+            async def back(i: discord.Interaction):
+                await self.show_session_selection_for_marking(i, alliance_id)
+
+            await ui_v2.back_page(
+                f"{theme.verifiedIcon} Attendance Saved",
+                f"**{session_name}** · {alliance_name}\n"
+                f"{event_text(event_type, event_subtype)} · {date_text(event_date) if event_date else 'Today'}\n\n"
+                f"{theme.verifiedIcon} **Present:** {present_count}\n"
+                f"{theme.deniedIcon} **Absent:** {absent_count}\n"
+                f"⚪ **Not marked:** {actual_not_recorded}",
+                back, user_id=interaction.user.id, color=theme.emColor3).display(interaction)
 
         except Exception as e:
-            logger.error(f"ERROR in process_attendance_results: {e}")
-            print(f"ERROR in process_attendance_results: {e}")
-            import traceback
-            traceback.print_exc()
-            error_embed = discord.Embed(
-                title=f"{theme.deniedIcon} Error",
-                description=f"An error occurred while generating the attendance report: {str(e)}",
-                color=theme.emColor2
-            )
-            
-            if use_defer:
-                await interaction.edit_original_response(embed=error_embed, view=None)
-            else:
-                await interaction.response.edit_message(embed=error_embed, view=None)
+            logger.exception(f"Saving attendance failed: {e}")
+            print(f"[ERROR] Saving attendance failed: {e}")
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} The attendance wasn't saved. "
+                                          "The bot's log has the details.")
 
-class SessionSelectView(discord.ui.View):
-    """Unified session select view for both marking and viewing"""
-    PAGE_SIZE = 25  # Discord's hard cap on select options
 
-    def __init__(self, sessions, alliance_id, cog, is_viewing=False, page=0):
+def list_sessions(alliance_id: int) -> list[dict]:
+    """The alliance's sessions, newest first."""
+    with sqlite3.connect('db/attendance.sqlite') as db:
+        rows = db.execute("""
+            SELECT session_id, session_name, event_type, event_subtype, MIN(event_date) AS session_date,
+                   COUNT(DISTINCT player_id), SUM(CASE WHEN status != 'not_recorded' THEN 1 ELSE 0 END)
+            FROM attendance_records
+            WHERE alliance_id = ?
+            GROUP BY session_id
+            ORDER BY session_date DESC
+        """, (str(alliance_id),)).fetchall()
+    return [{'session_id': row[0], 'name': row[1], 'event_type': row[2], 'event_subtype': row[3],
+             'date': re.split('[T ]', row[4])[0] if row[4] else "No date", 'player_count': row[5],
+             'marked_count': row[6]} for row in rows]
+
+
+class SessionSelectView(ui_v2.MenuLayout):
+    """An alliance's sessions, newest first, to mark (Attendance) or to view (AttendanceReport)."""
+
+    def __init__(self, cog, user_id, alliance_id, alliance_name, sessions, is_viewing=False, notice=""):
         super().__init__(timeout=menu_timeout())
-        self.sessions = sessions
-        self.alliance_id = alliance_id
         self.cog = cog
+        self.original_user_id = user_id
+        self.alliance_id = alliance_id
+        self.alliance_name = alliance_name
+        self.sessions = sessions
         self.is_viewing = is_viewing
-        self.page = page
-        self.max_page = max(0, (len(sessions) - 1) // self.PAGE_SIZE) if sessions else 0
-        self._build_components()
+        self.page = 0
+        self._build(notice)
 
-    def _build_components(self):
-        self.clear_items()
-
-        # Session dropdown for the current page (only if there are sessions)
+    def _build(self, notice: str = ""):
+        icon, name = ((theme.eyesIcon, "View Attendance") if self.is_viewing
+                      else (theme.editListIcon, "Mark Attendance"))
+        options = []
+        for session in self.sessions:
+            label, event_icon = event_type_display(session['event_type'])
+            legion = f" · {session['event_subtype']}" if session['event_subtype'] else ""
+            options.append(discord.SelectOption(
+                label=session['name'][:100], value=session['session_id'], emoji=event_icon,
+                description=f"{session['date']} · {label}{legion} · "
+                            f"{session['marked_count']}/{session['player_count']} marked"[:100]))
         if self.sessions:
-            start = self.page * self.PAGE_SIZE
-            options = []
-            for session in self.sessions[start:start + self.PAGE_SIZE]:
-                event_label, event_icon = event_type_display(session.get('event_type', 'Other'))
-                event_subtype = session.get('event_subtype')
-                legion_suffix = f" [L{event_subtype[-1]}]" if event_subtype else ""
-                options.append(discord.SelectOption(
-                    label=f"{session['name'][:80]}{legion_suffix} [{event_label}]"[:100],
-                    value=str(session['session_id']),
-                    description=f"{session.get('date', 'Unknown date')} - {session.get('marked_count', 0)}/{session.get('player_count', 0)} marked",
-                    emoji=event_icon
-                ))
-
-            placeholder = f"{theme.listIcon} Select a session..."
-            if self.max_page > 0:
-                placeholder += f" (Page {self.page + 1}/{self.max_page + 1})"
-            select = discord.ui.Select(placeholder=placeholder, options=options)
-            select.callback = lambda interaction: self.on_select(interaction)
-            self.add_item(select)
-
-        # Prev/Next only when the sessions span more than one page
-        if self.max_page > 0:
-            prev_button = discord.ui.Button(
-                label="", emoji=f"{theme.prevIcon}", style=discord.ButtonStyle.secondary,
-                disabled=self.page == 0, row=1
-            )
-            prev_button.callback = self.prev_page_callback
-            self.add_item(prev_button)
-
-            next_button = discord.ui.Button(
-                label="", emoji=f"{theme.nextIcon}", style=discord.ButtonStyle.secondary,
-                disabled=self.page >= self.max_page, row=1
-            )
-            next_button.callback = self.next_page_callback
-            self.add_item(next_button)
-
-        # New Session button (only for marking mode)
+            lead = f"{count_text(len(self.sessions), 'session')}, newest first."
+        elif self.is_viewing:
+            lead = "No sessions yet. **Mark Attendance** and **Screenshot Upload** create them."
+        else:
+            lead = "No sessions yet. **New Session** creates the first one."
+        buttons = [ui_v2.button("Back", self._back, emoji=theme.backIcon)]
         if not self.is_viewing:
-            new_session_button = discord.ui.Button(
-                label="New Session",
-                style=discord.ButtonStyle.primary,
-                emoji=theme.addIcon,
-                row=2
-            )
-            new_session_button.callback = self.new_session_callback
-            self.add_item(new_session_button)
+            buttons.append(ui_v2.button("New Session", self._new, emoji=theme.addIcon,
+                                        style=discord.ButtonStyle.primary))
+        self.show(
+            ui_v2.header(icon, f"{name} · {self.alliance_name}"),
+            *([ui_v2.text(notice)] if notice else []),
+            ui_v2.text(lead),
+            *(ui_v2.paged_select("Pick a session", options, self._on_select, self.page, self._on_page,
+                                 name="Sessions") if options else []),
+            ui_v2.separator(),
+            ui_v2.row(*buttons))
 
-        # Back button (always shown)
-        back_button = discord.ui.Button(
-            label="Back", emoji=f"{theme.backIcon}",
-            style=discord.ButtonStyle.secondary,
-            row=2
-        )
-        back_button.callback = self.back_button_callback
-        self.add_item(back_button)
+    async def _on_page(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        self._build()
+        await self.display(interaction)
 
-    async def prev_page_callback(self, interaction: discord.Interaction):
-        self.page = max(0, self.page - 1)
-        self._build_components()
-        await interaction.response.edit_message(view=self)
-
-    async def next_page_callback(self, interaction: discord.Interaction):
-        self.page = min(self.max_page, self.page + 1)
-        self._build_components()
-        await interaction.response.edit_message(view=self)
-
-    async def new_session_callback(self, interaction: discord.Interaction):
-        """Create a new session"""
+    async def _new(self, interaction: discord.Interaction):
         await interaction.response.send_modal(SessionNameModal(self.alliance_id, self.cog))
 
-    async def back_button_callback(self, interaction: discord.Interaction):
-        """Back to the alliance-scoped attendance hub. `self.cog` may be the
-        AttendanceReport cog (viewing mode), so resolve Attendance explicitly."""
-        attendance_cog = self.cog.bot.get_cog("Attendance")
-        if attendance_cog:
-            await attendance_cog.show_attendance_hub(interaction, self.alliance_id)
- 
-    async def on_select(self, interaction: discord.Interaction):
-        """Handle session selection"""
-        try:
-            await interaction.response.defer()
-            
-            session_id = interaction.data['values'][0]
-            # Find the selected session
-            selected_session = None
-            for session in self.sessions:
-                if session['session_id'] == session_id:
-                    selected_session = session
-                    break
-                    
-            if selected_session:
-                if self.is_viewing:
-                    # For viewing mode, show the report
-                    report_cog = self.cog.bot.get_cog("AttendanceReport")
-                    if report_cog:
-                        await report_cog.show_attendance_report(
-                            interaction,
-                            self.alliance_id,
-                            selected_session['name'],
-                            session_id=session_id
-                        )
-                else:
-                    # For marking mode, show attendance marking
-                    await self.cog.show_attendance_marking(
-                        interaction,
-                        self.alliance_id,
-                        await self.cog._get_alliance_name(self.alliance_id),
-                        selected_session['name'],
-                        session_id=session_id,
-                        is_edit=True,
-                        event_type=selected_session.get('event_type', 'Other'),
-                        event_subtype=selected_session.get('event_subtype')
-                    )
-            else:
-                await interaction.edit_original_response(
-                    content=f"{theme.deniedIcon} Session not found.",
-                    embed=None,
-                    view=None
-                )
-        except Exception as e:
-            await interaction.edit_original_response(
-                content=f"{theme.deniedIcon} An error occurred while loading the session.",
-                embed=None,
-                view=None
-            )
+    async def _on_select(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        session_id = interaction.data["values"][0]
+        session = next(s for s in self.sessions if s['session_id'] == session_id)
+        if self.is_viewing:
+            await self.cog.show_attendance_report(interaction, self.alliance_id, session['name'],
+                                                  session_id=session_id)
+        else:
+            await self.cog.show_attendance_marking(
+                interaction, self.alliance_id, self.alliance_name, session['name'], session_id=session_id,
+                is_edit=True, event_type=session['event_type'], event_subtype=session['event_subtype'])
+
+    async def _back(self, interaction: discord.Interaction):
+        await self.cog.bot.get_cog("Attendance").show_attendance_hub(interaction, self.alliance_id)
+
 
 async def setup(bot):
     try:

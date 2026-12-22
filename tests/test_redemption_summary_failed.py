@@ -8,6 +8,7 @@ import logging
 import types
 
 import cogs.gift_redemption as gr
+from v2_text import v2_text
 
 
 def test_failed_bucket_posts_without_self_error(monkeypatch):
@@ -15,7 +16,7 @@ def test_failed_bucket_posts_without_self_error(monkeypatch):
 
     class Chan:
         async def send(self, **kw):
-            sent.append(kw.get("embed"))
+            sent.append(v2_text(kw["view"]))
 
     monkeypatch.setattr(
         gr, "get_summary_settings",
@@ -24,7 +25,7 @@ def test_failed_bucket_posts_without_self_error(monkeypatch):
     cog = types.SimpleNamespace(logger=logging.getLogger("test"))
     failed = {123: ("Bob", "Furnace level too low", 1)}
 
-    # Must not raise NameError('self') — and must actually post the Failed embed.
+    # Must not raise NameError('self') — and must actually post the Failed message.
     asyncio.run(gr.post_redemption_summary(cog, Chan(), 2, "SIR", "CODE", [], [], failed))
 
-    assert any(e is not None and "Failed" in (e.title or "") for e in sent)
+    assert len(sent) == 1 and "Failed (1)" in sent[0] and "Bob" in sent[0]

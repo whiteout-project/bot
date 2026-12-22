@@ -8,6 +8,7 @@ import discord
 import pytest
 
 import cogs.minister_post as mp
+from v2_text import Click, v2_button, v2_select, v2_text
 from cogs.minister_schedule import time_slots
 from cogs.minister_signup import scope_minister_tables, book_slot, ensure_signup_schema, free_slot, member_alliance, set_setting, upsert_player
 
@@ -91,24 +92,8 @@ def test_member_alliance_comes_from_users_or_zero():
 # --- Flow through the cog --------------------------------------------------------------------
 
 
-class FakeResponse:
-    def __init__(self):
-        self.shown = None
-
-    async def edit_message(self, **kwargs):
-        self.shown = kwargs
-
-    async def send_message(self, **kwargs):
-        self.shown = kwargs
-
-    async def send_modal(self, modal):
-        self.modal = modal
-
-
 def fake_interaction(user_id=3, private=True):
-    message = SimpleNamespace(flags=SimpleNamespace(ephemeral=private))
-    return SimpleNamespace(user=SimpleNamespace(id=user_id, display_name="Tester"), guild=SimpleNamespace(id=GUILD),
-                           message=message, response=FakeResponse())
+    return Click(user_id=user_id, private=private)
 
 
 def _make_dbs(tmp_path):
@@ -153,12 +138,26 @@ def run(coro):
 
 
 def shown_text(interaction):
-    return interaction.response.shown["embed"].description
+    """What the private screen says below its title."""
+    return interaction.text.split("\n", 1)[1]
 
 
-def shown_labels(interaction):
-    view = interaction.response.shown.get("view")
-    return [item.label for item in view.children if getattr(item, "label", None)] if view else []
+def my_slot(cog):
+    interaction = fake_interaction()
+    run(cog.show_my_slot(interaction, DAY))
+    return interaction
+
+
+def free_times(interaction):
+    """The times on offer in every part of the day."""
+    blocks = v2_select(interaction.view, "Pick six hours of the day").options
+    return [time.value for block in blocks for time in v2_select(
+        interaction.pick("Pick six hours of the day", block.value, user_id=3).view, "Pick a free time").options]
+
+
+def picked_time(interaction):
+    menu = v2_select(interaction.view, "Pick a free time")
+    return next(option.value for option in menu.options if option.default)
 
 
 def close_research_day(cog):
@@ -169,7 +168,7 @@ def test_take_confirms_logs_and_refreshes(cog):
     interaction = fake_interaction()
     run(cog.take_slot(interaction, DAY, 1, "14:15"))
     assert shown_text(interaction) == "You're registered for Research Day at 14:15 UTC"
-    assert shown_labels(interaction) == ["Change Time", "Cancel My Slot", "Change Tag"]
+    assert interaction.labels == ["Change Time", "Change Tag", "Cancel My Slot"]
     assert cog.refreshed == [DAY]
     action, details = cog.logged[0]
     assert action == "add" and details["new_time"] == "14:15" and details["alliance_name"] == "TestAlli"
@@ -177,12 +176,11 @@ def test_take_confirms_logs_and_refreshes(cog):
 
 
 def test_a_reply_discord_dropped_still_logs_and_refreshes(cog):
-    class LateResponse(FakeResponse):
-        async def send_message(self, **kwargs):
+    class LateClick(Click):
+        async def edit_message(self, **kwargs):
             raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"),
                                    {"code": mp.EXPIRED_INTERACTION, "message": "Unknown interaction"})
-    interaction = fake_interaction()
-    interaction.response = LateResponse()
+    interaction = LateClick(user_id=3)
     run(cog.take_slot(interaction, DAY, 1, "14:15"))
     assert slot_owner(cog.svs_conn, DAY, "14:15") == 1
     assert cog.refreshed == [DAY] and cog.logged[0][0] == "add"
@@ -200,8 +198,7 @@ def test_race_loser_sees_taken_and_fresh_list(cog):
     interaction = fake_interaction()
     run(cog.take_slot(interaction, DAY, 1, "14:15"))
     assert mp.SLOT_TAKEN in shown_text(interaction)
-    view = interaction.response.shown["view"]
-    assert isinstance(view, mp.PickTimeView) and "14:15" not in view.free
+    assert "Book" in interaction.labels and "14:15" not in free_times(interaction)
     assert slot_owner(cog.svs_conn, DAY, "14:15") == 2
     assert cog.refreshed == [] and cog.logged == []
 
@@ -235,7 +232,7 @@ def test_cancel_frees_the_slot_and_logs_remove(cog):
     interaction = fake_interaction()
     run(cog.cancel_booking(interaction, DAY, 1))
     assert shown_text(interaction) == mp.SLOT_CANCELLED.format(day=DAY)
-    assert interaction.response.shown["view"] is None
+    assert interaction.labels == []
     assert slot_owner(cog.svs_conn, DAY, "14:15") is None
     assert cog.logged[-1][0] == "remove" and cog.refreshed == [DAY, DAY]
 
@@ -248,9 +245,8 @@ def test_pick_time_preselects_usual_free_slot(cog):
                              [(1, DAY, "14:15"), (2, DAY, "14:15"), (3, DAY, "03:15")])
     interaction = fake_interaction()
     run(cog.show_pick_time(interaction, DAY, 1))
-    view = interaction.response.shown["view"]
-    assert (view.block, view.time) == (2, "14:15")
-    assert "Book 14:15" in shown_labels(interaction)
+    assert picked_time(interaction) == "14:15"
+    assert "Book 14:15" in interaction.labels
 
 
 def test_pick_time_skips_usual_slot_when_taken(cog):
@@ -260,8 +256,7 @@ def test_pick_time_skips_usual_slot_when_taken(cog):
     book_slot(cog.svs_conn, GUILD, 2, DAY, "14:15", "SIR", 0, "button")
     interaction = fake_interaction()
     run(cog.show_pick_time(interaction, DAY, 1))
-    view = interaction.response.shown["view"]
-    assert (view.block, view.time) == (None, None)
+    assert v2_button(interaction.view, "Book").disabled
 
 
 def test_pick_time_with_every_slot_taken(cog):
@@ -277,7 +272,7 @@ def test_my_slot_without_link_says_sign_up_first(cog):
     interaction = fake_interaction(user_id=777, private=False)
     run(cog.show_my_slot(interaction, DAY))
     assert shown_text(interaction) == mp.NOT_LINKED.format(button="Sign up")
-    assert interaction.response.shown["ephemeral"]
+    assert interaction.calls == ["send"]
 
 
 def test_my_slot_without_booking(cog):
@@ -291,7 +286,7 @@ def test_my_slot_shows_change_buttons_while_open(cog):
     interaction = fake_interaction(private=False)
     run(cog.show_my_slot(interaction, DAY))
     assert shown_text(interaction) == "You're registered for Research Day at 14:15 UTC"
-    assert shown_labels(interaction) == ["Change Time", "Cancel My Slot", "Change Tag"]
+    assert interaction.labels == ["Change Time", "Change Tag", "Cancel My Slot"]
 
 
 @pytest.mark.parametrize("make_read_only", [close_research_day, lambda cog: set_setting(cog.svs_conn, GUILD, "mode", "off")])
@@ -302,7 +297,7 @@ def test_my_slot_is_read_only_when_closed_or_off(cog, make_read_only):
     interaction = fake_interaction(private=False)
     run(cog.show_my_slot(interaction, DAY))
     assert shown_text(interaction) == "You're registered for Research Day at 14:15 UTC"
-    assert shown_labels(interaction) == []
+    assert interaction.labels == []
 
 
 def test_sign_up_with_a_booking_names_it(cog):
@@ -311,27 +306,21 @@ def test_sign_up_with_a_booking_names_it(cog):
     run(cog.show_pick_time(interaction, DAY, 1))
     assert shown_text(interaction).startswith(
         "You're registered for Research Day at 14:15 UTC. Pick a new time to move it.")
-    assert "Back" not in shown_labels(interaction)
+    assert "Back" not in interaction.labels
 
 
 def test_change_time_goes_back_to_my_slot(cog):
     book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
-    interaction = fake_interaction()
-    run(mp.MySlotView(cog, DAY, 1).change_clicked(interaction))
-    picker = interaction.response.shown["view"]
-    assert isinstance(picker, mp.PickTimeView) and "Back" in shown_labels(interaction)
-    back = next(item for item in picker.children if getattr(item, "label", None) == "Back")
-    returned = fake_interaction()
-    run(back.callback(returned))
+    returned = my_slot(cog).press("Change Time", user_id=3).press("Back", user_id=3)
     assert shown_text(returned) == "You're registered for Research Day at 14:15 UTC"
-    assert shown_labels(returned) == ["Change Time", "Cancel My Slot", "Change Tag"]
+    assert returned.labels == ["Change Time", "Change Tag", "Cancel My Slot"]
 
 
 def log_channel(cog, monkeypatch):
     sent = []
 
-    async def send(embed):
-        sent.append(embed)
+    async def send(view, allowed_mentions):
+        sent.append(v2_text(view).splitlines())
 
     async def avatar(fid):
         return "https://example.invalid/avatar.png"
@@ -348,12 +337,10 @@ def test_self_booking_changes_post_to_the_minister_log_channel(cog, monkeypatch)
     run(cog.take_slot(fake_interaction(), DAY, 1, "14:15"))
     run(cog.take_slot(fake_interaction(), DAY, 1, "15:45"))
     run(cog.cancel_booking(fake_interaction(), DAY, 1))
-    assert [embed.title for embed in sent] == [f"Player added to {DAY}", f"Player rescheduled in {DAY}",
-                                               f"Player removed from {DAY}"]
-    assert [embed.description for embed in sent] == ["[TestAlli] Alice (1) at 14:15",
-                                                     "[TestAlli] Alice (1) moved from 14:15 to 15:45",
-                                                     "[TestAlli] Alice (1) was at 15:45"]
-    assert sent[0].author.name == "Added by Tester" and sent[0].thumbnail.url.endswith("avatar.png")
+    assert sent == [
+        [f"## Player added to {DAY}", "[TestAlli] Alice (1) at 14:15", "-# Added by Admin"],
+        [f"## Player rescheduled in {DAY}", "[TestAlli] Alice (1) moved from 14:15 to 15:45", "-# Changed by Admin"],
+        [f"## Player removed from {DAY}", "[TestAlli] Alice (1) was at 15:45", "-# Removed by Admin"]]
 
 
 def test_a_missing_log_channel_does_not_stop_the_booking(cog, monkeypatch):
@@ -365,34 +352,26 @@ def test_a_missing_log_channel_does_not_stop_the_booking(cog, monkeypatch):
     assert shown_text(interaction) == "You're registered for Research Day at 14:15 UTC"
 
 
-def tag_button(view):
-    return next(item for item in view.children if getattr(item, "label", None) == "Change Tag")
-
-
 def test_change_tag_updates_the_booking_and_returns_with_a_notice(cog):
     upsert_player(cog.svs_conn, 1, alliance_tag="LOL")
     book_slot(cog.svs_conn, GUILD, 1, DAY, "14:15", "LOL", 5, "button")
-    opened = fake_interaction()
-    run(tag_button(mp.MySlotView(cog, DAY, 1)).callback(opened))
-    modal = opened.response.modal
+    modal = my_slot(cog).press("Change Tag", user_id=3).modal
     assert isinstance(modal, mp.TagModal) and modal.name_input is None and modal.tag_input.default == "LOL"
     modal.tag_input._value = "SiR"
     submitted = fake_interaction()
     run(modal.on_submit(submitted))
     assert shown_text(submitted).startswith("Your alliance tag is now **SiR**.")
-    assert shown_labels(submitted) == ["Change Time", "Cancel My Slot", "Change Tag"]
+    assert submitted.labels == ["Change Time", "Change Tag", "Cancel My Slot"]
     assert cog.svs_conn.execute("SELECT alliance_tag FROM appointments WHERE fid = 1").fetchone() == ("SiR",)
     assert cog.refreshed == [DAY]
 
 
 def test_change_tag_refuses_a_bad_tag_and_keeps_what_was_typed(cog):
-    opened = fake_interaction()
-    run(tag_button(mp.PickTimeView(cog, DAY, 1, ["14:15"], None, None, None)).callback(opened))
-    modal = opened.response.modal
+    picker = fake_interaction()
+    run(cog.show_pick_time(picker, DAY, 1))
+    modal = picker.press("Change Tag", user_id=3).modal
     modal.tag_input._value = "ab"
     submitted = fake_interaction()
     run(modal.on_submit(submitted))
-    assert shown_text(submitted) == mp.TAG_INVALID and shown_labels(submitted) == ["Try again"]
-    retry = fake_interaction()
-    run(submitted.response.shown["view"].clicked(retry))
-    assert retry.response.modal.tag_input.default == "ab"
+    assert shown_text(submitted) == mp.TAG_INVALID and submitted.labels == ["Try again"]
+    assert submitted.press("Try again", user_id=3).modal.tag_input.default == "ab"

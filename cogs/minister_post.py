@@ -10,7 +10,7 @@ from discord.utils import escape_markdown
 
 from .alliance_api_sync import lookup_via_bot
 from .alliance_member_edit import log_avatar_url, placeholder_name
-from . import minister_reminders
+from . import minister_reminders, ui_v2
 from .minister_points import POINTS_LABEL
 from .minister_schedule import day_slots
 from .minister_signup import (
@@ -60,7 +60,7 @@ from .minister_signup import (
     with_points,
     withdraw_application,
 )
-from .minister_timestamps import fit_slot_field, read_style, slot_clock
+from .minister_timestamps import read_style, slot_clock
 from .pimp_my_bot import menu_timeout, theme
 
 logger = logging.getLogger('bot')
@@ -68,7 +68,6 @@ logger = logging.getLogger('bot')
 DAY_CODES = {"Construction Day": "construction", "Research Day": "research", "Troops Training Day": "training"}
 DAY_ICONS = {"Construction Day": "constructionIcon", "Research Day": "researchIcon", "Troops Training Day": "trainingIcon"}
 BLOCK_TITLES = ("🌙 00:00–05:45", "🌅 06:00–11:45", "☀️ 12:00–17:45", "🌆 18:00–23:45")
-SPACER = "\u200b"
 SIGNUP_MODES = ("fcfs", "apply")
 ROUTING_MODE = "fcfs"  # registered views carry every button so clicks route in any mode
 SIGNUP_LABELS = {"fcfs": "Sign up", "apply": "Apply"}
@@ -90,8 +89,7 @@ HOW_TO = {
              "Tap **My Slot** to change or withdraw.",
 }
 UNKNOWN_NAME = "Unknown"
-FIELD_LIMIT = 1024
-QUIET_MENTIONS = discord.AllowedMentions.none()
+SLOTS_LIMIT = 3300  # what the slot lines may use of the 4000 characters in a message
 PRESIDENT_TITLE = "President"
 LOOKUP_WAIT_SECONDS = 1.5
 EXPIRED_INTERACTION = 10062
@@ -242,31 +240,26 @@ def save_typed_name(conn: sqlite3.Connection, users_conn: sqlite3.Connection, fi
     users_conn.commit()
 
 
-class DayPostView(discord.ui.View):
-    def __init__(self, cog, appointment_type: str, mode: str, closed: bool):
+class DayPost(ui_v2.MenuLayout):
+    """The public post of one day: its slots, and the sign-up buttons when sign-ups are on."""
+
+    def __init__(self, cog, appointment_type: str, mode: str, closed: bool, blocks=()):
         super().__init__(timeout=None)
         self.cog = cog
         self.appointment_type = appointment_type
-        if mode not in SIGNUP_MODES:
-            return
-        code = DAY_CODES[appointment_type]
-        signup = discord.ui.Button(
-            label=CLOSED_LABEL if closed else SIGNUP_LABELS[mode], style=discord.ButtonStyle.success,
-            emoji=theme.calendarIcon, custom_id=f"minister:signup:{code}", disabled=closed, row=0,
-        )
-        signup.callback = self.signup_clicked
-        my_slot = discord.ui.Button(
-            label="My Slot", style=discord.ButtonStyle.secondary,
-            emoji=theme.userIcon, custom_id=f"minister:myslot:{code}", row=0,
-        )
-        my_slot.callback = self.myslot_clicked
-        self.add_item(signup)
-        self.add_item(my_slot)
+        self.show(*blocks, *([ui_v2.separator(), self.signup_buttons(mode, closed)] if mode in SIGNUP_MODES else ()))
+
+    def signup_buttons(self, mode: str, closed: bool) -> discord.ui.ActionRow:
+        signup = ui_v2.button(CLOSED_LABEL if closed else SIGNUP_LABELS[mode], self.signup_clicked,
+                              emoji=theme.calendarIcon, style=discord.ButtonStyle.success, disabled=closed)
+        my_slot = ui_v2.button("My Slot", self.myslot_clicked, emoji=theme.userIcon)
+        signup.custom_id = f"minister:signup:{DAY_CODES[self.appointment_type]}"
+        my_slot.custom_id = f"minister:myslot:{DAY_CODES[self.appointment_type]}"
+        return ui_v2.row(signup, my_slot)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} This command must be used in a server, not in DMs.")
             return False
         return True
 
@@ -284,15 +277,12 @@ def is_private(interaction: discord.Interaction) -> bool:
     return interaction.message is not None and interaction.message.flags.ephemeral
 
 
-async def show_privately(interaction: discord.Interaction, embed: discord.Embed, view: discord.ui.View | None,
-                         in_place: bool):
+async def show_privately(interaction: discord.Interaction, layout: ui_v2.MenuLayout, in_place: bool):
     try:
         if in_place:
-            await interaction.response.edit_message(content=None, embed=embed, view=view)
-        elif view is None:
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await layout.display(interaction)
         else:
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+            await interaction.response.send_message(view=layout, ephemeral=True)
     except discord.NotFound as e:
         # A late reply must not stop the caller from refreshing the day post and logging the change.
         if e.code != EXPIRED_INTERACTION:
@@ -300,9 +290,15 @@ async def show_privately(interaction: discord.Interaction, embed: discord.Embed,
         logger.warning(f"Minister post: Discord dropped the reply to {interaction.user} after 3 seconds")
 
 
-async def reply_privately(interaction: discord.Interaction, title: str, text: str, view: discord.ui.View | None = None):
-    embed = discord.Embed(title=title, description=text, color=theme.emColor1)
-    await show_privately(interaction, embed, view, is_private(interaction))
+async def reply_privately(interaction: discord.Interaction, title: str, text: str, *rows: discord.ui.ActionRow):
+    """A private screen for one player: a title, a text and what they can press."""
+    layout = ui_v2.MenuLayout(timeout=menu_timeout() if rows else None)
+    layout.show(ui_v2.text(f"## {title}"), ui_v2.text(text), *([ui_v2.separator(), *rows] if rows else ()))
+    await show_privately(interaction, layout, is_private(interaction))
+
+
+def retry_row(label: str, action) -> discord.ui.ActionRow:
+    return ui_v2.row(ui_v2.button(label, action, style=discord.ButtonStyle.primary))
 
 
 class WarnOnce:
@@ -319,39 +315,44 @@ class WarnOnce:
         self.detail = detail
 
 
-class RetryView(discord.ui.View):
-    def __init__(self, label: str, action):
-        super().__init__(timeout=menu_timeout())
-        self.action = action
-        button = discord.ui.Button(label=label, style=discord.ButtonStyle.primary)
-        button.callback = self.clicked
-        self.add_item(button)
-
-    async def clicked(self, interaction: discord.Interaction):
-        await self.action(interaction)
-
-
-def tag_button(cog, fid: int, after_tag, row: int) -> discord.ui.Button:
-    button = discord.ui.Button(label="Change Tag", style=discord.ButtonStyle.secondary, emoji=theme.allianceIcon,
-                               row=row)
-
+def tag_button(cog, fid: int, after_tag) -> discord.ui.Button:
     async def clicked(interaction: discord.Interaction):
         await cog.ask_tag(interaction, fid, after_tag)
-    button.callback = clicked
-    return button
+    return ui_v2.button("Change Tag", clicked, emoji=theme.allianceIcon)
 
 
-def block_select(blocks: list[list[str]], chosen: int | None, count_label, callback,
-                 only_used: bool) -> discord.ui.Select:
+def block_select(blocks: list[list[str]], chosen: int | None, count_label, on_pick,
+                 only_used: bool = True) -> discord.ui.ActionRow:
+    """Picks six hours of the day. Calls `on_pick(interaction, block)`."""
     options = []
     for index, (heading, block) in enumerate(zip(BLOCK_TITLES, blocks)):
         if block or not only_used:
             emoji, span = heading.split(" ", 1)
             options.append(discord.SelectOption(label=f"{span} · {count_label(block)}", value=str(index),
                                                 emoji=emoji, default=index == chosen))
-    select = discord.ui.Select(placeholder="Pick a six-hour block…", options=options, row=0)
-    select.callback = callback
-    return select
+
+    async def picked(interaction: discord.Interaction):
+        await on_pick(interaction, int(interaction.data["values"][0]))
+    return ui_v2.select("Pick six hours of the day", options, picked)
+
+
+def time_rows(free: list[str], time: str | None, on_pick, usual: str | None = None) -> list[discord.ui.ActionRow]:
+    """Two dropdowns for one of the free times: first six hours of the day, then the time.
+    Calls `on_pick(interaction, time)`."""
+    blocks = slot_blocks(free)
+    block = block_of(time) if time else None
+
+    async def block_picked(interaction: discord.Interaction, index: int):
+        await on_pick(interaction, usual if usual in blocks[index] else blocks[index][0])
+
+    async def time_picked(interaction: discord.Interaction):
+        await on_pick(interaction, interaction.data["values"][0])
+    rows = [block_select(blocks, block, lambda times: f"{len(times)} free", block_picked)]
+    if time:
+        rows.append(ui_v2.select("Pick a free time", [
+            discord.SelectOption(label=f"{slot} UTC", value=slot, default=slot == time) for slot in blocks[block]],
+            time_picked))
+    return rows
 
 
 def hour_select(chosen: int | None) -> discord.ui.Select:
@@ -362,83 +363,6 @@ def hour_select(chosen: int | None) -> discord.ui.Select:
 
 def is_modal_submit(interaction: discord.Interaction) -> bool:
     return getattr(interaction, "type", None) == discord.InteractionType.modal_submit
-
-
-class PickTimeView(discord.ui.View):
-    def __init__(self, cog, appointment_type: str, fid: int, free: list[str], usual: str | None,
-                 block: int | None, time: str | None, with_back: bool = False):
-        super().__init__(timeout=menu_timeout())
-        self.cog, self.appointment_type, self.fid = cog, appointment_type, fid
-        self.free, self.usual, self.block, self.time, self.with_back = free, usual, block, time, with_back
-        blocks = slot_blocks(free)
-        self.add_item(block_select(blocks, block, lambda times: f"{len(times)} free", self.block_chosen,
-                                   only_used=True))
-        if block is not None:
-            self.add_item(self.time_select(blocks[block]))
-        take = discord.ui.Button(label=f"Book {time}" if time else "Book", style=discord.ButtonStyle.success,
-                                 emoji=theme.verifiedIcon, disabled=time is None, row=2)
-        take.callback = self.take_clicked
-        self.add_item(take)
-        self.add_item(tag_button(cog, fid, self.after_tag, 2))
-        if with_back:
-            back = discord.ui.Button(label="Back", style=discord.ButtonStyle.primary, emoji=theme.backIcon, row=2)
-            back.callback = self.back_clicked
-            self.add_item(back)
-
-    def time_select(self, block: list[str]) -> discord.ui.Select:
-        options = [discord.SelectOption(label=f"{time} UTC", value=time, default=time == self.time) for time in block]
-        select = discord.ui.Select(placeholder="Pick a free time…", options=options, row=1)
-        select.callback = self.time_chosen
-        return select
-
-    def first_choice(self, block: int) -> str:
-        times = slot_blocks(self.free)[block]
-        return self.usual if self.usual in times else times[0]
-
-    async def show(self, interaction: discord.Interaction, block: int, time: str):
-        view = PickTimeView(self.cog, self.appointment_type, self.fid, self.free, self.usual, block, time,
-                            self.with_back)
-        await interaction.response.edit_message(view=view)
-
-    async def block_chosen(self, interaction: discord.Interaction):
-        block = int(interaction.data["values"][0])
-        await self.show(interaction, block, self.first_choice(block))
-
-    async def time_chosen(self, interaction: discord.Interaction):
-        await self.show(interaction, self.block, interaction.data["values"][0])
-
-    async def take_clicked(self, interaction: discord.Interaction):
-        await self.cog.take_slot(interaction, self.appointment_type, self.fid, self.time)
-
-    async def after_tag(self, interaction: discord.Interaction, notice: str):
-        await self.cog.show_pick_time(interaction, self.appointment_type, self.fid, notice=notice,
-                                      with_back=self.with_back)
-
-    async def back_clicked(self, interaction: discord.Interaction):
-        await self.cog.show_slot_of(interaction, self.appointment_type, self.fid)
-
-
-class MySlotView(discord.ui.View):
-    def __init__(self, cog, appointment_type: str, fid: int):
-        super().__init__(timeout=menu_timeout())
-        self.cog, self.appointment_type, self.fid = cog, appointment_type, fid
-        change = discord.ui.Button(label="Change Time", style=discord.ButtonStyle.primary, emoji=theme.timeIcon, row=0)
-        change.callback = self.change_clicked
-        cancel = discord.ui.Button(label="Cancel My Slot", style=discord.ButtonStyle.danger,
-                                   emoji=theme.trashIcon, row=0)
-        cancel.callback = self.cancel_clicked
-        self.add_item(change)
-        self.add_item(cancel)
-        self.add_item(tag_button(cog, fid, self.after_tag, 0))
-
-    async def change_clicked(self, interaction: discord.Interaction):
-        await self.cog.show_pick_time(interaction, self.appointment_type, self.fid, with_back=True)
-
-    async def cancel_clicked(self, interaction: discord.Interaction):
-        await self.cog.cancel_booking(interaction, self.appointment_type, self.fid)
-
-    async def after_tag(self, interaction: discord.Interaction, notice: str):
-        await self.cog.show_slot_of(interaction, self.appointment_type, self.fid, notice)
 
 
 class ApplyModal(discord.ui.Modal):
@@ -461,29 +385,6 @@ class ApplyModal(discord.ui.Modal):
         window = int(self.from_select.values[0]), int(self.until_select.values[0])
         answers = {label: text_input.value for label, text_input in zip(self.labels, self.inputs)}
         await self.cog.submit_application(interaction, self.appointment_type, self.fid, *window, answers)
-
-
-class ApplicationView(discord.ui.View):
-    def __init__(self, cog, appointment_type: str, fid: int):
-        super().__init__(timeout=menu_timeout())
-        self.cog, self.appointment_type, self.fid = cog, appointment_type, fid
-        edit = discord.ui.Button(label="Edit Application", style=discord.ButtonStyle.primary,
-                                 emoji=theme.editListIcon, row=0)
-        edit.callback = self.edit_clicked
-        withdraw = discord.ui.Button(label="Withdraw", style=discord.ButtonStyle.danger, emoji=theme.trashIcon, row=0)
-        withdraw.callback = self.withdraw_clicked
-        self.add_item(edit)
-        self.add_item(withdraw)
-        self.add_item(tag_button(cog, fid, self.after_tag, 0))
-
-    async def edit_clicked(self, interaction: discord.Interaction):
-        await self.cog.open_apply_form(interaction, self.appointment_type, self.fid)
-
-    async def withdraw_clicked(self, interaction: discord.Interaction):
-        await self.cog.withdraw(interaction, self.appointment_type, self.fid)
-
-    async def after_tag(self, interaction: discord.Interaction, notice: str):
-        await self.cog.show_application(interaction, self.appointment_type, self.fid, editable=True, notice=notice)
 
 
 def text_field(placeholder: str, default: str | None, max_length: int, required: bool = True) -> discord.ui.TextInput:
@@ -580,7 +481,7 @@ class IdentityFlow:
                            name: str):
         async def again(inter):
             await inter.response.send_modal(SignupModal(self, id_text[:20], tag_text.strip()[:12], name))
-        await reply_privately(interaction, "Your details", message, RetryView("Try again", again))
+        await reply_privately(interaction, "Your details", message, retry_row("Try again", again))
 
     async def details_entered(self, interaction: discord.Interaction, fid: int, tag_text: str, name: str | None):
         tag = normalise_tag(tag_text)
@@ -595,7 +496,7 @@ class IdentityFlow:
                             name: str | None):
         async def again(inter):
             await self.ask_details(inter, fid, tag_text.strip()[:12], name, ask_name=name is not None)
-        await reply_privately(interaction, "Your details", message, RetryView("Try again", again))
+        await reply_privately(interaction, "Your details", message, retry_row("Try again", again))
 
     async def save_details(self, interaction: discord.Interaction, fid: int, tag: str, name: str | None):
         if name:
@@ -604,23 +505,6 @@ class IdentityFlow:
         await self.next_step(interaction, fid)
         if self.refresh is not None:
             await self.refresh(days)
-
-
-def pack_block_fields(title: str, text: str) -> list[tuple[str, str]]:
-    if not text:
-        return [(title, SPACER)]
-    groups, current, size = [], [], 0
-    for line in text.split("\n"):
-        extra = len(line) if not current else len(line) + 1
-        if current and size + extra > FIELD_LIMIT:
-            groups.append(current)
-            current, size = [line], len(line)
-        else:
-            current.append(line)
-            size += extra
-    groups.append(current)
-    return [(title if index == 0 else f"{title} (continued)", "\n".join(group))
-            for index, group in enumerate(groups)]
 
 
 class MinisterPost(commands.Cog):
@@ -635,9 +519,9 @@ class MinisterPost(commands.Cog):
 
     async def cog_load(self):
         for day in DAYS:
-            self.bot.add_view(DayPostView(self, day, ROUTING_MODE, False))
+            self.bot.add_view(DayPost(self, day, ROUTING_MODE, False))
             for message_id in reference_ids(self.svs_conn, day):
-                self.bot.add_view(DayPostView(self, day, ROUTING_MODE, False), message_id=message_id)
+                self.bot.add_view(DayPost(self, day, ROUTING_MODE, False), message_id=message_id)
         self.startup_refresh = asyncio.create_task(self.refresh_when_ready())
 
     async def cog_unload(self):
@@ -724,34 +608,33 @@ class MinisterPost(commands.Cog):
     def day_slots(self, guild_id: int) -> list[str]:
         return day_slots(self.svs_conn, guild_id)
 
-    def build_day_embed(self, guild_id: int, appointment_type: str, state: DayState | None = None) -> discord.Embed:
+    def slot_texts(self, guild_id: int, appointment_type: str, booked: dict, day: date | None) -> list[str]:
+        """The slot lines of each part of the day."""
+        style, letter = list_style(self.svs_conn, guild_id), read_style(self.svs_conn, guild_id)
+        off = minister_reminders.off_times(self.svs_conn, self.users_conn, guild_id, appointment_type)
+
+        def lines(letter: str | None, booked: dict) -> list[str]:
+            return [block_lines(block, booked, style, clock_for=lambda slot: slot_clock(slot, letter, day), off_slots=off)
+                    for block in slot_blocks(self.day_slots(guild_id))]
+        # A full day with long names may not fit: first the local times go, then the alliances.
+        no_alliances = {slot: (None, name) for slot, (_, name) in booked.items()}
+        for texts in (lines(letter, booked), lines(None, booked), lines(None, no_alliances)):
+            if sum(map(len, texts)) <= SLOTS_LIMIT:
+                break
+        return texts
+
+    def day_post(self, guild_id: int, appointment_type: str, state: DayState | None = None) -> DayPost:
         state = state or self.day_state(guild_id, appointment_type)
         slots = self.day_slots(guild_id)
         booked = self.booked_slots(guild_id, appointment_type)
         taken = sum(1 for slot in slots if slot in booked)
-        style = list_style(self.svs_conn, guild_id)
-        embed = discord.Embed(
-            title=self.day_title(guild_id, appointment_type, state.battle_saturday),
-            description=self.day_description(guild_id, appointment_type, state, taken, len(slots)),
-            color=theme.emColor1,
-        )
         day = day_date(self.svs_conn, guild_id, appointment_type, state.battle_saturday)
-        letter = read_style(self.svs_conn, guild_id)
-
-        def clock_for(slot: str) -> str:
-            return slot_clock(slot, letter, day)
-
-        off = minister_reminders.off_times(self.svs_conn, self.users_conn, guild_id, appointment_type)
-        for title, block in zip(BLOCK_TITLES, slot_blocks(slots)):
-            text = fit_slot_field(
-                block_lines(block, booked, style, clock_for=clock_for, off_slots=off), FIELD_LIMIT)
-            for name, value in pack_block_fields(title, text):
-                embed.add_field(name=name, value=value, inline=False)
-        return embed
-
-    def day_view(self, guild_id: int, appointment_type: str, state: DayState | None = None) -> DayPostView:
-        state = state or self.day_state(guild_id, appointment_type)
-        return DayPostView(self, appointment_type, state.mode, state.closed)
+        blocks = [ui_v2.text(f"## {self.day_title(guild_id, appointment_type, state.battle_saturday)}"),
+                  ui_v2.text(self.day_description(guild_id, appointment_type, state, taken, len(slots))),
+                  ui_v2.separator()]
+        blocks += [ui_v2.text(f"**{title}**\n{text}") for title, text in
+                   zip(BLOCK_TITLES, self.slot_texts(guild_id, appointment_type, booked, day)) if text]
+        return DayPost(self, appointment_type, state.mode, state.closed, blocks)
 
     async def find_channel(self, channel_id: int):
         channel = self.bot.get_channel(channel_id)
@@ -772,17 +655,16 @@ class MinisterPost(commands.Cog):
         return channel
 
     async def publish_day_post(self, guild_id: int, appointment_type: str, channel) -> None:
-        state = self.day_state(guild_id, appointment_type)
-        embed, view = self.build_day_embed(guild_id, appointment_type, state), self.day_view(guild_id, appointment_type, state)
+        layout = self.day_post(guild_id, appointment_type)
         message_id = self.reference(guild_id, appointment_type)
         if message_id is not None:
             try:
                 await channel.get_partial_message(message_id).edit(
-                    content=None, embed=embed, view=view, allowed_mentions=QUIET_MENTIONS)
+                    content=None, embed=None, view=layout, allowed_mentions=ui_v2.NO_PINGS)
                 return
             except discord.NotFound:
                 logger.info(f"Minister post: the {appointment_type} post was deleted, posting it again")
-        message = await channel.send(embed=embed, view=view, allowed_mentions=QUIET_MENTIONS)
+        message = await ui_v2.send(channel, layout)
         self.store_reference(guild_id, appointment_type, message.id)
 
     async def refresh_day_post(self, guild_id: int, appointment_type: str) -> bool:
@@ -851,7 +733,7 @@ class MinisterPost(commands.Cog):
             if tag is None:
                 async def again(retry):
                     await self.ask_tag(retry, fid, back, tag_text.strip()[:12])
-                await reply_privately(inter, "Alliance tag", TAG_INVALID, RetryView("Try again", again))
+                await reply_privately(inter, "Alliance tag", TAG_INVALID, retry_row("Try again", again))
                 return
             days = set_player_tag(self.svs_conn, guild_id, fid, tag)
             await back(inter, TAG_SAVED.format(tag=tag))
@@ -863,7 +745,8 @@ class MinisterPost(commands.Cog):
         return None if time is None else f"{REGISTERED.format(day=appointment_type, time=time)}. {MOVE_HINT}"
 
     async def show_pick_time(self, interaction: discord.Interaction, appointment_type: str, fid: int,
-                             notice: str | None = None, with_back: bool = False, state: DayState | None = None):
+                             notice: str | None = None, with_back: bool = False, state: DayState | None = None,
+                             time: str | None = None):
         guild_id = interaction.guild.id
         state = state or self.day_state(guild_id, appointment_type)
         if not self.can_change(guild_id, appointment_type, state=state):
@@ -878,18 +761,49 @@ class MinisterPost(commands.Cog):
             await reply_privately(interaction, title, no_free if notice is None else f"{notice}\n\n{no_free}")
             return
         usual = usual_slot(self.svs_conn, guild_id, fid, appointment_type)
-        time = usual if usual in free else None
-        view = PickTimeView(self, appointment_type, fid, free, usual, block_of(time) if time else None, time,
-                            with_back)
+        if time not in free:
+            time = usual if usual in free else None
         text = PICK_TIME_TEXT if notice is None else f"{notice}\n\n{PICK_TIME_TEXT}"
-        await reply_privately(interaction, title, text, view)
+
+        async def reopen(inter, time=time, notice=None):
+            await self.show_pick_time(inter, appointment_type, fid, notice=notice, with_back=with_back, time=time)
+
+        async def time_picked(inter, picked):
+            await reopen(inter, picked)
+
+        async def tag_saved(inter, tag_notice):
+            await reopen(inter, notice=tag_notice)
+
+        async def book_clicked(inter):
+            await self.take_slot(inter, appointment_type, fid, time)
+
+        async def back_clicked(inter):
+            await self.show_slot_of(inter, appointment_type, fid)
+        buttons = [ui_v2.button(f"Book {time}" if time else "Book", book_clicked, emoji=theme.verifiedIcon,
+                                style=discord.ButtonStyle.success, disabled=time is None),
+                   tag_button(self, fid, tag_saved)]
+        if with_back:
+            buttons.insert(0, ui_v2.button("Back", back_clicked, emoji=theme.backIcon))
+        await reply_privately(interaction, title, text, *time_rows(free, time, time_picked, usual), ui_v2.row(*buttons))
 
     async def show_booking(self, interaction: discord.Interaction, appointment_type: str, fid: int, time: str,
                            editable: bool, notice: str | None = None):
-        view = MySlotView(self, appointment_type, fid) if editable else None
+        async def change_clicked(inter):
+            await self.show_pick_time(inter, appointment_type, fid, with_back=True)
+
+        async def cancel_clicked(inter):
+            await self.cancel_booking(inter, appointment_type, fid)
+
+        async def tag_saved(inter, tag_notice):
+            await self.show_slot_of(inter, appointment_type, fid, tag_notice)
+        rows = [ui_v2.row(
+            ui_v2.button("Change Time", change_clicked, emoji=theme.timeIcon, style=discord.ButtonStyle.primary),
+            tag_button(self, fid, tag_saved),
+            ui_v2.button("Cancel My Slot", cancel_clicked, emoji=theme.trashIcon,
+                         style=discord.ButtonStyle.danger))] if editable else []
         text = REGISTERED.format(day=appointment_type, time=time)
         await reply_privately(interaction, self.day_title(interaction.guild.id, appointment_type, None),
-                              text if notice is None else f"{notice}\n\n{text}", view)
+                              text if notice is None else f"{notice}\n\n{text}", *rows)
 
     async def take_slot(self, interaction: discord.Interaction, appointment_type: str, fid: int, time: str):
         guild_id = interaction.guild.id
@@ -985,8 +899,8 @@ class MinisterPost(commands.Cog):
         async def reopen(inter):
             await self.open_apply_form(inter, appointment_type, fid, window, answers)
         text = notice or APPLY_CONTINUE.format(day=appointment_type)
-        view = RetryView("Try again" if notice else "Continue", reopen)
-        await reply_privately(interaction, self.day_title(interaction.guild.id, appointment_type, None), text, view)
+        await reply_privately(interaction, self.day_title(interaction.guild.id, appointment_type, None), text,
+                              retry_row("Try again" if notice else "Continue", reopen))
 
     def application_text(self, guild_id: int, appointment_type: str, fid: int) -> str:
         application = get_application(self.svs_conn, guild_id, fid, appointment_type)
@@ -1005,9 +919,22 @@ class MinisterPost(commands.Cog):
     async def show_application(self, interaction: discord.Interaction, appointment_type: str, fid: int,
                                editable: bool, notice: str | None = None):
         text = self.application_text(interaction.guild.id, appointment_type, fid)
-        view = ApplicationView(self, appointment_type, fid) if editable else None
+
+        async def edit_clicked(inter):
+            await self.open_apply_form(inter, appointment_type, fid)
+
+        async def withdraw_clicked(inter):
+            await self.withdraw(inter, appointment_type, fid)
+
+        async def tag_saved(inter, tag_notice):
+            await self.show_application(inter, appointment_type, fid, editable=True, notice=tag_notice)
+        rows = [ui_v2.row(
+            ui_v2.button("Edit Application", edit_clicked, emoji=theme.editListIcon, style=discord.ButtonStyle.primary),
+            tag_button(self, fid, tag_saved),
+            ui_v2.button("Withdraw", withdraw_clicked, emoji=theme.trashIcon,
+                         style=discord.ButtonStyle.danger))] if editable else []
         await reply_privately(interaction, self.day_title(interaction.guild.id, appointment_type, None),
-                              text if notice is None else f"{notice}\n\n{text}", view)
+                              text if notice is None else f"{notice}\n\n{text}", *rows)
 
     async def submit_application(self, interaction: discord.Interaction, appointment_type: str, fid: int,
                                  window_from: int, window_until: int, answers: dict[str, str]):
@@ -1100,16 +1027,9 @@ class MinisterPost(commands.Cog):
             guild_id, appointment_type, fid, before)
         await self.send_log(guild_id, title.format(day=appointment_type), text, user, verb, color, fid)
 
-    async def send_log(self, guild_id: int, title: str, description: str, user, verb: str, color: str,
-                       fid: int | None = None):
-        embed = discord.Embed(title=title, description=description, color=getattr(theme, color))
-        if fid is not None:
-            embed.set_thumbnail(url=await log_avatar_url(fid))
-        await self.post_log(guild_id, embed, user, verb)
-
-    async def post_log(self, guild_id: int, embed: discord.Embed, user=None, verb: str | None = None):
-        if user is not None:
-            set_actor(embed, user, verb)
+    async def send_log(self, guild_id: int, title: str, text: str, user=None, verb: str | None = None,
+                       color: str = "emColor1", fid: int | None = None):
+        """Posts a change in the minister log channel, with who made it and the player's picture."""
         channel_id = self.reference(guild_id, LOG_CONTEXT)
         if channel_id is None:
             return
@@ -1117,15 +1037,13 @@ class MinisterPost(commands.Cog):
         if channel is None:
             logger.warning(f"Minister post: the minister log channel {channel_id} can't be found, nothing was logged")
             return
+        body = f"## {title}\n{text}" + (f"\n-# {verb} {escape_markdown(user.display_name)}" if user else "")
+        avatar = await log_avatar_url(fid) if fid is not None else None
+        block = discord.ui.Section(body, accessory=discord.ui.Thumbnail(avatar)) if avatar else ui_v2.text(body)
         try:
-            await channel.send(embed=embed)
+            await ui_v2.send(channel, ui_v2.page(block, color=getattr(theme, color)))
         except discord.HTTPException as e:
             logger.warning(f"Minister post: could not post to the minister log channel: {e}")
-
-
-def set_actor(embed: discord.Embed, user, verb: str) -> None:
-    avatar = getattr(user, "display_avatar", None) or getattr(user, "avatar", None)
-    embed.set_author(name=f"{verb} {user.display_name}", icon_url=getattr(avatar, "url", None))
 
 
 async def setup(bot):

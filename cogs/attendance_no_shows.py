@@ -1,14 +1,17 @@
 """No-Shows: alliance-wide registered-no-show ranking for Foundry / Canyon Clash."""
 import asyncio
+import csv
+import io
 import sqlite3
 from datetime import date, timedelta
 
 import discord
 
+from . import ui_v2
 from .alliance_discipline import DisciplineLogView, active_counts
 from .attendance_ocr_parsers import MANUAL_EVENT_KEYS
 from .bear_track import _isolate_rtl, _ltr_line
-from .pimp_my_bot import theme, check_interaction_user, safe_edit_message, menu_timeout
+from .pimp_my_bot import theme, menu_timeout, count_text
 
 _ATT_DB = "db/attendance.sqlite"
 _USERS_DB = "db/users.sqlite"
@@ -17,11 +20,15 @@ _USERS_DB = "db/users.sqlite"
 NO_SHOW_EVENT_TYPES = ["foundry_battle", "canyon_clash"]
 _EVENT_LABEL_BY_KEY = {"foundry_battle": "Foundry", "canyon_clash": "Canyon Clash"}
 
-# Cycle states for the list view's event/window filter buttons.
+# What the list's event and period dropdowns offer.
 _EVENT_STATES = [tuple(NO_SHOW_EVENT_TYPES)] + [(e,) for e in NO_SHOW_EVENT_TYPES]
-_EVENT_LABELS = ["Both"] + [_EVENT_LABEL_BY_KEY[e] for e in NO_SHOW_EVENT_TYPES]
+_EVENT_LABELS = ["All events"] + [_EVENT_LABEL_BY_KEY[e] for e in NO_SHOW_EVENT_TYPES]
 _WINDOW_STATES = [90, 30, None]
-_WINDOW_LABELS = {90: "90d", 30: "30d", None: "All"}
+_WINDOW_LABELS = {90: "Last 90 days", 30: "Last 30 days", None: "All time"}
+
+
+def _window_start(days: int | None) -> str | None:
+    return None if days is None else (date.today() - timedelta(days=days)).isoformat()
 
 
 def _format_rank_line(rank, r):
@@ -29,8 +36,8 @@ def _format_rank_line(rank, r):
     name = _isolate_rtl(r.get("display_name") or r["name"])
     marker = " · former" if r.get("left_alliance") else ""
     return _ltr_line(
-        f"**{rank}.** {name}{marker} (`{r['fid']}`) - {r['no_shows']} no-shows | "
-        f"{r['attended']} attended | {r['excused']} excused ({int(r['rate'] * 100)}%)"
+        f"**{rank}.** {name}{marker} `{r['fid']}` · **{count_text(r['no_shows'], 'no-show')}** "
+        f"({int(r['rate'] * 100)}%) · {r['attended']} attended · {r['excused']} excused"
     )
 
 
@@ -165,16 +172,15 @@ def _load_rows(alliance_id, event_types, since_date, min_events):
 
 # ── list view ────────────────────────────────────────────────────────────
 
-class NoShowsView(discord.ui.View):
-    """Alliance-wide ranked no-show list with event/window filters, paging,
-    CSV export, and a per-player select into the excuse drill-down."""
+class NoShowsView(ui_v2.MenuLayout):
+    """The alliance's no-shows, most first. Pick a player to excuse one."""
 
     PAGE_SIZE = 15
 
     def __init__(self, cog, user_id, alliance_id, alliance_name):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
-        self.user_id = user_id
+        self.original_user_id = user_id
         self.alliance_id = alliance_id
         self.alliance_name = alliance_name
         self._event_idx = 0
@@ -182,11 +188,6 @@ class NoShowsView(discord.ui.View):
         self.min_events = 3
         self.page = 0
         self.rows = []
-        self.message = None
-        self._build_components()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await check_interaction_user(interaction, self.user_id)
 
     @property
     def event_types(self):
@@ -196,153 +197,74 @@ class NoShowsView(discord.ui.View):
     def window_days(self):
         return _WINDOW_STATES[self._window_idx]
 
-    def _total_pages(self) -> int:
-        return max(1, (len(self.rows) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
-
-    async def _load(self):
-        since = None if self.window_days is None else (date.today() - timedelta(days=self.window_days)).isoformat()
+    async def reload(self, interaction: discord.Interaction):
         self.rows = await asyncio.to_thread(
-            _load_rows, self.alliance_id, self.event_types, since, self.min_events)
-        self.page = min(self.page, self._total_pages() - 1)
-        self._build_components()
+            _load_rows, self.alliance_id, self.event_types, _window_start(self.window_days), self.min_events)
+        await self._go(interaction, self.page)
 
-    def build_embed(self) -> discord.Embed:
-        total_pages = self._total_pages()
-        start = self.page * self.PAGE_SIZE
-        page_rows = self.rows[start:start + self.PAGE_SIZE]
+    async def _go(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        self._build()
+        await self.display(interaction)
 
-        lines = [f"{theme.upperDivider}"]
-        if not page_rows:
-            lines.append(f"{theme.warnIcon} No no-shows recorded for these filters.")
-        else:
-            for i, r in enumerate(page_rows, start=start + 1):
-                lines.append(_format_rank_line(i, r))
-        lines.append(f"{theme.lowerDivider}")
+    def _build(self):
+        pages = max(1, -(-len(self.rows) // self.PAGE_SIZE))
+        self.page = min(self.page, pages - 1)
+        first = self.page * self.PAGE_SIZE
+        shown = self.rows[first:first + self.PAGE_SIZE]
+        events = [discord.SelectOption(label=name, value=str(n),
+                                       default=n == self._event_idx) for n, name in enumerate(_EVENT_LABELS)]
+        windows = [discord.SelectOption(label=_WINDOW_LABELS[days], value=str(n), default=n == self._window_idx)
+                   for n, days in enumerate(_WINDOW_STATES)]
+        players = [discord.SelectOption(
+            label=r["display_name"][:100], value=str(r["fid"]),
+            description=f"{count_text(r['no_shows'], 'no-show')} · {r['attended']} attended · ID {r['fid']}")
+            for r in shown]
+        lines = [_format_rank_line(n, r) for n, r in enumerate(shown, first + 1)]
+        self.show(
+            ui_v2.header(theme.deniedIcon, f"No-Shows · {self.alliance_name}"),
+            ui_v2.note(f"Most no-shows first, for players with {self.min_events} or more events."),
+            ui_v2.select("Pick an event", events, self._on_event),
+            ui_v2.select("Pick a period", windows, self._on_window),
+            ui_v2.separator(),
+            ui_v2.listing(lines, "more", 3000) if lines else ui_v2.text(f"{theme.verifiedIcon} No no-shows here."),
+            *ui_v2.pager(self.page, pages, lambda i: self._go(i, self.page - 1), lambda i: self._go(i, self.page + 1)),
+            *([ui_v2.select("Pick a player to review", players, self._on_player)] if players else []),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
+                      ui_v2.button("Export CSV", self._export_csv, emoji=theme.exportIcon, disabled=not self.rows)))
 
-        event_label = _EVENT_LABELS[self._event_idx]
-        window_label = _WINDOW_LABELS[self.window_days]
-        embed = discord.Embed(
-            title=f"{theme.deniedIcon} No-Shows - {self.alliance_name}",
-            description="\n".join(lines),
-            color=theme.emColor1,
-        )
-        embed.set_footer(
-            text=f"Event: {event_label} · Window: {window_label} · Min {self.min_events}+ events · "
-                 f"Page {self.page + 1}/{total_pages} · {len(self.rows)} player(s)"
-        )
-        return embed
+    async def _on_event(self, interaction: discord.Interaction):
+        self._event_idx, self.page = int(interaction.data["values"][0]), 0
+        await self.reload(interaction)
 
-    def _build_components(self):
-        self.clear_items()
-        total_pages = self._total_pages()
-        start = self.page * self.PAGE_SIZE
-        page_rows = self.rows[start:start + self.PAGE_SIZE]
+    async def _on_window(self, interaction: discord.Interaction):
+        self._window_idx, self.page = int(interaction.data["values"][0]), 0
+        await self.reload(interaction)
 
-        event_label = _EVENT_LABELS[self._event_idx]
-        event_icons = {"Both": theme.listIcon}
-        for _name, _icon in zip(_EVENT_LABELS[1:], (theme.foundryIcon, theme.canyonClashIcon)):
-            event_icons[_name] = _icon
-        event_icon = event_icons.get(event_label, theme.listIcon)
-        event_btn = discord.ui.Button(label=f"Event: {event_label}", emoji=event_icon,
-                                      style=discord.ButtonStyle.secondary, row=0)
-        event_btn.callback = self._on_event_toggle
-        self.add_item(event_btn)
-
-        window_label = _WINDOW_LABELS[self.window_days]
-        window_btn = discord.ui.Button(label=f"Window: {window_label}", emoji=theme.calendarIcon,
-                                       style=discord.ButtonStyle.secondary, row=0)
-        window_btn.callback = self._on_window_toggle
-        self.add_item(window_btn)
-
-        export_btn = discord.ui.Button(label="Export CSV", emoji=theme.exportIcon,
-                                       style=discord.ButtonStyle.secondary, row=0)
-        export_btn.callback = self._export_csv
-        self.add_item(export_btn)
-
-        prev_btn = discord.ui.Button(emoji=theme.prevIcon, style=discord.ButtonStyle.secondary,
-                                     row=1, disabled=self.page == 0)
-        prev_btn.callback = self._on_prev
-        self.add_item(prev_btn)
-        page_btn = discord.ui.Button(label=f"{self.page + 1}/{total_pages}",
-                                     style=discord.ButtonStyle.secondary, row=1, disabled=True)
-        self.add_item(page_btn)
-        next_btn = discord.ui.Button(emoji=theme.nextIcon, style=discord.ButtonStyle.secondary,
-                                     row=1, disabled=self.page >= total_pages - 1)
-        next_btn.callback = self._on_next
-        self.add_item(next_btn)
-
-        if page_rows:
-            options = []
-            for r in page_rows:
-                name = r.get("display_name") or r["name"]
-                options.append(discord.SelectOption(
-                    label=name[:100], value=str(r["fid"]),
-                    description=f"{r['no_shows']} no-shows - {r['attended']} attended - ID {r['fid']}"[:100],
-                ))
-            select = discord.ui.Select(placeholder="Select a player to review...", options=options, row=2)
-            select.callback = self._on_select_player
-            self.add_item(select)
-
-        back_btn = discord.ui.Button(label="Back", emoji=theme.backIcon,
-                                     style=discord.ButtonStyle.secondary, row=3)
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
-
-    async def _on_event_toggle(self, interaction: discord.Interaction):
-        self._event_idx = (self._event_idx + 1) % len(_EVENT_STATES)
-        self.page = 0
-        await self._load()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
-
-    async def _on_window_toggle(self, interaction: discord.Interaction):
-        self._window_idx = (self._window_idx + 1) % len(_WINDOW_STATES)
-        self.page = 0
-        await self._load()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
-
-    async def _on_prev(self, interaction: discord.Interaction):
-        self.page = max(0, self.page - 1)
-        self._build_components()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
-
-    async def _on_next(self, interaction: discord.Interaction):
-        self.page = min(self._total_pages() - 1, self.page + 1)
-        self._build_components()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
-
-    async def _on_select_player(self, interaction: discord.Interaction):
+    async def _on_player(self, interaction: discord.Interaction):
         fid = int(interaction.data["values"][0])
-        row = next((r for r in self.rows if r["fid"] == fid), None)
-        name = (row.get("display_name") or row["name"]) if row else f"ID {fid}"
-        view = PlayerExcuseView(self.cog, self.user_id, self.alliance_id, fid, name,
-                                self.event_types, self.window_days, self)
-        await view._load()
-        await safe_edit_message(interaction, embed=view.build_embed(), view=view)
-        view.message = await interaction.original_response()
+        name = next(r["display_name"] for r in self.rows if r["fid"] == fid)
+        await PlayerExcuseView(self, fid, name).refresh(interaction)
 
-    async def _on_back(self, interaction: discord.Interaction):
+    async def _back(self, interaction: discord.Interaction):
         await self.cog.show_attendance_hub(interaction, self.alliance_id)
-        self.stop()
 
     async def _export_csv(self, interaction: discord.Interaction):
-        import csv
-        import io
         await interaction.response.defer(ephemeral=True)
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["FID", "Name", "No-Shows", "Attended", "Excused", "Tracked", "No-Show Rate %"])
         for r in self.rows:
-            w.writerow([r["fid"], r.get("display_name") or r["name"], r["no_shows"], r["attended"],
+            w.writerow([r["fid"], r["display_name"], r["no_shows"], r["attended"],
                         r["excused"], r["tracked"], round(r["rate"] * 100)])
-        data_bytes = io.BytesIO(buf.getvalue().encode("utf-8"))
-        file = discord.File(data_bytes, filename=f"no_shows_{self.alliance_id}.csv")
+        file = discord.File(io.BytesIO(buf.getvalue().encode("utf-8")), filename=f"no_shows_{self.alliance_id}.csv")
         try:
             await interaction.user.send(file=file)
-            await interaction.followup.send(
-                f"{theme.verifiedIcon} No-Shows CSV sent to your DMs.", ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.verifiedIcon} The file is in your DMs.")
         except discord.Forbidden:
-            await interaction.followup.send(
-                f"{theme.deniedIcon} I couldn't DM you - enable DMs from server members.", ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Your DMs are closed. Allow DMs from this server "
+                                          "and try again.")
 
 
 # ── excuse drill-down ──────────────────────────────────────────────────────
@@ -355,7 +277,7 @@ def _incident_label(incident: dict, separator: str = " ") -> str:
 def _incident_status(incident: dict) -> str:
     if not incident["excused"]:
         return "Counted as a no-show"
-    return f"Excused - {incident['reason']}" if incident["reason"] else "Excused"
+    return f"Excused: {incident['reason']}" if incident["reason"] else "Excused"
 
 
 class ExcuseReasonModal(discord.ui.Modal, title="Excuse No-Show"):
@@ -364,135 +286,80 @@ class ExcuseReasonModal(discord.ui.Modal, title="Excuse No-Show"):
         self.parent_view = parent_view
         self.session_id = session_id
         self.reason = discord.ui.TextInput(
-            label="Reason (optional)", required=False, max_length=200,
-            placeholder="e.g. told us in advance, real-life emergency")
+            label="Reason (optional)", required=False, max_length=200, placeholder="Told us in advance")
         self.add_item(self.reason)
 
     async def on_submit(self, interaction: discord.Interaction):
-        await asyncio.to_thread(
-            set_excused, self.session_id, self.parent_view.fid, True,
-            (self.reason.value or "").strip() or None)
-        self.parent_view.changed = True
+        await asyncio.to_thread(set_excused, self.session_id, self.parent_view.fid, True,
+                                self.reason.value.strip() or None)
         await self.parent_view.refresh(interaction)
 
 
-class PlayerExcuseView(discord.ui.View):
-    """One player's absences for a set of filters; pick one to excuse or count it again.
-    Back reloads the parent list so its counts reflect any changes."""
+class PlayerExcuseView(ui_v2.MenuLayout):
+    """One player's absences. Pick a date to excuse it or count it again."""
 
     PAGE_SIZE = 20
 
-    def __init__(self, cog, user_id, alliance_id, fid, name, event_types, window_days, parent_view):
+    def __init__(self, parent_view: NoShowsView, fid: int, name: str):
         super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.user_id = user_id
-        self.alliance_id = alliance_id
+        self.parent_view = parent_view
+        self.original_user_id = parent_view.original_user_id
+        self.alliance_id = parent_view.alliance_id
         self.fid = fid
         self.name = name
-        self.event_types = event_types
-        self.window_days = window_days
-        self.parent_view = parent_view
-        self.changed = False
         self.incidents = []
         self.discipline_notes = 0
         self.picked = None
         self.page = 0
-        self.message = None
-        self._build_components()
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await check_interaction_user(interaction, self.user_id)
-
-    def _total_pages(self) -> int:
-        return max(1, (len(self.incidents) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
-
-    async def _load(self):
-        since = None if self.window_days is None else (date.today() - timedelta(days=self.window_days)).isoformat()
+    async def refresh(self, interaction: discord.Interaction):
         self.incidents = await asyncio.to_thread(
-            player_no_show_incidents, self.alliance_id, self.fid, self.event_types, since)
+            player_no_show_incidents, self.alliance_id, self.fid, self.parent_view.event_types,
+            _window_start(self.parent_view.window_days))
         counts = await asyncio.to_thread(active_counts, self.alliance_id, [self.fid])
         self.discipline_notes = counts.get(self.fid, 0)
-        self.page = min(self.page, self._total_pages() - 1)
-        self._build_components()
+        await self._go(interaction, self.page)
 
-    def _page_items(self) -> list[dict]:
-        start = self.page * self.PAGE_SIZE
-        return self.incidents[start:start + self.PAGE_SIZE]
+    async def _go(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        self._build()
+        await self.display(interaction)
 
     def _picked_incident(self) -> dict | None:
-        return next((inc for inc in self._page_items() if str(inc["session_id"]) == self.picked), None)
+        return next((inc for inc in self.incidents if str(inc["session_id"]) == self.picked), None)
 
-    def build_embed(self) -> discord.Embed:
-        lines = [
-            "**Actions**",
-            theme.upperDivider,
-            f"{theme.verifiedIcon} **Excuse** / {theme.deniedIcon} **Un-excuse**",
-            "└ Excuse the picked date, or count it again",
-            f"{theme.warnIcon} **Discipline**",
-            "└ Log a warning or kick for this player",
-            theme.middleDivider,
-        ]
-        page_items = self._page_items()
-        if not page_items:
-            lines.append(f"{theme.warnIcon} No absences recorded for this player under the current filters.")
-        for inc in page_items:
-            icon = theme.verifiedIcon if inc["excused"] else theme.deniedIcon
-            reason_suffix = f" - _{inc['reason']}_" if inc["excused"] and inc["reason"] else ""
-            lines.append(f"{icon} {_incident_label(inc, ' - ')}{reason_suffix}")
-        lines.append(theme.lowerDivider)
+    def _build(self):
+        pages = max(1, -(-len(self.incidents) // self.PAGE_SIZE))
+        self.page = min(self.page, pages - 1)
+        shown = self.incidents[self.page * self.PAGE_SIZE:(self.page + 1) * self.PAGE_SIZE]
 
-        embed = discord.Embed(
-            title=f"{theme.deniedIcon} No-Shows - {_isolate_rtl(self.name)}",
-            description="\n".join(lines),
-            color=theme.emColor1,
-        )
-        embed.set_footer(text=f"ID {self.fid} · Page {self.page + 1}/{self._total_pages()}")
-        return embed
+        def icon(incident):
+            return theme.verifiedIcon if incident["excused"] else theme.deniedIcon
 
-    def _build_components(self):
-        self.clear_items()
-        page_items = self._page_items()
-        if page_items:
-            options = [discord.SelectOption(
-                label=_incident_label(inc)[:100], value=str(inc["session_id"]),
-                description=_incident_status(inc)[:100],
-                emoji=theme.verifiedIcon if inc["excused"] else theme.deniedIcon,
-                default=str(inc["session_id"]) == self.picked) for inc in page_items]
-            picker = discord.ui.Select(placeholder="Pick a no-show date...", options=options, row=0)
-            picker.callback = self._on_pick
-            self.add_item(picker)
-
+        lines = [f"{icon(inc)} {_incident_label(inc, ' · ')}"
+                 + (f" · _{inc['reason']}_" if inc["excused"] and inc["reason"] else "") for inc in shown]
+        options = [discord.SelectOption(
+            label=_incident_label(inc)[:100], value=str(inc["session_id"]), description=_incident_status(inc)[:100],
+            emoji=icon(inc), default=str(inc["session_id"]) == self.picked) for inc in shown]
         picked = self._picked_incident()
-        if picked and picked["excused"]:
-            excuse_btn = discord.ui.Button(label="Un-excuse", emoji=theme.deniedIcon,
-                                           style=discord.ButtonStyle.secondary, row=1)
-        else:
-            excuse_btn = discord.ui.Button(label="Excuse", emoji=theme.verifiedIcon,
-                                           style=discord.ButtonStyle.success, row=1, disabled=picked is None)
-        excuse_btn.callback = self._on_excuse
-        self.add_item(excuse_btn)
-
-        discipline_label = f"Discipline ({self.discipline_notes})" if self.discipline_notes else "Discipline"
-        discipline_btn = discord.ui.Button(label=discipline_label, emoji=theme.warnIcon,
-                                           style=discord.ButtonStyle.primary, row=1)
-        discipline_btn.callback = self._on_discipline
-        self.add_item(discipline_btn)
-
-        total_pages = self._total_pages()
-        if total_pages > 1:
-            prev_btn = discord.ui.Button(emoji=theme.prevIcon, style=discord.ButtonStyle.secondary,
-                                         row=1, disabled=self.page == 0)
-            prev_btn.callback = self._on_prev
-            self.add_item(prev_btn)
-            next_btn = discord.ui.Button(emoji=theme.nextIcon, style=discord.ButtonStyle.secondary,
-                                         row=1, disabled=self.page >= total_pages - 1)
-            next_btn.callback = self._on_next
-            self.add_item(next_btn)
-
-        back_btn = discord.ui.Button(label="Back", emoji=theme.backIcon,
-                                     style=discord.ButtonStyle.secondary, row=1)
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
+        excused = bool(picked and picked["excused"])
+        blocks = [
+            ui_v2.header(theme.deniedIcon, f"No-Shows · {_isolate_rtl(self.name)}"),
+            ui_v2.note(f"ID {self.fid} · {theme.deniedIcon} counted · {theme.verifiedIcon} excused"),
+            ui_v2.separator(),
+            ui_v2.listing(lines) if lines else ui_v2.text("No absences for this event and period."),
+            *ui_v2.pager(self.page, pages, lambda i: self._go(i, self.page - 1), lambda i: self._go(i, self.page + 1)),
+        ]
+        if options:
+            blocks += [ui_v2.select("Pick a date", options, self._on_pick),
+                       ui_v2.row(ui_v2.button("Count Again" if excused else "Excuse", self._on_excuse,
+                                              emoji=theme.deniedIcon if excused else theme.verifiedIcon,
+                                              style=discord.ButtonStyle.success, disabled=picked is None))]
+        notes = count_text(self.discipline_notes, "active note") if self.discipline_notes else "No active notes"
+        self.show(*blocks, ui_v2.separator(),
+                  ui_v2.open_row(theme.warnIcon, "Discipline", f"{notes}. Log a warning or kick.", self._on_discipline),
+                  ui_v2.separator(),
+                  ui_v2.row(ui_v2.button("Back", self._on_back, emoji=theme.backIcon)))
 
     def _discipline_prefill(self) -> dict:
         latest = next((inc for inc in self.incidents if not inc["excused"]), None)
@@ -501,44 +368,21 @@ class PlayerExcuseView(discord.ui.View):
         return {"reason": "No Show", "event": _incident_label(latest)}
 
     async def _on_discipline(self, interaction: discord.Interaction):
-        view = DisciplineLogView(self.user_id, self.alliance_id, self.fid, self.name,
+        view = DisciplineLogView(self.original_user_id, self.alliance_id, self.fid, self.name,
                                  on_back=self.refresh, prefill=self._discipline_prefill())
-        await view.show(interaction)
+        await view.open(interaction)
 
     async def _on_pick(self, interaction: discord.Interaction):
         self.picked = interaction.data["values"][0]
-        self._build_components()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
+        await self._go(interaction, self.page)
 
     async def _on_excuse(self, interaction: discord.Interaction):
         picked = self._picked_incident()
-        if picked is None:
-            await interaction.response.defer()
-        elif picked["excused"]:
+        if picked["excused"]:
             await asyncio.to_thread(set_excused, picked["session_id"], self.fid, False)
-            self.changed = True
             await self.refresh(interaction)
         else:
             await interaction.response.send_modal(ExcuseReasonModal(self, picked["session_id"]))
 
-    async def refresh(self, interaction: discord.Interaction):
-        await self._load()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
-
-    async def _on_prev(self, interaction: discord.Interaction):
-        self.page = max(0, self.page - 1)
-        self._build_components()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
-
-    async def _on_next(self, interaction: discord.Interaction):
-        self.page = min(self._total_pages() - 1, self.page + 1)
-        self._build_components()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
-
     async def _on_back(self, interaction: discord.Interaction):
-        if self.changed:
-            await self.parent_view._load()
-        else:
-            self.parent_view._build_components()
-        await safe_edit_message(interaction, embed=self.parent_view.build_embed(), view=self.parent_view)
-        self.stop()
+        await self.parent_view.reload(interaction)

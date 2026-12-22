@@ -1,9 +1,9 @@
-import asyncio
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
+from v2_text import pick, v2_button, v2_select, v2_text
 from cogs.minister_signup import (
     scope_minister_tables,
     FIELD_PRESETS,
@@ -83,7 +83,8 @@ def test_preset_hints():
 
 
 from cogs.minister_leaders import (  # noqa: E402
-    FieldsView,
+    CUSTOM_FIELD,
+    FieldsPage,
     add_field,
     clean_label,
     remove_field,
@@ -132,19 +133,45 @@ def test_clean_label_rules():
         clean_label("x" * 46)
 
 
-def _view(conn):
-    async def build():
-        return FieldsView(SimpleNamespace(svs_conn=conn), GUILD, DAY, back=None)
-    return asyncio.run(build())
+@pytest.fixture
+def cog(conn, monkeypatch):
+    """The leaders cog, for a user who may use it."""
+    async def check_leader(interaction):
+        return True
+    return SimpleNamespace(svs_conn=conn, check_leader=check_leader)
 
 
-def test_fields_embed_explains_buttons_and_marks_rank_by(conn):
-    view = _view(conn)
-    description = view.build_embed().description
-    assert "Research speedups" in description and "ranks players" in description
-    assert [b.label for b in view.children] == ["Add Preset", "Add Custom", "Remove", "Rank By", "Back"]
+def _page(cog):
+    return FieldsPage(cog, GUILD, DAY, back=None)
 
 
-def test_add_buttons_disabled_at_three_fields(conn):
+def _labels(conn):
+    return [(field["label"], field["rank_by"]) for field in get_fields(conn, GUILD, DAY)]
+
+
+def test_fields_page_marks_the_ranking_field(cog):
+    text = v2_text(_page(cog))
+    assert "Research speedups" in text and "ranks players" in text
+
+
+def test_a_preset_and_an_own_field_are_added(cog, conn):
+    preset = pick(_page(cog), "Add a field", "Fire Crystals")
+    assert "Fire Crystals" in preset.text
+    form = preset.pick("Add a field", CUSTOM_FIELD)
+    assert "already" in form.submit("fire crystals", "").told[0]
+    assert "Gems" in form.submit(" Gems ", "count").text
+    assert _labels(conn) == [("Research speedups", 1), ("Fire Crystals", 0), ("Gems", 0)]
+
+
+def test_a_picked_field_can_rank_players_or_be_removed(cog, conn):
+    set_fields(conn, GUILD, DAY, [_field("A", 1), _field("B")])
+    assert v2_button(_page(cog), "Remove").disabled
+    ranked = pick(_page(cog), "Pick a field to change", "B").press("Rank Players by It")
+    assert _labels(conn) == [("A", 0), ("B", 1)]
+    ranked.pick("Pick a field to change", "A").press("Remove")
+    assert _labels(conn) == [("B", 1)]
+
+
+def test_nothing_can_be_added_at_three_fields(cog, conn):
     set_fields(conn, GUILD, DAY, [_field(f"F{i}", 1 if i == 0 else 0) for i in range(3)])
-    assert [b.disabled for b in _view(conn).children[:2]] == [True, True]
+    assert v2_select(_page(cog), "All 3 fields are used").disabled

@@ -19,7 +19,8 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, date, timedelta, timezone
 from cogs.attendance import MATPLOTLIB_AVAILABLE
-from .pimp_my_bot import theme, safe_edit_message, check_interaction_user, menu_timeout, confirm_timeout
+from . import ui_v2
+from .pimp_my_bot import theme, check_interaction_user, count_text, menu_timeout, confirm_timeout
 from .permission_handler import PermissionManager, can_edit_upload, editor_mode_label, next_editor_mode
 from .alliance_member_edit import (
     ALLIANCE_TAG_RE as _ALLIANCE_TAG_RE, is_placeholder_name, new_member_name_input,
@@ -603,6 +604,12 @@ OCR_LANGUAGES = [
 ]
 OCR_LANG_CODES = {code for code, _label in OCR_LANGUAGES}
 OCR_LANG_LABEL = dict(OCR_LANGUAGES)
+
+
+def _ocr_lang_short(code: str) -> str:
+    """The language's name without the explanation, e.g. 'Latin' or 'Cyrillic'."""
+    return OCR_LANG_LABEL.get(code, code).split("(")[0].strip().removesuffix(" only")
+
 
 # Useful fallback runs per image — skipped/rejected ones don't count.
 MAX_FALLBACK_ATTEMPTS = 4
@@ -2076,20 +2083,15 @@ class BearSession:
         if channel is None:
             return
         kept = sum(len(e.merged_rows) for e in self.events)
-        embed = discord.Embed(
-            title=f"{theme.searchIcon} Recovered your bear upload",
-            description=(
-                f"{theme.upperDivider}\n"
-                f"The bot restarted mid-upload. **{kept}** parsed row(s) kept across "
-                f"**{len(self.events)}** event(s).\n"
-                f"Click **Done Uploading** to review and submit, or re-upload any screenshots "
-                f"that weren't processed yet.\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1,
-        )
         self.session_view = BearSessionView(self)
-        self.progress_msg = await channel.send(embed=embed, view=self.session_view)
+        self.session_view.show_progress(
+            ui_v2.header(theme.searchIcon, "Recovered your bear upload"),
+            ui_v2.text(
+                f"The bot restarted during your upload. It kept **{count_text(kept, 'player')}** from "
+                f"**{count_text(len(self.events), 'hunt')}**.\n"
+                f"Upload any missing screenshots again, then click **Done Uploading**."),
+        )
+        self.progress_msg = await channel.send(view=self.session_view, allowed_mentions=ui_v2.NO_PINGS)
         self.restart_timer()
 
     def cluster(self, result: ImageResult) -> EventGroup:
@@ -2122,73 +2124,36 @@ class BearSession:
         if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
 
-    def build_progress_embed(self) -> discord.Embed:
-        title = f"{theme.searchIcon} Bear Hunt — collecting"
-
-        if self.processed_images == 0 and self.current_image_idx is None:
-            summary = f"{theme.processingIcon} Processing first screenshot…"
-        elif not self.events and self.current_image_idx is None:
-            summary = (
-                f"{theme.warnIcon} **{self.processed_images}** screenshot(s) processed, "
-                f"no readable data extracted yet."
-            )
-        elif len(self.events) <= 1:
-            event = self.events[0] if self.events else None
-            if event:
-                trap = f"Trap {event.trap_value}" if event.trap_value else "Trap unknown"
-                total = format_damage_for_embed(event.damage_int) if event.damage_int else "—"
-                n_players = len(event.merged_rows)
-                summary = (
-                    f"**{self.processed_images}** screenshot{'s' if self.processed_images != 1 else ''} "
-                    f"processed · **{n_players}** player{'s' if n_players != 1 else ''} found\n"
-                    f"{trap} · {total} total"
-                )
-            else:
-                summary = f"**{self.processed_images}** screenshots processed"
+    def progress_blocks(self) -> list:
+        """The upload's progress so far, for the session message."""
+        working = self.current_image_idx is not None
+        shots = f"**{count_text(self.processed_images, 'screenshot')}** read"
+        if self.processed_images == 0 and not working:
+            summary = f"{theme.processingIcon} Reading the first screenshot…"
+        elif not self.events:
+            summary = shots if working else f"{theme.warnIcon} {shots}, but no hunt data found yet."
+        elif len(self.events) == 1:
+            summary = f"{shots} · {self._event_text(self.events[0])}"
         else:
-            lines = [
-                f"**{self.processed_images}** screenshots → "
-                f"{theme.warnIcon} **{len(self.events)}** events detected:"
-            ]
-            for i, ev in enumerate(self.events, start=1):
-                trap = f"Trap {ev.trap_value}" if ev.trap_value else "Trap ?"
-                total = format_damage_for_embed(ev.damage_int) if ev.damage_int else "—"
-                lines.append(
-                    f"• Event {i}: {trap} · {len(ev.merged_rows)} players · {total}"
-                )
-            summary = "\n".join(lines)
+            summary = "\n".join([f"{shots}\n{theme.warnIcon} They show **{len(self.events)}** different hunts:",
+                                 *(f"{i}. {self._event_text(ev)}" for i, ev in enumerate(self.events, start=1))])
 
-        if self.current_image_idx is not None:
+        blocks = [ui_v2.header(theme.searchIcon, "Bear Hunt Upload"), ui_v2.text(summary)]
+        if working:
+            lang = _ocr_lang_short(self.current_lang) if self.current_lang else ""
+            step = "retrying names" if self.current_phase == 'fallback' else "reading"
             bar = self._progress_bar(self.current_image_idx, self.current_image_total or 1)
-            phase_label = "fallback OCR" if self.current_phase == 'fallback' else "running OCR"
-            lang_label = self._short_lang_label(self.current_lang)
-            lang_part = f" ({lang_label})" if lang_label else ""
-            status_line = (
-                f"\n\n{bar} **{self.current_image_idx}/{self.current_image_total}** · "
-                f"{theme.processingIcon} {phase_label}{lang_part}…"
-            )
-            footer_line = (
-                f"\n\n{theme.hourglassIcon} You can click **Done Uploading** anytime. "
-                f"It will wait for current screenshots to finish before opening the review."
-            )
+            blocks += [
+                ui_v2.text(f"{bar} **{self.current_image_idx}/{self.current_image_total}** · "
+                           f"{theme.processingIcon} {step}{f' ({lang})' if lang else ''}…"),
+                ui_v2.note("Click **Done Uploading** anytime. The review opens once these are read."),
+            ]
+            if onnx_lifecycle.LOW_MEM_MODE:
+                blocks.append(ui_v2.note("Please wait, this can take a while..."))
         else:
-            status_line = ""
-            footer_line = (
-                f"\n\n{theme.hourglassIcon} Waiting up to **{self.timeout_min} min** "
-                f"for more screenshots…"
-            )
-
-        description = (
-            f"{theme.upperDivider}\n"
-            f"{summary}"
-            f"{status_line}"
-            f"{footer_line}\n"
-            f"{theme.lowerDivider}"
-        )
-        embed = discord.Embed(title=title, description=description, color=theme.emColor1)
-        if onnx_lifecycle.LOW_MEM_MODE and self.current_image_idx is not None:
-            embed.set_footer(text="Please wait, this can take a while...")
-        return embed
+            blocks.append(ui_v2.note(
+                f"{theme.hourglassIcon} Waiting up to {self.timeout_min} min for more screenshots"))
+        return blocks
 
     @staticmethod
     def _progress_bar(current: int, total: int) -> str:
@@ -2197,20 +2162,17 @@ class BearSession:
         return "▰" * filled + "▱" * (width - filled)
 
     @staticmethod
-    def _short_lang_label(lang: str | None) -> str:
-        if not lang:
-            return ""
-        label = OCR_LANG_LABEL.get(lang, lang)
-        return label.split("(")[0].strip().split(" only")[0]
+    def _event_text(event: EventGroup) -> str:
+        trap = f"Trap {event.trap_value}" if event.trap_value else "Unknown trap"
+        damage = f" · {format_damage_for_embed(event.damage_int)} total" if event.damage_int else ""
+        return f"{trap} · {count_text(len(event.merged_rows), 'player')}{damage}"
 
     async def render_progress(self):
         if not self.progress_msg:
             return
         try:
-            await self.progress_msg.edit(
-                embed=self.build_progress_embed(),
-                view=self.session_view,
-            )
+            self.session_view.show_progress(*self.progress_blocks())
+            await self.progress_msg.edit(view=self.session_view)
         except Exception:
             pass
 
@@ -2299,12 +2261,9 @@ class BearSession:
             self.delete_snapshot()
         await self._release_all_engines()
         if self.progress_msg:
-            embed = discord.Embed(
-                description=f"{theme.deniedIcon} Bear hunt collection cancelled.",
-                color=theme.emColor2,
-            )
             try:
-                await self.progress_msg.edit(embed=embed, view=None)
+                await self.progress_msg.edit(
+                    view=ui_v2.notice(f"{theme.deniedIcon} Bear hunt upload cancelled."))
             except Exception:
                 pass
 
@@ -2329,12 +2288,10 @@ async def _ack_component(interaction: discord.Interaction) -> bool:
 
 async def _retire_stale_recovery(interaction: discord.Interaction) -> None:
     """Retire a recovery message whose session is gone so its button isn't left dead."""
-    embed = discord.Embed(
-        description=f"{theme.hourglassIcon} This bear upload recovery has expired. Nothing to submit.",
-        color=theme.emColor2,
-    )
     try:
-        await interaction.response.edit_message(embed=embed, view=None)
+        await ui_v2.notice(
+            f"{theme.hourglassIcon} This bear upload recovery has expired. Nothing to submit."
+        ).display(interaction)
     except Exception:
         try:
             await interaction.response.defer()
@@ -2384,131 +2341,78 @@ class BearSessionButton(discord.ui.DynamicItem[discord.ui.Button],
             asyncio.create_task(session.cancel())
 
 
-class BearSessionView(discord.ui.View):
-    """Done/Cancel buttons; DynamicItem-based so they keep working after a restart."""
+class BearSessionView(ui_v2.MenuLayout):
+    """Upload progress with Done/Cancel buttons; DynamicItem-based so they keep working after a restart."""
 
     def __init__(self, session: "BearSession"):
         super().__init__(timeout=None)
         self.session = session
-        self.add_item(BearSessionButton('done', session.channel_id, session.user_id))
-        self.add_item(BearSessionButton('cancel', session.channel_id, session.user_id))
+
+    def show_progress(self, *blocks: discord.ui.Item):
+        key = (self.session.channel_id, self.session.user_id)
+        self.show(*blocks, ui_v2.row(BearSessionButton('done', *key), BearSessionButton('cancel', *key)))
 
 
 # ---------------------------------------------------------------------------
-# bear_data_embed — chart generation
+# bear_data_blocks — chart generation
 # ---------------------------------------------------------------------------
 
-def bear_data_embed(
+def _bear_chart_blocks(title: str, stats: str, image_file) -> list:
+    blocks = [ui_v2.header(theme.chartIcon, title), ui_v2.text(stats)]
+    if image_file is not None:
+        blocks.append(ui_v2.image(image_file.filename))
+    return blocks
+
+
+def bear_data_blocks(
     *,
-    alliance_id: int,
     alliance_name: str,
     hunting_trap: int,
     dates: list[datetime],
     rallies_list: list[int],
     total_damages: list[int],
-    title_suffix: str | None = None,
-    damage_range_days: int | None = None
 ):
-    first_date = min(dates)
-    last_date = max(dates)
-
-    last_rallies = rallies_list[-1]
-    last_damage = total_damages[-1]
-
+    """One trap's numbers and damage chart as v2 blocks. Returns (blocks, chart file or None)."""
     avg_rallies = int(sum(rallies_list) / len(rallies_list))
     avg_damage = int(sum(total_damages) / len(total_damages))
-
-    rallies_diff = last_rallies - avg_rallies
-    damage_diff = last_damage - avg_damage
-
-    title = f"{alliance_name} Trap {hunting_trap}"
-    if title_suffix:
-        title += f" - {title_suffix}"
-
-    embed = discord.Embed(title=title, color=theme.emColor1)
-
-    embed.add_field(
-        name="Date Range",
-        value=f"{first_date:%Y-%m-%d} → {last_date:%Y-%m-%d}",
-        inline=False
-    )
-    embed.add_field(name="Average Rallies", value=str(avg_rallies), inline=False)
-    embed.add_field(name="Average Total Damage", value=f"{avg_damage:,}", inline=False)
-    embed.add_field(name="Last Bear Rallies", value=str(last_rallies), inline=True)
-    embed.add_field(name="Last Bear Damage", value=f"{last_damage:,}", inline=True)
-    embed.add_field(name="Difference in Rallies", value=f"{rallies_diff:+d}", inline=True)
-    embed.add_field(name="Difference in Damage", value=f"{damage_diff:+,}", inline=True)
-
-    if damage_range_days and damage_range_days > 0:
-        embed.set_footer(text=f"Showing last {damage_range_days} days of damage")
-    else:
-        embed.set_footer(text="Showing all historical damage records")
-
+    last_rallies, last_damage = rallies_list[-1], total_damages[-1]
     image_file = _render_damage_chart(
         dates, total_damages,
         title=f"{alliance_name} Total Damage Over Time - Trap {hunting_trap}",
         ylabel="Total Damage",
     )
-    if image_file is not None:
-        embed.set_image(url="attachment://plot.png")
-    return embed, image_file
+    stats = (
+        f"-# {min(dates):%Y-%m-%d} to {max(dates):%Y-%m-%d} · {count_text(len(dates), 'hunt')}\n"
+        f"**Last hunt:** {last_damage:,} damage · {last_rallies} rallies\n"
+        f"**Average:** {avg_damage:,} damage · {avg_rallies} rallies\n"
+        f"**Difference:** {last_damage - avg_damage:+,} damage · {last_rallies - avg_rallies:+d} rallies"
+    )
+    return _bear_chart_blocks(f"{alliance_name} · Trap {hunting_trap}", stats, image_file), image_file
 
 
-def bear_data_embed_combined(
+def bear_data_blocks_combined(
     *,
-    alliance_id: int,
     alliance_name: str,
     trap_series: list[tuple[int, list[datetime], list[int], list[int]]],
-    title_suffix: str | None = None,
-    damage_range_days: int | None = None,
 ):
-    """Combined-trap embed: `trap_series` is a list of
-    `(trap_number, dates, rallies_list, total_damages)` for each trap that
-    had data in the range. Renders a 2-line chart with a legend."""
-    title = f"{alliance_name} All Traps"
-    if title_suffix:
-        title += f" - {title_suffix}"
-
-    embed = discord.Embed(title=title, color=theme.emColor1)
-
+    """All traps in one chart. `trap_series` is a list of
+    `(trap_number, dates, rallies_list, total_damages)` for each trap with hunts in the range.
+    Returns (blocks, chart file or None)."""
     all_dates = [d for _, dates, _, _ in trap_series for d in dates]
-    embed.add_field(
-        name="Date Range",
-        value=f"{min(all_dates):%Y-%m-%d} → {max(all_dates):%Y-%m-%d}",
-        inline=False,
-    )
-
+    stats = [f"-# {min(all_dates):%Y-%m-%d} to {max(all_dates):%Y-%m-%d} · {count_text(len(all_dates), 'hunt')}"]
     for trap, dates, rallies_list, total_damages in trap_series:
-        avg_rallies = int(sum(rallies_list) / len(rallies_list))
-        avg_damage = int(sum(total_damages) / len(total_damages))
-        embed.add_field(
-            name=f"Trap {trap} — {len(dates)} hunt{'s' if len(dates) != 1 else ''}",
-            value=(
-                f"Avg rallies: **{avg_rallies}**\n"
-                f"Avg damage: **{avg_damage:,}**\n"
-                f"Last damage: **{total_damages[-1]:,}**"
-            ),
-            inline=True,
+        stats.append(
+            f"**Trap {trap}** · {count_text(len(dates), 'hunt')}\n"
+            f"Last {total_damages[-1]:,} · average {int(sum(total_damages) / len(dates)):,} damage, "
+            f"{int(sum(rallies_list) / len(dates))} rallies"
         )
-
-    if damage_range_days and damage_range_days > 0:
-        embed.set_footer(text=f"Showing last {damage_range_days} days of damage")
-    else:
-        embed.set_footer(text="Showing all historical damage records")
-
-    series = [
-        (f"Trap {trap}", dates, total_damages)
-        for trap, dates, _, total_damages in trap_series
-    ]
     image_file = _render_damage_chart(
         None, None,
         title=f"{alliance_name} Total Damage Over Time - All Traps",
         ylabel="Total Damage",
-        series=series,
+        series=[(f"Trap {trap}", dates, damages) for trap, dates, _, damages in trap_series],
     )
-    if image_file is not None:
-        embed.set_image(url="attachment://plot.png")
-    return embed, image_file
+    return _bear_chart_blocks(f"{alliance_name} · All Traps", "\n".join(stats), image_file), image_file
 
 
 def _format_damage_axis(x, _pos):
@@ -2593,63 +2497,33 @@ def _warm_matplotlib():
         logger.warning(f"Bear chart warmup failed: {e}")
 
 
-def bear_player_history_embed(*, alliance_name: str, fid: int, nickname: str,
+def bear_player_history_blocks(*, alliance_name: str, fid: int, nickname: str,
                                hunting_trap: int | None,
                                rows: list):
-    """Build an embed + chart for a single player's bear hunt history.
+    """A single player's bear hunt history and chart as v2 blocks.
 
     `rows` is an iterable of tuples `(date_str, damage, rank)` ordered by
-    date ascending. Returns (embed, discord.File|None).
+    date ascending. Returns (blocks, discord.File|None).
     """
-    discord_nick = _ltr_line(nickname)
-    chart_nick = _reshape_for_chart(nickname)
+    trap = f" · Trap {hunting_trap}" if hunting_trap else ""
+    title = f"{_isolate_rtl(nickname)} · Bear Hunts{trap}"
+    who = f"-# {alliance_name} · ID {fid}"
     if not rows:
-        embed = discord.Embed(
-            title=f"{discord_nick} · Bear Hunt History",
-            description=f"No damage records for ID `{fid}` in {alliance_name}"
-                        + (f" for Trap {hunting_trap}" if hunting_trap else "") + ".",
-            color=theme.emColor2,
-        )
-        return embed, None
+        return _bear_chart_blocks(title, f"{who}\nNo hunts recorded for this player yet.", None), None
 
     dates = [datetime.strptime(d, "%Y-%m-%d") for d, _, _ in rows]
     damages = [int(dmg) for _, dmg, _ in rows]
-    ranks = [int(r) if r is not None else None for _, _, r in rows]
-
-    total_hunts = len(rows)
-    total_dmg = sum(damages)
-    avg_dmg = int(total_dmg / total_hunts)
-    max_dmg = max(damages)
-    best_rank = min((r for r in ranks if r is not None), default=None)
-    last_date, last_dmg, last_rank = dates[-1], damages[-1], ranks[-1]
-
-    title = f"{discord_nick} · Bear Hunt History"
-    if hunting_trap:
-        title += f" · Trap {hunting_trap}"
-
-    embed = discord.Embed(title=title, color=theme.emColor1)
-    embed.add_field(name="Alliance", value=alliance_name, inline=True)
-    embed.add_field(name="ID", value=str(fid), inline=True)
-    embed.add_field(name="Hunts Attended", value=str(total_hunts), inline=True)
-    embed.add_field(name="Average Damage", value=f"{avg_dmg:,}", inline=True)
-    embed.add_field(name="Best Damage", value=f"{max_dmg:,}", inline=True)
-    embed.add_field(
-        name="Best Rank",
-        value=f"#{best_rank}" if best_rank is not None else "—",
-        inline=True,
+    ranks = [int(r) for _, _, r in rows if r is not None]
+    last_rank = f" (#{rows[-1][2]})" if rows[-1][2] else ""
+    stats = (
+        f"{who}\n"
+        f"**Last hunt:** {damages[-1]:,}{last_rank} on {dates[-1]:%Y-%m-%d}\n"
+        f"**Average:** {sum(damages) // len(damages):,} over {count_text(len(damages), 'hunt')}\n"
+        f"**Best:** {max(damages):,}" + (f" · best rank #{min(ranks)}" if ranks else "")
     )
-    embed.add_field(
-        name="Most Recent",
-        value=f"{last_date:%Y-%m-%d} — `{last_dmg:,}`"
-              + (f" (#{last_rank})" if last_rank else ""),
-        inline=False,
-    )
-
-    title = f"{chart_nick} — Damage over time" + (f" · Trap {hunting_trap}" if hunting_trap else "")
-    image_file = _render_damage_chart(dates, damages, title=title)
-    if image_file is not None:
-        embed.set_image(url="attachment://plot.png")
-    return embed, image_file
+    image_file = _render_damage_chart(
+        dates, damages, title=f"{_reshape_for_chart(nickname)} — Damage over time{trap}")
+    return _bear_chart_blocks(title, stats, image_file), image_file
 
 
 # ---------------------------------------------------------------------------
@@ -3303,10 +3177,9 @@ class BearTrack(commands.Cog):
 
             try:
                 session.session_view = BearSessionView(session)
+                session.session_view.show_progress(*session.progress_blocks())
                 session.progress_msg = await message.channel.send(
-                    embed=session.build_progress_embed(),
-                    view=session.session_view,
-                )
+                    view=session.session_view, allowed_mentions=ui_v2.NO_PINGS)
             except Exception as e:
                 logger.warning(f"Bear hunt: could not post collecting message: {e}")
 
@@ -3446,13 +3319,10 @@ class BearTrack(commands.Cog):
         """Build the review for the largest detected event in the session."""
         if not session.events:
             if session.progress_msg:
-                embed = discord.Embed(
-                    title=f"{theme.warnIcon} OCR could not read any screenshot",
-                    description="No data was extracted. Please upload clearer screenshots.",
-                    color=theme.emColor2,
-                )
                 try:
-                    await session.progress_msg.edit(embed=embed, view=None)
+                    await session.progress_msg.edit(view=ui_v2.notice(
+                        "Please upload clearer screenshots.",
+                        title=f"{theme.warnIcon} No screenshot could be read"))
                 except Exception:
                     pass
             return
@@ -3507,37 +3377,33 @@ class BearTrack(commands.Cog):
         )
         tracker.register()
 
-        embed = review.build_embed()
-        prefixes = []
+        notices = []
+        if not session.any_ocr_success:
+            notices.append(f"{theme.warnIcon} **The screenshots couldn't be read.** Add the players yourself.")
         if timed_out:
-            prefixes.append(
-                f"{theme.hourglassIcon} **Session timed out after "
-                f"{session.timeout_min} min**. Review and Submit when ready."
+            notices.append(
+                f"{theme.hourglassIcon} No new screenshots for {session.timeout_min} min. "
+                f"Check the hunt and submit it."
             )
         if dropped_screenshots:
-            prefixes.append(
-                f"{theme.warnIcon} **{dropped_screenshots} screenshot"
-                f"{'s' if dropped_screenshots != 1 else ''} didn't fit this "
-                f"event and were ignored.** If they were from a different "
-                f"hunt (different trap, rallies, or alliance total), upload "
-                f"them as a separate batch."
+            notices.append(
+                f"{theme.warnIcon} **Skipped {count_text(dropped_screenshots, 'screenshot')} from another hunt.** "
+                f"Upload each hunt separately."
             )
-        if prefixes:
-            embed.description = "\n".join(prefixes) + "\n\n" + (embed.description or "")
-        if not session.any_ocr_success:
-            embed.title = f"{theme.warnIcon} OCR could not read the image(s): add rows manually"
+        if notices:
+            review._build_components(notices)
 
         channel = self.bot.get_channel(session.channel_id)
         if session.progress_msg is not None:
             try:
-                await session.progress_msg.edit(embed=embed, view=review)
+                await session.progress_msg.edit(view=review)
                 review.message = session.progress_msg
                 return
             except Exception as e:
                 logger.warning(f"Bear hunt: could not edit progress into review: {e}")
         if channel:
             try:
-                review.message = await channel.send(embed=embed, view=review)
+                review.message = await channel.send(view=review, allowed_mentions=ui_v2.NO_PINGS)
             except Exception as e:
                 logger.warning(f"Bear hunt: could not send review: {e}")
 
@@ -3610,7 +3476,7 @@ class BearTrack(commands.Cog):
             alliance_name=alliance_name,
             original_user_id=interaction.user.id,
         )
-        await interaction.response.send_message(embed=review.build_embed(), view=review)
+        await interaction.response.send_message(view=review, allowed_mentions=ui_v2.NO_PINGS)
         review.message = await interaction.original_response()
 
     @app_commands.command(name="bear_damage_view", description="View bear damage for an alliance")
@@ -3655,27 +3521,19 @@ class BearTrack(commands.Cog):
             alliance_id=alliance_id,
             hunting_trap=hunting_trap,
             from_date=parsed_from,
-            to_date=parsed_to
+            to_date=parsed_to,
+            preset='all',
         )
-
-        embed, file = await self.data_submit.process_view(
-            alliance_id=alliance_id,
-            hunting_trap=hunting_trap,
-            from_date=from_date,
-            to_date=to_date,
-        )
-
-        if not embed:
+        file = await view.render()
+        if not view.has_data:
             await interaction.followup.send(
                 f"{theme.deniedIcon} No data found for the selected parameters.", ephemeral=True
             )
             return
 
         # file=None is not discord.py's MISSING sentinel and crashes the send.
-        if file:
-            await interaction.followup.send(embed=embed, file=file, view=view)
-        else:
-            await interaction.followup.send(embed=embed, view=view)
+        extra = {"file": file} if file else {}
+        await interaction.followup.send(view=view, allowed_mentions=ui_v2.NO_PINGS, **extra)
 
     @app_commands.command(name="bear_player_history", description="Show a player's bear hunt damage history")
     @app_commands.autocomplete(alliance=alliance_autocomplete,
@@ -3736,15 +3594,13 @@ class BearTrack(commands.Cog):
         query += " ORDER BY h.date ASC"
         rows = self.bear_cursor.execute(query, params).fetchall()
 
-        embed, image_file = bear_player_history_embed(
+        blocks, image_file = bear_player_history_blocks(
             alliance_name=alliance_name, fid=fid, nickname=nickname,
             hunting_trap=hunting_trap, rows=rows,
         )
         # file=None is not discord.py's MISSING sentinel and crashes the send.
-        if image_file:
-            await interaction.followup.send(embed=embed, file=image_file)
-        else:
-            await interaction.followup.send(embed=embed)
+        extra = {"file": image_file} if image_file else {}
+        await interaction.followup.send(view=ui_v2.page(*blocks), allowed_mentions=ui_v2.NO_PINGS, **extra)
 
     # -------------------------------------------------------------------
     # Main menu entry point
@@ -3783,41 +3639,9 @@ class BearTrack(commands.Cog):
     async def show_bear_track_menu(self, interaction: discord.Interaction):
         """Display the bear damage tracking main menu."""
         try:
-            view = BearMenuView(cog=self, original_user_id=interaction.user.id)
-
-            setup_hint = ""
-            if self._needs_bear_setup_hint(
-                interaction.user.id,
-                interaction.guild_id if interaction.guild else 0,
-            ):
-                setup_hint = (
-                    f"{theme.warnIcon} **New here?** Click **Bear Channel "
-                    f"Setup** below to pick a channel for an ally. Until "
-                    f"that's done, the bot won't process any screenshots.\n\n"
-                )
-
-            embed = discord.Embed(
-                title=f"{theme.chartIcon} Bear Damage Tracking",
-                description=(
-                    f"Track your alliance's bear hunt damage by uploading in-game screenshots.\n\n"
-                    f"{setup_hint}"
-                    f"**Available Operations**\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.chartIcon} **Bear Damage**\n"
-                    f"└ Damage charts, top players, and per-hunt player breakdowns\n\n"
-                    f"{theme.editListIcon} **Bear Channel Setup**\n"
-                    f"└ Pick the channel, keywords, OCR engines and chart range\n\n"
-                    f"{theme.membersIcon} **Farm Alliance**\n"
-                    f"└ Link a farm/academy ally so its accounts match and roll up to the main ally\n\n"
-                    f"{theme.settingsIcon} **Settings**\n"
-                    f"└ Session timeout, auto-delete, and permissions\n"
-                    f"{theme.lowerDivider}"
-                ),
-                color=theme.emColor1
-            )
-
-            await safe_edit_message(interaction, embed=embed, view=view, content=None, clear_attachments=True)
-
+            needs_setup = self._needs_bear_setup_hint(
+                interaction.user.id, interaction.guild_id if interaction.guild else 0)
+            await BearMenuView(self, interaction.user.id, needs_setup=needs_setup).display(interaction)
         except Exception as e:
             logger.error(f"Error in show_bear_track_menu: {e}")
             print(f"[ERROR] Error in show_bear_track_menu: {e}")
@@ -3897,10 +3721,7 @@ class RetryOcrPreviewView(discord.ui.View):
         applied = self.parent_review._apply_retry_proposal(self.proposal)
         if self.parent_review.message is not None:
             try:
-                await self.parent_review.message.edit(
-                    embed=self.parent_review.build_embed(),
-                    view=self.parent_review,
-                )
+                await self.parent_review.message.edit(view=self.parent_review)
             except Exception as e:
                 logger.warning(f"Bear retry OCR apply: refresh failed: {e}")
         parts = []
@@ -3938,7 +3759,7 @@ class RetryOcrPreviewView(discord.ui.View):
         )
 
 
-class BearHuntReviewView(discord.ui.View):
+class BearHuntReviewView(ui_v2.MenuLayout):
     """Review/edit OCR-extracted hunt data; submit persists to DB."""
 
     ROWS_PER_PAGE = 25
@@ -4178,250 +3999,112 @@ class BearHuntReviewView(discord.ui.View):
     def _total_pages(self):
         return max(1, -(-len(self.rows) // self.ROWS_PER_PAGE))
 
-    def build_embed(self):
-        # Warnings above, button descriptors below — mirrors the post-submit
-        # hunt editor's layout. `none`-with-name = roster gap and `likely` =
-        # OCR captured well enough; neither counts as "unreadable".
-        parts = []
-        if self.existing_hunt_id is not None:
-            parts.append(
-                f"{theme.warnIcon} **Editing this alliance's existing Trap "
-                f"{self.hunt_meta.get('hunting_trap')} hunt for {self.hunt_meta.get('date')}.** "
-                f"Submitting overwrites that record; matches from the previous "
-                f"submission are kept where the new screenshots came up blank. "
-                f"If this is a different (e.g. farm-time) trap, change the trap slot above first."
-            )
-        unreadable_rows = sum(
-            1 for r in self.rows
-            if not is_readable_name(r.get('name') or '')
-        )
-        if self.rows and unreadable_rows / len(self.rows) >= 0.25:
-            parts.append(
-                f"{theme.warnIcon} *Many rows didn't match cleanly. "
-                f"If this happens often, your OCR language may not fit your "
-                f"alliance's player names. Adjust under "
-                f"**Settings → Bear Tracking → OCR Languages**.*"
-            )
-        parts.append(
-            "*Select a player to edit in the drop-down; "
-            "clear the name to delete the row.*"
-        )
-        action_lines = [
-            f"{theme.addIcon} **Add Player**\n"
-            f"└ Add a missed player row manually.",
-            f"{theme.editListIcon} **Edit Hunt**\n"
-            f"└ Update date, trap, rallies, or total damage.",
-        ]
-        if self.source_messages:
-            action_lines.append(
-                f"{theme.globeIcon} **Retry OCR**\n"
-                f"└ Re-run OCR with a different engine to catch missed rows."
-            )
-        action_lines.append(
-            f"{theme.verifiedIcon} **Submit**\n"
-            f"└ Save this hunt, including unmatched rows you can fix later."
-        )
-        parts.append("\n".join(action_lines))
-        embed = discord.Embed(
-            title=(f"{theme.editListIcon} Edit Bear Hunt"
-                   if self.existing_hunt_id is not None
-                   else f"{theme.chartIcon} Review Bear Hunt"),
-            description="\n\n".join(parts),
-            color=theme.emColor1,
-        )
-        embed.add_field(name="Alliance", value=self.alliance_name or f"ID {self.alliance_id}", inline=False)
-        embed.add_field(name="Date", value=self.hunt_meta['date'], inline=True)
-        embed.add_field(
-            name="Hunting Trap",
-            value=str(self.hunt_meta['hunting_trap']) if self.hunt_meta['hunting_trap'] is not None else "-",
-            inline=True,
-        )
-        embed.add_field(
-            name="Rallies",
-            value=str(self.hunt_meta['rallies']) if self.hunt_meta['rallies'] is not None else "-",
-            inline=True,
-        )
-        # Time (when set) sits under Date; Total Alliance Damage sits to its right.
-        if self.hunt_meta.get('event_time'):
-            embed.add_field(name="Time (UTC)", value=self.hunt_meta['event_time'], inline=True)
-        embed.add_field(
-            name="Total Alliance Damage",
-            value=format_damage_for_embed(self.hunt_meta['total_damage']) if self.hunt_meta['total_damage'] is not None else "-",
-            inline=True,
-        )
-
+    def _player_blocks(self) -> list:
         if not self.rows:
-            embed.add_field(name="Players", value="*No player rows detected. Use Add Player to add manually.*", inline=False)
-            return embed
-
+            return [ui_v2.subheader("Players"), ui_v2.text("No players found. Use **Add Player** to add them.")]
         start = self.page * self.ROWS_PER_PAGE
-        end = min(start + self.ROWS_PER_PAGE, len(self.rows))
-        lines = []
-        for i, r in enumerate(self.rows[start:end], start=start):
+        lines, options = [], []
+        for i, r in enumerate(self.rows[start:start + self.ROWS_PER_PAGE], start=start):
+            damage = format_damage_for_embed(r['damage'])
             rank_str = f"**#{r['rank']}**" if r['rank'] is not None else "**?**"
-            icon = _STATUS_ICONS.get(r['status'], '')
-            status = r['status']
-            if status == 'auto':
-                player = f"`{_isolate_rtl(r['nickname'])}` · `{r['fid']}`"
-            elif status == 'likely':
-                # Show the actually-assigned id/nick (greedy may pick a non-top
-                # candidate for duplicate names) so the embed matches the dropdown.
-                score = r.get('match_score')
-                score_str = f" ({score}%)" if score is not None else ""
-                player = f"`{_isolate_rtl(r['nickname'])}`{score_str} · `{r['fid']}`"
-            elif status == 'ambiguous':
-                tops = " / ".join(
-                    f"`{_isolate_rtl(c[1])}` (`{c[0]}`, {c[2]}%)"
-                    for c in r['candidates'][:2]
-                )
-                player = f"{tops}"
-            elif status == 'manual':
-                player = f"`{_isolate_rtl(r['nickname'])}` · `{r['fid']}`"
-            else:
-                cands = r.get('candidates') or []
-                if cands:
-                    top_fid, top_nick, score = cands[0]
-                    player = f"`{_isolate_rtl(top_nick)}` ({score}%) · taken by another row"
-                else:
-                    name = r['name'] or "unreadable"
-                    player = f"`{_isolate_rtl(name)}` — no match"
+            lines.append(_ltr_line(
+                f"{rank_str} {_STATUS_ICONS.get(r['status'], '')} {self._player_text(r)} — `{damage}`"))
+            rank_part = f"#{r['rank']}" if r['rank'] is not None else "?"
+            name_part = r['nickname'] or r['name'] or "Unreadable name"
+            fid_part = f" · {r['fid']}" if r.get('fid') else ""
+            status_label = _STATUS_LABELS.get(r['status'], r['status'])
             if r.get('matched_source') == 'farm' and r.get('fid'):
-                player += " · farm"
-            lines.append(_ltr_line(f"{rank_str} {icon} {player} — `{format_damage_for_embed(r['damage'])}`"))
-
-        total_pages = self._total_pages()
-        header = (
-            f"Players {start + 1}-{end} of {len(self.rows)}"
-            if total_pages > 1 else f"Players ({len(self.rows)})"
-        )
-        # Discord field value limit 1024 chars; truncate and paginate if needed.
-        value = "\n".join(lines)
-        if len(value) > 1024:
-            value = value[:1010] + "\n…(truncated)"
-        embed.add_field(name=header, value=value, inline=False)
-
+                status_label += " · farm"
+            options.append(discord.SelectOption(
+                label=_ltr_line(f"{rank_part} {name_part}{fid_part}")[:100], value=str(i),
+                description=f"{damage} · {status_label}"[:100]))
         unresolved = sum(1 for r in self.rows if r['status'] in ('none', 'ambiguous'))
-        if unresolved:
-            embed.set_footer(
-                text=f"{unresolved} row(s) without a confirmed player will be saved "
-                     f"as unmatched. Resolve them now or later from Bear Damage Records."
-            )
-        return embed
-
-    def _build_components(self):
-        self.clear_items()
-
-        # Prominent trap-slot selector (row 0). Screenshots only read 1-2; the
-        # admin files a farm/alt-time trap into slot 3-4 here.
-        cur_slot = self.hunt_meta.get('hunting_trap')
-        slot_options = []
-        for s in range(1, MAX_TRAPS + 1):
-            tail = "" if s <= 2 else " (farm)"
-            slot_options.append(discord.SelectOption(
-                label=f"Trap {s}{tail}", value=str(s), default=(s == cur_slot)))
-        slot_select = discord.ui.Select(
-            placeholder="Trap slot…", options=slot_options, row=0)
-        slot_select.callback = self._on_slot_selected
-        self.add_item(slot_select)
-
-        if self.rows:
-            start = self.page * self.ROWS_PER_PAGE
-            end = min(start + self.ROWS_PER_PAGE, len(self.rows))
-            options = []
-            for i, r in enumerate(self.rows[start:end], start=start):
-                rank_part = f"#{r['rank']}" if r['rank'] is not None else "?"
-                name_part = r['nickname'] or r['name'] or "(unreadable)"
-                fid_part = f" · {r['fid']}" if r.get('fid') else ""
-                label = _ltr_line(f"{rank_part} {name_part}{fid_part}")[:100]
-                status_label = _STATUS_LABELS.get(r['status'], r['status'])
-                if r.get('matched_source') == 'farm' and r.get('fid'):
-                    status_label += " · farm"
-                desc = f"{format_damage_for_embed(r['damage'])} · {status_label}"[:100]
-                options.append(discord.SelectOption(label=label, value=str(i), description=desc))
-            select = discord.ui.Select(
-                placeholder="Edit a row…",
-                options=options,
-                row=1,
-            )
-            select.callback = self._on_row_selected
-            self.add_item(select)
-
-        # Retry OCR needs source_messages to re-download attachments.
-        row1 = [
-            ("Add Player", theme.addIcon, discord.ButtonStyle.success, self._on_add_row, False),
-            ("Edit Hunt", theme.editListIcon, discord.ButtonStyle.primary, self._on_edit_header, False),
-            ("Retry OCR", theme.globeIcon, discord.ButtonStyle.secondary, self._on_retry_ocr,
-             not self.source_messages),
+        return [
+            ui_v2.subheader(f"Players ({len(self.rows)})"),
+            ui_v2.listing(lines),
+            *([ui_v2.note(f"{theme.warnIcon} {count_text(unresolved, 'name')} not matched to a member. "
+                          f"You can also fix this later under Bear Damage > Hunts.")] if unresolved else []),
+            *ui_v2.pager(self.page, self._total_pages(), self._on_prev, self._on_next),
+            ui_v2.select("Edit or remove a player…", options, self._on_row_selected),
         ]
-        for label, emoji, style, cb, disabled in row1:
-            btn = discord.ui.Button(label=label, emoji=emoji, style=style, row=2, disabled=disabled)
-            btn.callback = cb
-            self.add_item(btn)
 
-        row2 = [
-            ("Submit", theme.verifiedIcon, discord.ButtonStyle.success, self._on_submit),
-            ("Cancel", theme.deniedIcon, discord.ButtonStyle.secondary, self._on_cancel),
-        ]
-        for label, emoji, style, cb in row2:
-            btn = discord.ui.Button(label=label, emoji=emoji, style=style, row=3)
-            btn.callback = cb
-            self.add_item(btn)
+    @staticmethod
+    def _player_text(r: dict) -> str:
+        """Who a row belongs to, with the match score when the name wasn't an exact match."""
+        candidates = r.get('candidates') or []
+        if r['status'] in ('auto', 'likely', 'manual'):
+            score = r.get('match_score') if r['status'] == 'likely' else None
+            player = _isolate_rtl(r['nickname']) + (f" ({score}%)" if score is not None else "") + f" · `{r['fid']}`"
+        elif r['status'] == 'ambiguous':
+            player = " / ".join(f"{_isolate_rtl(c[1])} (`{c[0]}`, {c[2]}%)" for c in candidates[:2])
+        elif candidates:
+            player = f"{_isolate_rtl(candidates[0][1])} ({candidates[0][2]}%) · taken by another row"
+        else:
+            player = f"{_isolate_rtl(r['name'] or 'Unreadable name')} · no match"
+        return player + (" · farm" if r.get('matched_source') == 'farm' and r.get('fid') else "")
 
-        total_pages = self._total_pages()
-        if total_pages > 1:
-            prev_btn = discord.ui.Button(
-                label="Prev", emoji=theme.prevIcon,
-                style=discord.ButtonStyle.secondary,
-                row=4, disabled=(self.page == 0),
-            )
-            prev_btn.callback = self._on_prev
-            self.add_item(prev_btn)
-            page_label = discord.ui.Button(
-                label=f"Page {self.page + 1}/{total_pages}",
-                style=discord.ButtonStyle.secondary,
-                row=4, disabled=True,
-            )
-            self.add_item(page_label)
-            next_btn = discord.ui.Button(
-                label="Next", emoji=theme.nextIcon,
-                style=discord.ButtonStyle.secondary,
-                row=4, disabled=(self.page >= total_pages - 1),
-            )
-            next_btn.callback = self._on_next
-            self.add_item(next_btn)
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self._can_edit(interaction)
+
+    def _build_components(self, notices=()):
+        """Builds the whole screen. `notices` are shown once, above the hunt."""
+        meta = self.hunt_meta
+        editing = self.existing_hunt_id is not None
+        facts = [f"-# {self.alliance_name or f'ID {self.alliance_id}'}",
+                 f"**Date:** {meta['date']}" + (f" {meta['event_time']} UTC" if meta.get('event_time') else ""),
+                 f"**Total damage:** {format_damage_for_embed(meta['total_damage'])} "
+                 f"· **Rallies:** {meta['rallies'] or '-'}"]
+        warnings = list(notices)
+        if editing:
+            warnings.append(
+                f"{theme.warnIcon} **Trap {meta['hunting_trap']} already has a hunt on {meta['date']}.** "
+                f"Submitting updates it. If this was another trap, change the trap below.")
+        unreadable_rows = sum(1 for r in self.rows if not is_readable_name(r.get('name') or ''))
+        if self.rows and unreadable_rows / len(self.rows) >= 0.25:
+            warnings.append(
+                f"{theme.warnIcon} Many names couldn't be read. If this happens often, check "
+                f"**Bear Channel Setup > Character Recognition**.")
+
+        slots = [discord.SelectOption(label=f"Trap {s}{'' if s <= 2 else ' (farm)'}", value=str(s),
+                                      default=s == meta.get('hunting_trap'), emoji=theme.bearTrapIcon)
+                 for s in range(1, MAX_TRAPS + 1)]
+        self.show(
+            ui_v2.header(theme.editListIcon if editing else theme.chartIcon,
+                         "Edit Bear Hunt" if editing else "Review Bear Hunt"),
+            ui_v2.text("\n".join(facts)),
+            *([ui_v2.text("\n".join(warnings))] if warnings else []),
+            ui_v2.select("Pick the trap…", slots, self._on_slot_selected),
+            *self._player_blocks(),
+            ui_v2.separator(),
+            ui_v2.row(
+                ui_v2.button("Add Player", self._on_add_row, emoji=theme.addIcon,
+                             style=discord.ButtonStyle.primary),
+                ui_v2.button("Edit Hunt", self._on_edit_header, emoji=theme.editListIcon,
+                             style=discord.ButtonStyle.primary),
+                # Retry OCR needs source_messages to re-download attachments.
+                ui_v2.button("Retry OCR", self._on_retry_ocr, emoji=theme.globeIcon,
+                             disabled=not self.source_messages)),
+            ui_v2.row(
+                ui_v2.button("Submit", self._on_submit, emoji=theme.verifiedIcon,
+                             style=discord.ButtonStyle.success),
+                ui_v2.button("Cancel", self._on_cancel, emoji=theme.deniedIcon)),
+        )
 
     async def refresh(self, interaction):
-        self._resolve_unique_assignments()
-        self._sort_rows()
-        # Clamp page after deletions
-        total_pages = self._total_pages()
-        if self.page >= total_pages:
-            self.page = total_pages - 1
-        self._build_components()
-        embed = self.build_embed()
-        if interaction.response.is_done():
-            await interaction.edit_original_response(embed=embed, view=self)
-        else:
-            await interaction.response.edit_message(embed=embed, view=self)
+        self._rebuild()
+        await self.display(interaction)
 
     async def reapply_to_message(self, message):
         """Re-render the review on its own message (for the ephemeral add-confirm)."""
-        self._resolve_unique_assignments()
-        self._sort_rows()
-        total_pages = self._total_pages()
-        if self.page >= total_pages:
-            self.page = total_pages - 1
-        self._build_components()
+        self._rebuild()
         try:
-            await message.edit(embed=self.build_embed(), view=self)
+            await message.edit(view=self)
         except discord.HTTPException:
             pass
 
     # ---------- button callbacks ----------
 
     async def _on_row_selected(self, interaction):
-        if not await self._can_edit(interaction):
-            return
         idx = int(interaction.data['values'][0])
         if idx >= len(self.rows):
             await interaction.response.send_message(
@@ -4432,26 +4115,18 @@ class BearHuntReviewView(discord.ui.View):
         await interaction.response.send_modal(EditRowModal(self, idx))
 
     async def _on_slot_selected(self, interaction):
-        if not await self._can_edit(interaction):
-            return
         new_slot = int(interaction.data['values'][0])
         if new_slot != self.hunt_meta.get('hunting_trap'):
             self._apply_slot_change(new_slot)
         await self.refresh(interaction)
 
     async def _on_edit_header(self, interaction):
-        if not await self._can_edit(interaction):
-            return
         await interaction.response.send_modal(EditHeaderModal(self))
 
     async def _on_add_row(self, interaction):
-        if not await self._can_edit(interaction):
-            return
         await interaction.response.send_modal(AddRowModal(self))
 
     async def _on_submit(self, interaction):
-        if not await self._can_edit(interaction):
-            return
         errors = validate_bear_submission(
             self.hunt_meta['date'], self.hunt_meta['hunting_trap'],
             self.hunt_meta['rallies'], self.hunt_meta['total_damage'],
@@ -4498,32 +4173,23 @@ class BearHuntReviewView(discord.ui.View):
                 pass
             self.stop()  # resolve so a stale timeout can't later deface the message
 
+    def _rebuild(self):
+        self._resolve_unique_assignments()
+        self._sort_rows()
+        self.page = min(self.page, self._total_pages() - 1)  # rows may have been deleted
+        self._build_components()
+
     async def _on_cancel(self, interaction):
-        if not await self._can_edit(interaction):
-            return
-        embed = discord.Embed(
-            description=f"{theme.deniedIcon} Bear hunt review canceled.",
-            color=theme.emColor2,
-        )
-        await interaction.response.edit_message(content=None, embed=embed, view=None)
+        await ui_v2.notice(f"{theme.deniedIcon} Bear hunt review canceled.").display(interaction)
         await self._notify_tracker_cancel()
         self.stop()
 
     async def on_timeout(self):
-        for item in self.children:
-            item.disabled = True
         if self.message is not None:
-            embed = discord.Embed(
-                title=f"{theme.hourglassIcon} Bear Hunt Review Expired",
-                description=(
-                    f"This review timed out after 2 hours of inactivity and "
-                    f"can no longer be submitted. Upload the screenshots again "
-                    f"to start a new review."
-                ),
-                color=theme.emColor2,
-            )
             try:
-                await self.message.edit(content=None, embed=embed, view=None)
+                await self.message.edit(view=ui_v2.notice(
+                    "Upload the screenshots again to start a new review.",
+                    title=f"{theme.hourglassIcon} Bear Hunt Review Expired"))
             except Exception as e:
                 logger.warning(f"Bear hunt: could not edit timed-out review message: {e}")
         await self._notify_tracker_cancel()
@@ -4532,8 +4198,6 @@ class BearHuntReviewView(discord.ui.View):
         """Send a single ephemeral with a language picker. The picked
         language drives `_run_retry_ocr`, which merges the new engine's
         results into the existing review (additive — never destructive)."""
-        if not await self._can_edit(interaction):
-            return
         if not self.source_messages:
             await interaction.response.send_message(
                 f"{theme.deniedIcon} Original screenshots aren't available for "
@@ -4551,7 +4215,7 @@ class BearHuntReviewView(discord.ui.View):
                 f"in the review below. Your existing confirmed rows stay "
                 f"intact.\n"
                 f"Your alliance's permanent OCR setting is not changed; "
-                f"adjust it under **Settings → Bear Tracking → OCR Languages** "
+                f"adjust it under **Bear Channel Setup > Character Recognition** "
                 f"if a different engine works better."
             ),
             view=picker,
@@ -4747,15 +4411,11 @@ class BearHuntReviewView(discord.ui.View):
         return "\n".join(lines)
 
     async def _on_prev(self, interaction):
-        if not await self._can_edit(interaction):
-            return
         if self.page > 0:
             self.page -= 1
         await self.refresh(interaction)
 
     async def _on_next(self, interaction):
-        if not await self._can_edit(interaction):
-            return
         if self.page < self._total_pages() - 1:
             self.page += 1
         await self.refresh(interaction)
@@ -5027,101 +4687,58 @@ def _parse_damage_rank(damage_text, rank_text):
 # BearMenuView — main navigation
 # ---------------------------------------------------------------------------
 
-def _bear_viewer_embed() -> discord.Embed:
-    """The Bear Damage Viewer landing embed — shown until an alliance is picked.
-    Lists each control with a one-line description, matching the bot's menu style."""
-    return discord.Embed(
-        title=f"{theme.chartIcon} Bear Damage Viewer",
-        description=(
-            f"Pick an alliance to load its damage chart.\n\n"
-            f"**Controls**\n"
-            f"{theme.upperDivider}\n"
-            f"{theme.bearTrapIcon} **Trap slots / All Traps**\n"
-            f"└ Choose which trap to chart (slots 3-4 are extra/farm-time traps)\n\n"
-            f"{theme.calendarIcon} **Time Range**\n"
-            f"└ Set the chart date window (default: last 3 months)\n\n"
-            f"{theme.medalIcon} **Top Players**\n"
-            f"└ Leaderboard by total, hunts, or average damage\n\n"
-            f"{theme.documentIcon} **Hunts**\n"
-            f"└ Browse and manage individual hunts and their players\n"
-            f"{theme.lowerDivider}"
-        ),
-        color=theme.emColor1,
-    )
 
-
-class BearMenuView(discord.ui.View):
-    def __init__(self, cog, original_user_id):
+class BearMenuView(ui_v2.MenuLayout):
+    def __init__(self, cog, original_user_id, *, needs_setup: bool = False):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
         self.original_user_id = original_user_id
-
-    @discord.ui.button(label="Bear Damage", style=discord.ButtonStyle.primary, emoji=theme.chartIcon, row=1)
-    async def view_bear_damage(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-
-        view = BearDamageView(
-            data_submit=self.cog.data_submit,
-            cog=self.cog,
-            original_user_id=self.original_user_id,
+        blocks = [
+            ui_v2.header(theme.chartIcon, "Bear Damage Tracking"),
+            ui_v2.text("Track your alliance's bear hunts by uploading in-game screenshots."),
+        ]
+        if needs_setup:
+            blocks.append(ui_v2.text(
+                f"{theme.warnIcon} **New here?** Open **Bear Channel Setup** and pick the channel for your "
+                f"screenshots first."))
+        self.show(
+            *blocks,
+            ui_v2.separator(),
+            ui_v2.open_row(theme.chartIcon, "Bear Damage", "Damage charts, top players and single hunts",
+                           self._open_damage),
+            ui_v2.open_row(theme.editListIcon, "Bear Channel Setup", "Channel, keywords and character recognition",
+                           self._open_channel_setup),
+            ui_v2.open_row(theme.membersIcon, "Farm Alliance", "Count a farm alliance's damage for the main one",
+                           self._open_farm_alliance),
+            ui_v2.open_row(theme.settingsIcon, "Settings", "Session timeout, auto-delete and permissions",
+                           self._open_settings),
+            ui_v2.row(ui_v2.button("Main Menu", self._main_menu, emoji=theme.homeIcon)),
         )
 
-        embed = _bear_viewer_embed()
+    async def _is_admin(self, interaction: discord.Interaction, action: str) -> bool:
+        if PermissionManager.is_admin(interaction.user.id)[0]:
+            return True
+        await interaction.response.send_message(
+            f"{theme.deniedIcon} You need admin permissions to {action}.", ephemeral=True)
+        return False
 
-        await safe_edit_message(interaction, embed=embed, view=view, content=None, clear_attachments=True)
+    async def _open_damage(self, interaction: discord.Interaction):
+        view = BearDamageView(self.cog.data_submit, cog=self.cog, original_user_id=self.original_user_id)
+        await view.try_redraw(interaction)
 
-    @discord.ui.button(label="Bear Channel Setup", style=discord.ButtonStyle.success, emoji=theme.editListIcon, row=1)
-    async def bear_channel_setup(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} You need admin permissions to set the bear channel.",
-                ephemeral=True
-            )
-            return
-        view = BearChannelSetupView(cog=self.cog, original_user_id=self.original_user_id)
-        await safe_edit_message(
-            interaction, embed=view._build_embed(), view=view, content=None,
-        )
+    async def _open_channel_setup(self, interaction: discord.Interaction):
+        if await self._is_admin(interaction, "set the bear channel"):
+            await BearChannelSetupView(self.cog, self.original_user_id).display(interaction)
 
-    @discord.ui.button(label="Farm Alliance", style=discord.ButtonStyle.success, emoji=theme.membersIcon, row=1)
-    async def farm_alliance(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} You need admin permissions to link a farm alliance.",
-                ephemeral=True
-            )
-            return
-        view = BearFarmLinkView(cog=self.cog, original_user_id=self.original_user_id)
-        await safe_edit_message(interaction, embed=view._build_embed(), view=view, content=None)
+    async def _open_farm_alliance(self, interaction: discord.Interaction):
+        if await self._is_admin(interaction, "link a farm alliance"):
+            await BearFarmLinkView(self.cog, self.original_user_id).display(interaction)
 
-    @discord.ui.button(label="Settings", style=discord.ButtonStyle.secondary, emoji=theme.settingsIcon, row=2)
-    async def settings(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
+    async def _open_settings(self, interaction: discord.Interaction):
+        if await self._is_admin(interaction, "access bear settings"):
+            await BearSettingsView(self.cog, self.original_user_id).display(interaction)
 
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} You need admin permissions to access bear settings.",
-                ephemeral=True
-            )
-            return
-
-        view = BearSettingsView(cog=self.cog, original_user_id=self.original_user_id)
-        embed = view._build_embed()
-        await safe_edit_message(interaction, embed=embed, view=view, content=None)
-
-    @discord.ui.button(label="Main Menu", style=discord.ButtonStyle.secondary, emoji=theme.homeIcon, row=2)
-    async def main_menu(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
+    async def _main_menu(self, interaction: discord.Interaction):
         main_menu_cog = self.cog.bot.get_cog("MainMenu")
         if main_menu_cog:
             await main_menu_cog.show_main_menu(interaction)
@@ -5143,10 +4760,9 @@ class AllianceSelect(discord.ui.Select):
             opt.default = (parent_view.alliance_id is not None and int(opt.value) == parent_view.alliance_id)
 
         super().__init__(
-            placeholder="Select an alliance",
-            min_values=1,
-            max_values=1,
-            options=options if options else [discord.SelectOption(label="No alliances", value="__none__")]
+            placeholder="Select an alliance" if options else "No alliances yet",
+            disabled=not options,
+            options=options or [discord.SelectOption(label="No alliances yet", value="__none__")]
         )
 
     async def callback(self, interaction: discord.Interaction):
@@ -5190,7 +4806,7 @@ def build_alliance_options(alliance_conn) -> list[discord.SelectOption]:
     return [discord.SelectOption(label=name, value=str(aid)) for aid, name in rows]
 
 
-class BearFarmLinkView(discord.ui.View):
+class BearFarmLinkView(ui_v2.MenuLayout):
     """Link an optional farm/academy alliance to a main alliance so the farm's
     roster becomes a fallback match pool for the main alliance's bear OCR. Damage
     still rolls up to the main alliance."""
@@ -5200,108 +4816,50 @@ class BearFarmLinkView(discord.ui.View):
         self.cog = cog
         self.original_user_id = original_user_id
         self.main_alliance_id = None
-        self._build_components()
+        self._build()
 
-    def _alliance_name(self, alliance_id):
-        row = self.cog.alliance_cursor.execute(
-            "SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,)).fetchone()
-        return row[0] if row else f"ID {alliance_id}"
+    def _build(self):
+        alliances = [(o.label, int(o.value)) for o in build_alliance_options(self.cog.alliance_conn)]
 
-    def _build_embed(self):
-        lines = [
-            "Match extra farm/alt-time trap accounts against a second alliance so "
-            "their bear damage still counts for the main alliance. The main roster "
-            "is always matched first; the farm roster only fills in names it misses.",
-            "",
+        def options(picked, skip=None):
+            return [discord.SelectOption(label=name, value=str(aid), default=aid == picked)
+                    for name, aid in alliances if aid != skip]
+
+        blocks = [
+            ui_v2.header(theme.membersIcon, "Farm Alliance"),
+            ui_v2.text("Damage from farm accounts counts for the main alliance. Names are looked up in the "
+                       "main alliance first, then in the farm alliance."),
+            ui_v2.select("Main alliance…", options(self.main_alliance_id), self._on_main, empty="No alliances"),
         ]
-        if self.main_alliance_id is None:
-            lines.append("Pick a **main alliance** to see or set its farm link.")
-        else:
-            farm_id = get_farm_link(self.main_alliance_id)
-            farm_txt = self._alliance_name(farm_id) if farm_id else "*none*"
-            lines.append(f"**Main:** {self._alliance_name(self.main_alliance_id)}")
-            lines.append(f"**Farm:** {farm_txt}")
-            lines.append("")
-            lines.append("Pick a **farm alliance** to link, or **Clear link** to remove it.")
-        return discord.Embed(
-            title=f"{theme.membersIcon} Bear Farm Alliance",
-            description="\n".join(lines),
-            color=theme.emColor1,
-        )
-
-    def _build_components(self):
-        self.clear_items()
-        options = build_alliance_options(self.cog.alliance_conn)
-
-        main_opts = [discord.SelectOption(
-            label=o.label, value=o.value,
-            default=(self.main_alliance_id is not None and int(o.value) == self.main_alliance_id))
-            for o in options]
-        main_select = discord.ui.Select(
-            placeholder="Main alliance…",
-            options=main_opts or [discord.SelectOption(label="No alliances", value="__none__")],
-            row=0)
-        main_select.callback = self._on_main
-        self.add_item(main_select)
-
+        buttons = []
         if self.main_alliance_id is not None:
-            cur_farm = get_farm_link(self.main_alliance_id)
-            farm_opts = [discord.SelectOption(
-                label=o.label, value=o.value,
-                default=(cur_farm is not None and int(o.value) == cur_farm))
-                for o in options if int(o.value) != self.main_alliance_id]
-            farm_select = discord.ui.Select(
-                placeholder="Farm alliance…",
-                options=farm_opts or [discord.SelectOption(label="No other alliances", value="__none__")],
-                row=1, disabled=not farm_opts)
-            farm_select.callback = self._on_farm
-            self.add_item(farm_select)
+            farm_id = get_farm_link(self.main_alliance_id)
+            blocks.append(ui_v2.select("Farm alliance…", options(farm_id, skip=self.main_alliance_id),
+                                       self._on_farm, empty="No other alliances"))
+            buttons.append(ui_v2.button("Remove Link", self._on_clear, emoji=theme.trashIcon,
+                                        style=discord.ButtonStyle.danger, disabled=farm_id is None))
+        self.show(*blocks, ui_v2.row(*buttons, ui_v2.button("Back", self._on_back, emoji=theme.backIcon)))
 
-            clear_btn = discord.ui.Button(
-                label="Clear link", emoji=theme.trashIcon,
-                style=discord.ButtonStyle.danger, row=2, disabled=(cur_farm is None))
-            clear_btn.callback = self._on_clear
-            self.add_item(clear_btn)
-
-        back_btn = discord.ui.Button(
-            label="Back", emoji=theme.backIcon, style=discord.ButtonStyle.secondary, row=2)
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
-
-    async def _refresh(self, interaction):
-        self._build_components()
-        await safe_edit_message(interaction, embed=self._build_embed(), view=self, content=None)
+    async def _redraw(self, interaction):
+        self._build()
+        await self.display(interaction)
 
     async def _on_main(self, interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
+        alliance_id = int(interaction.data['values'][0])
+        if not await self.cog.check_bear_permission(interaction, alliance_id, "manage"):
             return
-        val = interaction.data['values'][0]
-        if val == "__none__":
-            return
-        mid = int(val)
-        if not await self.cog.check_bear_permission(interaction, mid, "manage"):
-            return
-        self.main_alliance_id = mid
-        await self._refresh(interaction)
+        self.main_alliance_id = alliance_id
+        await self._redraw(interaction)
 
     async def _on_farm(self, interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        val = interaction.data['values'][0]
-        if val == "__none__":
-            return
-        set_farm_link(self.main_alliance_id, int(val))
-        await self._refresh(interaction)
+        set_farm_link(self.main_alliance_id, int(interaction.data['values'][0]))
+        await self._redraw(interaction)
 
     async def _on_clear(self, interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
         clear_farm_link(self.main_alliance_id)
-        await self._refresh(interaction)
+        await self._redraw(interaction)
 
     async def _on_back(self, interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
         await self.cog.show_bear_track_menu(interaction)
 
 
@@ -5309,18 +4867,38 @@ class BearFarmLinkView(discord.ui.View):
 # BearDamageView — view damage graph with filters
 # ---------------------------------------------------------------------------
 
-class BearDamageView(discord.ui.View):
+def _trap_label(hunting_trap) -> str:
+    return "All Traps" if hunting_trap == 'both' else f"Trap {hunting_trap}"
+
+
+def _trap_picker(slots: list[int], current, callback) -> list:
+    """The trap dropdown. Empty when there is only one trap to pick."""
+    if len(slots) < 2:
+        return []
+    return [ui_v2.select("Trap…", [
+        discord.SelectOption(label=_trap_label(slot), value=str(slot), default=slot == current,
+                             emoji=theme.chartIcon if slot == 'both' else theme.bearTrapIcon)
+        for slot in (*slots, 'both')], callback)]
+
+
+def _picked_trap(interaction: discord.Interaction):
+    value = interaction.data['values'][0]
+    return value if value == 'both' else int(value)
+
+
+class BearDamageView(ui_v2.MenuLayout):
     PRESET_LABELS = {
         'this_month': 'This Month',
         'last_month': 'Last Month',
-        '3m':         '3 Months',
-        '1y':         '1 Year',
+        '3m':         'Last 3 Months',
+        '1y':         'Last Year',
         'all':        'All Time',
     }
 
     def __init__(self, data_submit, *, cog, original_user_id,
                  alliance_id: int | None = None, hunting_trap: int | None = None,
-                 from_date: date | None = None, to_date: date | None = None):
+                 from_date: date | None = None, to_date: date | None = None,
+                 preset: str = '3m'):
         super().__init__(timeout=menu_timeout())
         self.data_submit = data_submit
         self.cog = cog
@@ -5329,13 +4907,11 @@ class BearDamageView(discord.ui.View):
         self.hunting_trap = hunting_trap or 1
         self.from_date = from_date
         self.to_date = to_date
-        # `preset = None` means custom range from the modal.
+        self.has_data = False
+        # `preset = None` means the user typed the dates.
+        self.preset: str | None = None
         if from_date is None and to_date is None:
-            self.preset: str | None = '3m'
-            self._apply_preset(self.preset)
-        else:
-            self.preset = None
-        self._build_components()
+            self._apply_preset(preset)
 
     def _apply_preset(self, preset_name: str):
         today = datetime.now(timezone.utc).date()
@@ -5360,237 +4936,103 @@ class BearDamageView(discord.ui.View):
             self.to_date = None
         self.preset = preset_name
 
-    def _build_components(self):
-        self.clear_items()
-        options = build_alliance_options(self.cog.alliance_conn)
-        for opt in options:
-            opt.default = (int(opt.value) == (self.alliance_id or 0))
-        self.add_item(AllianceSelect(self, options, action="view"))
+    def _date_strings(self) -> tuple[str | None, str | None]:
+        return (self.from_date.strftime("%Y-%m-%d") if self.from_date else None,
+                self.to_date.strftime("%Y-%m-%d") if self.to_date else None)
 
-        # Only show a button per trap slot that actually has data; a lone slot
-        # needs no "All Traps" toggle. Snap the selection to a real slot so the
-        # default (1) doesn't render an empty chart for an alliance with no trap 1.
-        real_slots = alliance_trap_slots(self.alliance_id)
-        slots = real_slots or [1, 2]
-        if isinstance(self.hunting_trap, int) and real_slots and self.hunting_trap not in real_slots:
-            self.hunting_trap = real_slots[0]
-        trap_buttons = [(s, f"Trap {s}", theme.bearTrapIcon) for s in slots]
-        if len(slots) > 1:
-            trap_buttons.append(('both', "All Traps", theme.chartIcon))
-        for trap, label, emoji in trap_buttons:
-            btn = discord.ui.Button(
-                label=label,
-                emoji=emoji,
-                style=(discord.ButtonStyle.success if self.hunting_trap == trap
-                       else discord.ButtonStyle.secondary),
-                row=1,
-            )
-            btn.callback = self._make_trap_cb(trap)
-            self.add_item(btn)
+    def _range_picker(self) -> discord.ui.ActionRow:
+        options = [discord.SelectOption(label=label, value=preset, default=preset == self.preset,
+                                        emoji=theme.calendarIcon)
+                   for preset, label in self.PRESET_LABELS.items()]
+        if self.preset is None:
+            start, end = self._date_strings()
+            options.insert(0, discord.SelectOption(label=f"{start or 'First hunt'} to {end or 'last hunt'}",
+                                                   value="custom", default=True, emoji=theme.calendarIcon))
+        return ui_v2.select("Time range…", options, self._on_range)
 
-        # Time Range moves to row 2: up to 4 traps + All Traps fill row 1.
-        has_alliance = self.alliance_id is not None
-        range_btn = discord.ui.Button(
-            label=f"Time Range: {self._range_label()}",
-            emoji=theme.calendarIcon,
-            style=discord.ButtonStyle.secondary, row=2,
-        )
-        range_btn.callback = self._on_time_range
-        self.add_item(range_btn)
+    async def render(self) -> discord.File | None:
+        """Builds the screen. Returns the chart to send along with it."""
+        blocks, file = None, None
+        if self.alliance_id:
+            from_str, to_str = self._date_strings()
+            blocks, file = await self.data_submit.process_view(
+                alliance_id=self.alliance_id, hunting_trap=self.hunting_trap,
+                from_date=from_str, to_date=to_str)
+        self.has_data = bool(blocks)
+        if not blocks:
+            blocks = [
+                ui_v2.header(theme.chartIcon, "Bear Damage"),
+                ui_v2.text("No hunts recorded in this time range." if self.alliance_id
+                           else "Pick an alliance to see its damage chart."),
+            ]
+        picker = AllianceSelect(self, build_alliance_options(self.cog.alliance_conn), action="view")
+        blocks.append(ui_v2.row(picker))
+        buttons = []
+        if self.alliance_id:
+            blocks += _trap_picker(alliance_trap_slots(self.alliance_id), self.hunting_trap, self._on_trap)
+            blocks.append(self._range_picker())
+            primary = discord.ButtonStyle.primary
+            buttons = [
+                ui_v2.button("Top Players", self._on_leaderboard, emoji=theme.medalIcon, style=primary),
+                ui_v2.button("Hunts", self._on_hunts, emoji=theme.documentIcon, style=primary),
+                ui_v2.button("Custom Dates", self._on_custom_dates, emoji=theme.calendarIcon),
+            ]
+        self.show(*blocks, ui_v2.row(*buttons, ui_v2.button("Back", self._on_back, emoji=theme.backIcon)))
+        return file
 
-        leaderboard_btn = discord.ui.Button(
-            label="Top Players", emoji=theme.medalIcon,
-            style=discord.ButtonStyle.primary, row=2,
-            disabled=not has_alliance,
-        )
-        leaderboard_btn.callback = self._on_leaderboard
-        self.add_item(leaderboard_btn)
+    async def try_redraw(self, interaction: discord.Interaction):
+        # Chart render (matplotlib) can exceed the 3s ack window — defer first.
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        # Snap to a trap that has hunts, so an alliance without trap 1 doesn't start on an empty chart.
+        slots = alliance_trap_slots(self.alliance_id)
+        if slots and self.hunting_trap != 'both' and self.hunting_trap not in slots:
+            self.hunting_trap = slots[0]
+        await self.display(interaction, await self.render())
 
-        hunts_btn = discord.ui.Button(
-            label="Hunts", emoji=theme.documentIcon,
-            style=discord.ButtonStyle.primary, row=2,
-            disabled=not has_alliance,
-        )
-        hunts_btn.callback = self._on_hunts
-        self.add_item(hunts_btn)
+    async def _on_trap(self, interaction: discord.Interaction):
+        self.hunting_trap = _picked_trap(interaction)
+        await self.try_redraw(interaction)
 
-        back_btn = discord.ui.Button(
-            label="Back", emoji=theme.backIcon,
-            style=discord.ButtonStyle.secondary, row=2,
-        )
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
+    async def _on_range(self, interaction: discord.Interaction):
+        preset = interaction.data['values'][0]
+        if preset in self.PRESET_LABELS:
+            self._apply_preset(preset)
+        await self.try_redraw(interaction)
 
-    def _range_label(self) -> str:
-        if self.preset and self.preset in self.PRESET_LABELS:
-            return self.PRESET_LABELS[self.preset]
-        return "Custom"
-
-    async def _on_time_range(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        view = BearTimeRangeView(self)
-        await safe_edit_message(interaction, embed=view.build_embed(), view=view,
-                                content=None, clear_attachments=True)
+    async def _on_custom_dates(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(DateRangeModal(self))
 
     async def _on_hunts(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        if not self.alliance_id:
-            return
         view = BearDamageEditView(
             cog=self.cog, original_user_id=self.original_user_id,
             alliance_id=self.alliance_id, chart_view=self)
         await view.open(interaction)
 
     async def _on_leaderboard(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        if not self.alliance_id:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Pick an alliance first.", ephemeral=True)
-            return
         if not await self.cog.check_bear_permission(interaction, self.alliance_id, "view"):
             return
         self.cog.alliance_cursor.execute(
             "SELECT name FROM alliance_list WHERE alliance_id = ?", (self.alliance_id,))
         arow = self.cog.alliance_cursor.fetchone()
-        alliance_name = arow[0] if arow else f"Alliance ID: {self.alliance_id}"
-        from_str = self.from_date.strftime("%Y-%m-%d") if self.from_date else None
-        to_str = self.to_date.strftime("%Y-%m-%d") if self.to_date else None
+        from_str, to_str = self._date_strings()
         view = BearLeaderboardView(
             cog=self.cog, original_user_id=self.original_user_id,
-            alliance_id=self.alliance_id, alliance_name=alliance_name,
+            alliance_id=self.alliance_id,
+            alliance_name=arow[0] if arow else f"Alliance ID: {self.alliance_id}",
             hunting_trap=self.hunting_trap, from_date=from_str, to_date=to_str,
             chart_view=self)
-        await interaction.response.edit_message(
-            embed=view.build_embed(), view=view, attachments=[])
-
-    def _make_trap_cb(self, trap: int):
-        async def _cb(interaction: discord.Interaction):
-            if not await check_interaction_user(interaction, self.original_user_id):
-                return
-            if self.hunting_trap == trap:
-                await interaction.response.defer()
-                return
-            self.hunting_trap = trap
-            await self.try_redraw(interaction)
-        return _cb
+        await view.display(interaction)
 
     async def _on_back(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
         await self.cog.show_bear_track_menu(interaction)
-
-    async def try_redraw(self, interaction: discord.Interaction):
-        # Chart render (matplotlib) can exceed the 3s ack window — defer first.
-        if not interaction.response.is_done():
-            await interaction.response.defer()
-        self._build_components()
-        if not self.alliance_id:
-            await interaction.edit_original_response(
-                embed=_bear_viewer_embed(), attachments=[], view=self,
-            )
-            return
-        from_str = self.from_date.strftime("%Y-%m-%d") if self.from_date else None
-        to_str = self.to_date.strftime("%Y-%m-%d") if self.to_date else None
-        embed, file = await self.data_submit.process_view(
-            alliance_id=self.alliance_id,
-            hunting_trap=self.hunting_trap,
-            from_date=from_str,
-            to_date=to_str,
-        )
-        if not embed:
-            trap_label = "All Traps" if self.hunting_trap == 'both' else f"Trap {self.hunting_trap}"
-            empty = discord.Embed(
-                title=f"{theme.warnIcon} No data for this range",
-                description=(
-                    f"There are no recorded hunts for {trap_label} in the selected time range.\n"
-                    f"Try a different preset or change the **Time Range**."
-                ),
-                color=theme.emColor2,
-            )
-            await interaction.edit_original_response(
-                embed=empty, attachments=[], view=self,
-            )
-            return
-        await interaction.edit_original_response(
-            embed=embed, attachments=[file] if file else [], view=self,
-        )
-
-
-# ---------------------------------------------------------------------------
-# BearTimeRangeView — time-range picker subview for the chart
-# ---------------------------------------------------------------------------
-
-class BearTimeRangeView(discord.ui.View):
-    """Preset/custom range picker. Applies to the chart view and returns to it."""
-
-    PRESETS = [('this_month', 'This Month'), ('last_month', 'Last Month'),
-               ('3m', '3 Months'), ('1y', '1 Year'), ('all', 'All Time')]
-
-    def __init__(self, chart_view: 'BearDamageView'):
-        super().__init__(timeout=menu_timeout())
-        self.chart = chart_view
-        self.original_user_id = chart_view.original_user_id
-        self._build_components()
-
-    def build_embed(self) -> discord.Embed:
-        return discord.Embed(
-            title=f"{theme.calendarIcon} Time Range",
-            description=(
-                "Pick the range for the damage chart (default is last 3 months).\n"
-                f"{theme.upperDivider}\n"
-                f"Choose a preset, or **Custom** for an exact date range.\n"
-                f"{theme.lowerDivider}"),
-            color=theme.emColor1)
-
-    def _build_components(self):
-        self.clear_items()
-        for i, (preset, label) in enumerate(self.PRESETS):
-            btn = discord.ui.Button(
-                label=label, row=0 if i < 3 else 1,
-                style=(discord.ButtonStyle.success if self.chart.preset == preset
-                       else discord.ButtonStyle.secondary))
-            btn.callback = self._make_preset_cb(preset)
-            self.add_item(btn)
-        custom_btn = discord.ui.Button(
-            label="Custom", emoji=theme.editListIcon, row=1,
-            style=(discord.ButtonStyle.success if self.chart.preset is None
-                   else discord.ButtonStyle.secondary))
-        custom_btn.callback = self._on_custom
-        self.add_item(custom_btn)
-        back_btn = discord.ui.Button(label="Back", emoji=theme.backIcon,
-                                     style=discord.ButtonStyle.secondary, row=2)
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
-
-    def _make_preset_cb(self, preset):
-        async def _cb(interaction: discord.Interaction):
-            if not await check_interaction_user(interaction, self.original_user_id):
-                return
-            self.chart._apply_preset(preset)
-            self.chart._build_components()
-            await self.chart.try_redraw(interaction)
-        return _cb
-
-    async def _on_custom(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        await interaction.response.send_modal(DateRangeModal(self.chart))
-
-    async def _on_back(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        self.chart._build_components()
-        await self.chart.try_redraw(interaction)
 
 
 # ---------------------------------------------------------------------------
 # BearDamageEditView — edit/delete records
 # ---------------------------------------------------------------------------
 
-class BearDamageEditView(discord.ui.View):
+class BearDamageEditView(ui_v2.MenuLayout):
     """Unified Hunts view, entered from the chart with an alliance pre-selected.
     Pick a hunt → its players show inline with a row-edit dropdown + Add Player.
     Edit controls appear only when the user can manage this alliance; otherwise
@@ -5615,7 +5057,6 @@ class BearDamageEditView(discord.ui.View):
         self.total_damage: int | None = None
         self.players: list = []
         self.page = 0
-        self._note: str | None = None  # transient one-shot banner (e.g. re-match result)
 
     @property
     def hunt_id(self):
@@ -5636,10 +5077,7 @@ class BearDamageEditView(discord.ui.View):
                 logger.warning(f"Bear edit view: could not resolve alliance name: {e}")
                 self.alliance_name = None
             self._load_records()
-        self._build_components()
-        await safe_edit_message(
-            interaction, embed=self.build_record_embed(), view=self,
-            content=None, clear_attachments=True)
+        await self.refresh(interaction)
 
     def _load_records(self):
         try:
@@ -5689,214 +5127,102 @@ class BearDamageEditView(discord.ui.View):
     def _total_player_pages(self) -> int:
         return max(1, -(-len(self.players) // self.PLAYER_PAGE))
 
-    def build_record_embed(self) -> discord.Embed:
+    def _build(self, notice: str = ""):
+        name = self.alliance_name or f"ID {self.alliance_id}"
+        hunts = ui_v2.select(
+            "Pick a hunt…",
+            [discord.SelectOption(label=f"{dt} · Trap {trap}", value=str(rid),
+                                  default=rid == self.selected_record_id, emoji=theme.bearTrapIcon)
+             for rid, trap, dt in self._records],
+            self.date_trap_selected, empty="No hunts for this alliance")
+        back = ui_v2.button("Back", self._on_back, emoji=theme.backIcon)
         if not self.selected_record_id:
-            return discord.Embed(
-                title=f"{theme.documentIcon} Hunts",
-                description=(
-                    "Pick a hunt from the dropdown to view its players."
-                    if self._records else
-                    ("*No hunts recorded for this alliance yet.*" if self.alliance_id
-                     else "Pick an alliance first.")),
-                color=theme.emColor1)
-
-        parts = []
-        if self._note:
-            parts.append(self._note)
-            self._note = None  # one-shot
-        if self.can_manage and self.players:
-            parts.append(
-                "*Select a player to edit in the drop-down; "
-                "clear the name to delete the row.*"
-            )
-        if self.can_manage:
-            _, unmatched = self._player_counts()
-            bits = [
-                f"{theme.addIcon} **Add Player**\n"
-                f"└ Manually add a player row to this hunt.",
-                f"{theme.editListIcon} **Edit Hunt**\n"
-                f"└ Update date, trap, rallies, or total damage.",
-            ]
-            if unmatched:
-                bits.append(
-                    f"{theme.refreshIcon} **Re-match**\n"
-                    f"└ Re-match against the current roster after adding new members."
-                )
-            bits.append(
-                f"{theme.trashIcon} **Delete Hunt**\n"
-                f"└ Permanently delete this hunt and all its rows."
-            )
-            parts.append("\n".join(bits))
-
-        embed = discord.Embed(
-            title=f"{theme.documentIcon} Bear Hunt",
-            description="\n\n".join(parts) if parts else None,
-            color=theme.emColor1,
-        )
-        embed.add_field(
-            name="Alliance",
-            value=self.alliance_name or f"ID {self.alliance_id}",
-            inline=False,
-        )
-        embed.add_field(name="Date", value=self.date or "-", inline=True)
-        embed.add_field(
-            name="Hunting Trap",
-            value=str(self.hunting_trap) if self.hunting_trap is not None else "-",
-            inline=True,
-        )
-        embed.add_field(
-            name="Rallies",
-            value=str(self.rallies) if self.rallies is not None else "-",
-            inline=True,
-        )
-        embed.add_field(
-            name="Total Alliance Damage",
-            value=format_damage_for_embed(self.total_damage) if self.total_damage else "-",
-            inline=False,
+            self.show(
+                ui_v2.header(theme.documentIcon, f"Hunts · {name}"),
+                ui_v2.text("Pick a hunt to see its players." if self._records else "No hunts recorded yet."),
+                hunts, ui_v2.row(back))
+            return
+        self.show(
+            ui_v2.header(theme.documentIcon, f"Trap {self.hunting_trap} · {self.date}"),
+            ui_v2.text(f"-# {name}\n**Total damage:** {format_damage_for_embed(self.total_damage)} "
+                       f"· **Rallies:** {self.rallies or '-'}"),
+            *([ui_v2.text(notice)] if notice else []),
+            *self._player_blocks(),
+            ui_v2.separator(),
+            hunts,
+            *self._manage_blocks(back),
         )
 
+    def _player_blocks(self) -> list:
         if not self.players:
-            embed.add_field(name="Players", value="*No player rows on this hunt.*", inline=False)
-            return embed
-
-        start = self.page * self.PLAYER_PAGE
-        end = min(start + self.PLAYER_PAGE, len(self.players))
+            return [ui_v2.subheader("Players"), ui_v2.text("No players recorded for this hunt.")]
         lines = []
-        for p in self.players[start:end]:
+        for p in self._page_players():
             rank_str = f"**#{p['rank']}**" if p['rank'] is not None else "**?**"
             if p['fid']:
-                who = f"`{_isolate_rtl(p['nickname'] or str(p['fid']))}` · `{p['fid']}`"
+                who = f"{_isolate_rtl(p['nickname'] or str(p['fid']))} · `{p['fid']}`"
             else:
-                who = f"{theme.warnIcon} `{_isolate_rtl(p['raw_name'] or '(unreadable)')}` — unmatched"
+                who = f"{theme.warnIcon} {_isolate_rtl(p['raw_name'] or 'Unreadable name')}"
             lines.append(_ltr_line(f"{rank_str} {who} — `{format_damage_for_embed(p['damage'])}`"))
+        unmatched = self._player_counts()[1]
+        return [
+            ui_v2.subheader(f"Players ({len(self.players)})"),
+            ui_v2.listing(lines),
+            *([ui_v2.note(f"{theme.warnIcon} {count_text(unmatched, 'name')} not matched to a member")]
+              if unmatched else []),
+            *ui_v2.pager(self.page, self._total_player_pages(), self._on_prev, self._on_next),
+        ]
 
-        total_pages = self._total_player_pages()
-        field_name = (
-            f"Players {start + 1}-{end} of {len(self.players)}"
-            if total_pages > 1 else f"Players ({len(self.players)})"
-        )
-        value = "\n".join(lines)
-        if len(value) > 1024:
-            value = value[:1010] + "\n…(truncated)"
-        embed.add_field(name=field_name, value=value, inline=False)
+    def _page_players(self) -> list:
+        start = self.page * self.PLAYER_PAGE
+        return self.players[start:start + self.PLAYER_PAGE]
 
-        matched, unmatched = self._player_counts()
-        foot_bits = [f"{matched} matched"]
-        if unmatched:
-            foot_bits.append(f"{unmatched} unmatched")
-        if total_pages > 1:
-            foot_bits.append(f"page {self.page + 1}/{total_pages}")
-        embed.set_footer(text=" · ".join(foot_bits))
-        return embed
-
-    def _build_components(self):
-        self.clear_items()
-        # Row 0: hunt picker (alliance is fixed from the chart — no alliance dropdown).
-        if self._records:
-            self.date_trap_select = discord.ui.Select(
-                placeholder="Select a hunt", row=0,
-                options=[discord.SelectOption(
-                    label=f"{dt} - Trap {trap}", value=str(rid),
-                    default=(self.selected_record_id == rid))
-                    for rid, trap, dt in self._records])
-        else:
-            self.date_trap_select = discord.ui.Select(
-                placeholder=("No hunts for this alliance" if self.alliance_id else "No alliance selected"),
-                disabled=True, row=0,
-                options=[discord.SelectOption(label="—", value="__placeholder__")])
-        self.date_trap_select.callback = self.date_trap_selected
-        self.add_item(self.date_trap_select)
-
-        has_hunt = bool(self.selected_record_id)
-        # Row 1: row-edit dropdown (managers only).
-        if has_hunt and self.players and self.can_manage:
-            start = self.page * self.PLAYER_PAGE
-            end = min(start + self.PLAYER_PAGE, len(self.players))
-            opts = []
-            for i, p in enumerate(self.players[start:end], start=start):
-                rank_part = f"#{p['rank']}" if p['rank'] is not None else "#?"
-                who = p['nickname'] or p['raw_name'] or "(unreadable)"
-                opts.append(discord.SelectOption(
-                    label=_ltr_line(f"{rank_part} {who}")[:100], value=str(i),
-                    description=format_damage_for_embed(p['damage'])[:100]))
-            sel = discord.ui.Select(placeholder="Edit a player row…", options=opts, row=1)
-            sel.callback = self._on_row_selected
-            self.add_item(sel)
-
-        # Row 2: manage actions.
-        if has_hunt and self.can_manage:
-            add_btn = discord.ui.Button(label="Add Player", emoji=theme.addIcon,
-                                        style=discord.ButtonStyle.success, row=2)
-            add_btn.callback = self._on_add
-            self.add_item(add_btn)
-            edit_btn = discord.ui.Button(label="Edit Hunt", emoji=theme.editListIcon,
-                                         style=discord.ButtonStyle.primary, row=2)
-            edit_btn.callback = self._on_edit_hunt
-            self.add_item(edit_btn)
-            _, unmatched = self._player_counts()
-            if unmatched:
-                rematch_btn = discord.ui.Button(label="Re-match", emoji=theme.refreshIcon,
-                                                style=discord.ButtonStyle.secondary, row=2)
-                rematch_btn.callback = self._on_rematch
-                self.add_item(rematch_btn)
-
-        # Row 3: delete + back.
-        if has_hunt and self.can_manage:
-            delete_btn = discord.ui.Button(label="Delete Hunt", emoji=theme.trashIcon,
-                                           style=discord.ButtonStyle.danger, row=3)
-            delete_btn.callback = self._on_delete
-            self.add_item(delete_btn)
-        back_btn = discord.ui.Button(label="Back", emoji=theme.backIcon,
-                                     style=discord.ButtonStyle.secondary, row=3)
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
-
-        # Row 4: player-list pagination.
-        if has_hunt and self._total_player_pages() > 1:
-            prev_btn = discord.ui.Button(label="Prev", emoji=theme.prevIcon,
-                style=discord.ButtonStyle.secondary, row=4, disabled=(self.page == 0))
-            prev_btn.callback = self._on_prev
-            next_btn = discord.ui.Button(label="Next", emoji=theme.nextIcon,
-                style=discord.ButtonStyle.secondary, row=4,
-                disabled=(self.page >= self._total_player_pages() - 1))
-            next_btn.callback = self._on_next
-            self.add_item(prev_btn)
-            self.add_item(next_btn)
+    def _manage_blocks(self, back: discord.ui.Button) -> list:
+        """Edit controls, for managers of this alliance only."""
+        if not self.can_manage:
+            return [ui_v2.row(back)]
+        options = []
+        for i, p in enumerate(self._page_players(), start=self.page * self.PLAYER_PAGE):
+            rank_part = f"#{p['rank']}" if p['rank'] is not None else "#?"
+            who = p['nickname'] or p['raw_name'] or "Unreadable name"
+            options.append(discord.SelectOption(
+                label=_ltr_line(f"{rank_part} {who}")[:100], value=str(i),
+                description=format_damage_for_embed(p['damage'])[:100]))
+        buttons = [
+            ui_v2.button("Add Player", self._on_add, emoji=theme.addIcon, style=discord.ButtonStyle.success),
+            ui_v2.button("Edit Hunt", self._on_edit_hunt, emoji=theme.editListIcon,
+                         style=discord.ButtonStyle.primary),
+        ]
+        if self._player_counts()[1]:
+            buttons.append(ui_v2.button("Re-match Names", self._on_rematch, emoji=theme.refreshIcon,
+                                        style=discord.ButtonStyle.primary))
+        return [
+            ui_v2.select("Edit or remove a player…", options, self._on_row_selected, empty="No players to edit"),
+            ui_v2.row(*buttons),
+            ui_v2.row(ui_v2.button("Delete Hunt", self._on_delete, emoji=theme.trashIcon,
+                                   style=discord.ButtonStyle.danger), back),
+        ]
 
     async def date_trap_selected(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        selected_value = self.date_trap_select.values[0]
-        if selected_value in ("__placeholder__", "__none__"):
-            return
-        self._select_record(int(selected_value))
-        self._build_components()
-        await interaction.response.edit_message(content=None, view=self, embed=self.build_record_embed())
+        self._select_record(int(interaction.data['values'][0]))
+        await self.refresh(interaction)
 
-    async def refresh(self, interaction: discord.Interaction):
+    async def refresh(self, interaction: discord.Interaction, notice: str = ""):
         """Reload players for the current hunt and re-render (used by edit modals)."""
         self._load_players()
-        self._build_components()
-        await safe_edit_message(interaction, embed=self.build_record_embed(), view=self, content=None)
-
-    async def rerender(self, interaction: discord.Interaction):
-        """Re-show this view (used by child views returning via Back)."""
-        self._load_players()
-        self._build_components()
-        await safe_edit_message(interaction, embed=self.build_record_embed(), view=self, content=None)
+        self._build(notice)
+        await self.display(interaction)
 
     async def reapply_to_message(self, message):
         """Re-render this view on its own message (for the ephemeral add-confirm)."""
         self._load_players()
-        self._build_components()
+        self._build()
         try:
-            await message.edit(embed=self.build_record_embed(), view=self)
+            await message.edit(view=self)
         except discord.HTTPException:
             pass
 
     async def _on_row_selected(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
         idx = int(interaction.data['values'][0])
         if idx >= len(self.players):
             await interaction.response.send_message(
@@ -5905,31 +5231,17 @@ class BearDamageEditView(discord.ui.View):
         await interaction.response.send_modal(EditSavedPlayerModal(self, self.players[idx]))
 
     async def _on_add(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        if not (self.selected_record_id and self.can_manage):
-            return
         await interaction.response.send_modal(AddSavedPlayerModal(self))
 
     async def _on_prev(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
         self.page = max(0, self.page - 1)
-        self._build_components()
-        await interaction.response.edit_message(view=self, embed=self.build_record_embed())
+        await self.refresh(interaction)
 
     async def _on_next(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        self.page = min(self._total_player_pages() - 1, self.page + 1)
-        self._build_components()
-        await interaction.response.edit_message(view=self, embed=self.build_record_embed())
+        self.page += 1  # _load_players keeps it within the last page
+        await self.refresh(interaction)
 
     async def _on_edit_hunt(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        if not (self.alliance_id and self.selected_record_id and self.can_manage):
-            return
         await interaction.response.send_modal(RecordEditModal(self))
 
     def _do_rematch(self) -> int:
@@ -5975,22 +5287,11 @@ class BearDamageEditView(discord.ui.View):
         return len(assignments)
 
     async def _on_rematch(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        if not (self.alliance_id and self.selected_record_id and self.can_manage):
-            return
-        resolved = self._do_rematch()
-        if resolved:
-            self._note = f"{theme.verifiedIcon} Re-matched {resolved} row(s) against the roster."
-        else:
-            self._note = f"{theme.warnIcon} No new confident matches. Edit unmatched rows individually."
-        await self.refresh(interaction)
+        matched = self._do_rematch()
+        await self.refresh(interaction, f"{theme.verifiedIcon} Matched {count_text(matched, 'more name')}."
+                           if matched else f"{theme.warnIcon} No new matches found. You can edit players one by one.")
 
     async def _on_delete(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        if not (self.alliance_id and self.selected_record_id and self.can_manage):
-            return
         try:
             # FK cascade is off (pragma never set), so clear child rows explicitly.
             self.cog.bear_cursor.execute(
@@ -6012,17 +5313,11 @@ class BearDamageEditView(discord.ui.View):
             print(f"[ERROR] Bear attendance delete failed: {e}")
         self.selected_record_id = None
         self.date = self.hunting_trap = self.rallies = self.total_damage = None
-        self.players = []
         self._load_records()
-        self._build_components()
-        await interaction.response.edit_message(content=None, view=self, embed=self.build_record_embed())
+        await self.refresh(interaction)
 
     async def _on_back(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
         if self.chart_view is not None:
-            self.chart_view.alliance_id = self.alliance_id
-            self.chart_view._build_components()
             await self.chart_view.try_redraw(interaction)
         else:
             await self.cog.show_bear_track_menu(interaction)
@@ -6114,11 +5409,7 @@ class RecordEditModal(discord.ui.Modal):
         self.parent_view.total_damage = new_damage
         # Reload so the hunt dropdown label reflects an edited date/trap.
         self.parent_view._load_records()
-        self.parent_view._build_components()
-
-        embed = self.parent_view.build_record_embed()
-
-        await interaction.response.edit_message(embed=embed, view=self.parent_view)
+        await self.parent_view.refresh(interaction)
 
 
 # ---------------------------------------------------------------------------
@@ -6181,30 +5472,19 @@ def _format_delta_pct(pct) -> str:
     return f"{theme.forwardIcon} 0%"
 
 
-def _build_player_breakdown_embed(*, alliance_name, hunting_trap, players, has_baseline):
-    """Channel-post embed listing each matched player's damage + same-trap delta."""
-    embed = discord.Embed(
-        title=f"{theme.membersIcon} {alliance_name} · Trap {hunting_trap} · Player Damage",
-        color=theme.emColor1,
-    )
+def _player_breakdown_blocks(*, hunting_trap, players, has_baseline) -> list:
+    """Each matched player's damage + same-trap change, for the posted hunt."""
     lines = []
     for p in players:
         rank_str = f"`#{p['rank']}`" if p['rank'] is not None else "`#?`"
-        nick = _isolate_rtl(p['nickname'])
-        dmg = format_damage_for_embed(p['damage'])
-        line = f"{rank_str} {nick} — `{dmg}`"
+        line = f"{rank_str} {_isolate_rtl(p['nickname'])} — `{format_damage_for_embed(p['damage'])}`"
         if has_baseline:
             line += f"  {_format_delta_pct(p['pct'])}"
         lines.append(_ltr_line(line))
-    desc = "\n".join(lines)
-    if len(desc) > 4000:
-        desc = desc[:3990] + "\n…(truncated)"
-    embed.description = desc or "*No matched players in this hunt.*"
-    if has_baseline:
-        embed.set_footer(text=f"Change vs the previous Trap {hunting_trap} bear · {theme.newIcon} = new/returning this trap")
-    else:
-        embed.set_footer(text=f"No earlier Trap {hunting_trap} bear to compare against yet.")
-    return embed
+    legend = (f"Change since the last Trap {hunting_trap} hunt · {theme.newIcon} = new or returning"
+              if has_baseline else f"No earlier Trap {hunting_trap} hunt to compare with yet.")
+    return [ui_v2.separator(), ui_v2.subheader("Player Damage"),
+            ui_v2.listing(lines, "players. See them all under Bear Damage > Hunts"), ui_v2.note(legend)]
 
 
 def _aggregate_leaderboard(cur, *, alliance_id, hunting_trap, from_date, to_date):
@@ -6401,10 +5681,10 @@ async def _offer_add_by_id(interaction, view, *, row_id, fid, damage, rank, raw_
     confirm = PlayerAddConfirmView(
         view=view, parent_message=parent_message, row_id=row_id, fid=fid, kid=member.kid,
         damage=damage, rank=rank, raw_name=raw_name, member=member)
-    await interaction.followup.send(embed=confirm.build_embed(), view=confirm, ephemeral=True)
+    await interaction.followup.send(view=confirm, ephemeral=True)
 
 
-class PlayerAddConfirmView(discord.ui.View):
+class PlayerAddConfirmView(ui_v2.MenuLayout):
     """Confirm adding a state-checked fid to the alliance under the typed name, and matching the row."""
 
     def __init__(self, *, view, parent_message, row_id, fid, kid, damage, rank, raw_name, member):
@@ -6420,36 +5700,26 @@ class PlayerAddConfirmView(discord.ui.View):
         self.raw_name = raw_name or ""
         self.member = member
         self.nickname = self.member.nickname
-        confirm_btn = discord.ui.Button(label="Confirm & Add", emoji=theme.verifiedIcon,
-                                        style=discord.ButtonStyle.success)
-        confirm_btn.callback = self._on_confirm
-        cancel_btn = discord.ui.Button(label="Cancel", emoji=theme.deniedIcon,
-                                       style=discord.ButtonStyle.secondary)
-        cancel_btn.callback = self._on_cancel
-        self.add_item(confirm_btn)
-        self.add_item(cancel_btn)
+        self.show(
+            ui_v2.header(theme.userIcon, "Add Player to Alliance?"),
+            ui_v2.text(self.details()),
+            ui_v2.row(ui_v2.button("Confirm & Add", self._on_confirm, emoji=theme.verifiedIcon,
+                                   style=discord.ButtonStyle.success),
+                      ui_v2.button("Cancel", self._on_cancel, emoji=theme.deniedIcon)),
+        )
 
-    def build_embed(self) -> discord.Embed:
-        name_line = f"`{_isolate_rtl(self.nickname)}`"
+    def details(self) -> str:
+        lines = [f"{theme.fidIcon} **ID:** {self.fid}",
+                 f"{theme.globeIcon} **State:** {self.kid} (confirmed)",
+                 f"{theme.userIcon} **Name:** {_isolate_rtl(self.nickname)}"]
         if is_placeholder_name(self.nickname, self.fid):
-            name_line += "\nNo name yet. You can rename them from the member list."
-        level_line = (f"**{theme.levelIcon} Level:** `{format_furnace_level(self.member.furnace_lv)}`\n"
-                      if self.member.furnace_lv else "")
-        return discord.Embed(
-            title=f"{theme.userIcon} Add Player to Alliance?",
-            description=(
-                f"{theme.upperDivider}\n"
-                f"**{theme.fidIcon} ID:** `{self.fid}`\n"
-                f"**{theme.globeIcon} State:** `{self.kid}` (confirmed)\n"
-                f"**{theme.userIcon} Name:** {name_line}\n"
-                f"{level_line}"
-                f"{theme.lowerDivider}\n"
-                f"This will add them to **this alliance** and match the bear row."),
-            color=theme.emColor1)
+            lines.append("-# No name yet. You can rename them from the member list.")
+        if self.member.furnace_lv:
+            lines.append(f"{theme.levelIcon} **Level:** {format_furnace_level(self.member.furnace_lv)}")
+        lines.append("They join **this alliance** and get this damage.")
+        return "\n".join(lines)
 
     async def _on_confirm(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
         cog = self.parent.cog
         nick = self.nickname
         try:
@@ -6475,19 +5745,11 @@ class PlayerAddConfirmView(discord.ui.View):
                 f"{theme.deniedIcon} Player added, but matching the row failed.", ephemeral=True)
             return
         await self.parent.reapply_to_message(self.parent_message)  # refresh review in place
-        await interaction.response.edit_message(
-            embed=discord.Embed(
-                description=f"{theme.verifiedIcon} Added **{_isolate_rtl(nick)}** and matched the row.",
-                color=theme.emColor3),
-            view=None)
+        await ui_v2.notice(f"{theme.verifiedIcon} Added **{_isolate_rtl(nick)}** and matched the row.",
+                           color=theme.emColor3).display(interaction)
 
     async def _on_cancel(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        await interaction.response.edit_message(
-            embed=discord.Embed(description=f"{theme.deniedIcon} Cancelled. No player added.",
-                                color=theme.emColor2),
-            view=None)
+        await ui_v2.notice(f"{theme.deniedIcon} Cancelled. No player added.").display(interaction)
 
 
 class EditSavedPlayerModal(discord.ui.Modal):
@@ -6596,7 +5858,7 @@ class AddSavedPlayerModal(discord.ui.Modal):
 # BearLeaderboardView — top players by summed damage over a window
 # ---------------------------------------------------------------------------
 
-class BearLeaderboardView(discord.ui.View):
+class BearLeaderboardView(ui_v2.MenuLayout):
     PAGE_SIZE = 15
     SORT_LABELS = {'total': 'Total Damage', 'hunts': 'Hunts Attended', 'avg': 'Average Damage'}
 
@@ -6616,128 +5878,70 @@ class BearLeaderboardView(discord.ui.View):
         self.entries = _aggregate_leaderboard(
             cog.bear_cursor, alliance_id=alliance_id, hunting_trap=hunting_trap,
             from_date=from_date, to_date=to_date)
-        self._apply_sort()
-        self._build_components()
-
-    def _apply_sort(self):
-        key = {'total': lambda e: e['total'], 'hunts': lambda e: e['hunts'],
-               'avg': lambda e: e['avg']}[self.sort_mode]
-        self.entries.sort(key=key, reverse=True)
+        self._build()
 
     def _total_pages(self) -> int:
         return max(1, -(-len(self.entries) // self.PAGE_SIZE))
 
-    def build_embed(self) -> discord.Embed:
-        trap_label = "All Traps" if self.hunting_trap == 'both' else f"Trap {self.hunting_trap}"
-        rng = f"{self.from_date} → {self.to_date}" if (self.from_date and self.to_date) else "All time"
-        embed = discord.Embed(
-            title=f"{theme.medalIcon} Top Players · {self.alliance_name} · {trap_label}",
-            color=theme.emColor1)
-        if not self.entries:
-            embed.description = "*No matched player damage in this range.*"
-            embed.set_footer(text=rng)
-            return embed
-        start = self.page * self.PAGE_SIZE
-        end = min(start + self.PAGE_SIZE, len(self.entries))
-        lines = []
-        for i, e in enumerate(self.entries[start:end], start=start + 1):
-            lines.append(_ltr_line(
-                f"`#{i}` {_isolate_rtl(e['nickname'])} — `{format_damage_for_embed(e['total'])}` "
-                f"· {e['hunts']} hunt(s) · avg `{format_damage_for_embed(e['avg'])}`"))
-        embed.description = "\n".join(lines)
-        foot = f"Sorted by {self.SORT_LABELS[self.sort_mode]} · {rng}"
-        if self._total_pages() > 1:
-            foot += f" · page {self.page + 1}/{self._total_pages()}"
-        embed.set_footer(text=foot)
-        return embed
-
-    def _build_components(self):
-        self.clear_items()
+    def _build(self):
+        time_range = (f"{self.from_date or 'First hunt'} to {self.to_date or 'last hunt'}"
+                      if self.from_date or self.to_date else "All time")
+        blocks = [
+            ui_v2.header(theme.medalIcon, f"Top Players · {self.alliance_name}"),
+            ui_v2.note(f"{_trap_label(self.hunting_trap)} · {time_range}"),
+        ]
         if self.entries:
-            start = self.page * self.PAGE_SIZE
-            end = min(start + self.PAGE_SIZE, len(self.entries))
-            opts = []
-            for e in self.entries[start:end]:
-                # IDs live here (not in the main list) so duplicate-name players
-                # are still distinguishable when drilling into history.
-                opts.append(discord.SelectOption(
-                    label=_ltr_line(e['nickname'])[:100], value=str(e['fid']),
-                    description=f"ID {e['fid']} · {format_damage_for_embed(e['total'])} total · {e['hunts']} hunts"[:100]))
-            sel = discord.ui.Select(placeholder="View a player's history…", options=opts, row=0)
-            sel.callback = self._on_player_selected
-            self.add_item(sel)
-        # Row 1: pagination right below the dropdown (Prev · Page X/Y · Next).
-        total_pages = self._total_pages()
-        if total_pages > 1:
-            prev_btn = discord.ui.Button(label="Prev", emoji=theme.prevIcon,
-                style=discord.ButtonStyle.secondary, row=1, disabled=(self.page == 0))
-            prev_btn.callback = self._on_prev
-            page_lbl = discord.ui.Button(label=f"Page {self.page + 1}/{total_pages}",
-                style=discord.ButtonStyle.secondary, row=1, disabled=True)
-            next_btn = discord.ui.Button(label="Next", emoji=theme.nextIcon,
-                style=discord.ButtonStyle.secondary, row=1,
-                disabled=(self.page >= total_pages - 1))
-            next_btn.callback = self._on_next
-            self.add_item(prev_btn)
-            self.add_item(page_lbl)
-            self.add_item(next_btn)
-        # Row 2: sort toggles — active mode highlighted.
-        for mode, label in (('total', "Sort: Total"), ('hunts', "Sort: Hunts"), ('avg', "Sort: Average")):
-            btn = discord.ui.Button(
-                label=label, row=2,
-                style=(discord.ButtonStyle.success if self.sort_mode == mode
-                       else discord.ButtonStyle.secondary))
-            btn.callback = self._make_sort_cb(mode)
-            self.add_item(btn)
-        # Row 3: Back (kept apart from pagination to avoid confusion).
-        back_btn = discord.ui.Button(label="Back", emoji=theme.backIcon,
-                                     style=discord.ButtonStyle.secondary, row=3)
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
+            blocks += self._entry_blocks()
+        else:
+            blocks.append(ui_v2.text("No player damage recorded in this time range."))
+        self.show(*blocks, ui_v2.row(ui_v2.button("Back", self._on_back, emoji=theme.backIcon)))
 
-    def _make_sort_cb(self, mode):
-        async def _cb(interaction: discord.Interaction):
-            if not await check_interaction_user(interaction, self.original_user_id):
-                return
-            if self.sort_mode == mode:
-                await interaction.response.defer()
-                return
-            self.sort_mode = mode
-            self.page = 0
-            self._apply_sort()
-            self._build_components()
-            await interaction.response.edit_message(embed=self.build_embed(), view=self)
-        return _cb
+    def _entry_blocks(self) -> list:
+        self.entries.sort(key=lambda e: e[self.sort_mode], reverse=True)
+        start = self.page * self.PAGE_SIZE
+        shown = self.entries[start:start + self.PAGE_SIZE]
+        lines = [_ltr_line(
+            f"`#{i}` {_isolate_rtl(e['nickname'])} — `{format_damage_for_embed(e['total'])}` "
+            f"· {count_text(e['hunts'], 'hunt')} · avg `{format_damage_for_embed(e['avg'])}`")
+            for i, e in enumerate(shown, start=start + 1)]
+        # IDs live in the dropdown so players with the same name can be told apart.
+        players = [discord.SelectOption(
+            label=_ltr_line(e['nickname'])[:100], value=str(e['fid']),
+            description=f"ID {e['fid']} · {format_damage_for_embed(e['total'])} total")
+            for e in shown]
+        sorts = [discord.SelectOption(label=f"Sort by {label}", value=mode, default=mode == self.sort_mode)
+                 for mode, label in self.SORT_LABELS.items()]
+        return [
+            ui_v2.listing(lines),
+            *ui_v2.pager(self.page, self._total_pages(), self._on_prev, self._on_next),
+            ui_v2.select("Sort by…", sorts, self._on_sort),
+            ui_v2.select("View a player's history…", players, self._on_player_selected),
+        ]
+
+    async def _redraw(self, interaction: discord.Interaction, page: int):
+        self.page = max(0, min(page, self._total_pages() - 1))
+        self._build()
+        await self.display(interaction)
+
+    async def _on_sort(self, interaction: discord.Interaction):
+        self.sort_mode = interaction.data['values'][0]
+        await self._redraw(interaction, 0)
+
+    async def _on_prev(self, interaction: discord.Interaction):
+        await self._redraw(interaction, self.page - 1)
+
+    async def _on_next(self, interaction: discord.Interaction):
+        await self._redraw(interaction, self.page + 1)
 
     async def _on_player_selected(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        fid = int(interaction.data['values'][0])
         view = PlayerHistoryView(
             cog=self.cog, original_user_id=self.original_user_id,
             alliance_id=self.alliance_id, alliance_name=self.alliance_name,
-            fid=fid, hunting_trap=self.hunting_trap, parent_view=self)
+            fid=int(interaction.data['values'][0]), hunting_trap=self.hunting_trap, parent_view=self)
         await view.render(interaction)
 
-    async def _on_prev(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        self.page = max(0, self.page - 1)
-        self._build_components()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    async def _on_next(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        self.page = min(self._total_pages() - 1, self.page + 1)
-        self._build_components()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
     async def _on_back(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        # Return to the exact chart view we came from (preserves trap + range,
-        # including All Time, which a rebuilt view would otherwise reset to 3m).
+        # Return to the exact chart view we came from (preserves trap + range).
         if self.chart_view is not None:
             await self.chart_view.try_redraw(interaction)
         else:
@@ -6748,7 +5952,7 @@ class BearLeaderboardView(discord.ui.View):
 # PlayerHistoryView — one player's damage history + personal chart
 # ---------------------------------------------------------------------------
 
-class PlayerHistoryView(discord.ui.View):
+class PlayerHistoryView(ui_v2.MenuLayout):
     def __init__(self, *, cog, original_user_id, alliance_id, alliance_name, fid,
                  hunting_trap, parent_view):
         super().__init__(timeout=menu_timeout())
@@ -6772,7 +5976,6 @@ class PlayerHistoryView(discord.ui.View):
         self.nickname = str(fid)
         self.records: list = []
         self._load()
-        self._build_components()
 
     def _load(self):
         cur = self.cog.bear_cursor
@@ -6789,350 +5992,189 @@ class PlayerHistoryView(discord.ui.View):
         if self.records:
             self.nickname = self.records[-1][4] or str(self.fid)
 
-    def _build_components(self):
-        self.clear_items()
-        trap_buttons = [(s, f"Trap {s}") for s in self._trap_slots]
-        if len(self._trap_slots) > 1:
-            trap_buttons.append(('both', "All Traps"))
-        for trap, label in trap_buttons:
-            btn = discord.ui.Button(
-                label=label, row=0,
-                style=(discord.ButtonStyle.success if self.hunting_trap == trap
-                       else discord.ButtonStyle.secondary))
-            btn.callback = self._make_trap_cb(trap)
-            self.add_item(btn)
-        back_btn = discord.ui.Button(label="Back", emoji=theme.backIcon,
-                                     style=discord.ButtonStyle.secondary, row=1)
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
-
-    def build(self):
-        trap_label = "All Traps" if self.hunting_trap == 'both' else f"Trap {self.hunting_trap}"
-        embed = discord.Embed(
-            title=f"{theme.chartIcon} {_isolate_rtl(self.nickname)} · {trap_label} History",
-            color=theme.emColor1)
-        if not self.records:
-            embed.description = "*No recorded hunts for this player in this filter.*"
-            return embed, None
-        # Same-trap delta within the listing.
+    def _history_lines(self) -> list[str]:
+        """One line per hunt, newest first, with the change since the last hunt on the same trap."""
         lines = []
         last_by_trap: dict = {}
         for dt, trap, dmg, rank, _ in self.records:
             rank_str = f"#{rank}" if rank is not None else "#?"
             prev = last_by_trap.get(trap)
-            delta = ""
-            if prev:
-                pct = (dmg - prev) / prev * 100.0 if prev else 0
-                delta = f"  {_format_delta_pct(pct)}"
+            delta = f"  {_format_delta_pct((dmg - prev) / prev * 100.0)}" if prev else ""
             last_by_trap[trap] = dmg
-            lines.append(_ltr_line(
-                f"`{dt}` · Trap {trap} - {rank_str} — `{format_damage_for_embed(dmg)}`{delta}"))
-        embed.description = "\n".join(lines[-25:])
-        values = [int(r[2]) for r in self.records]
-        total = sum(values)
-        avg = total // len(values)
-        embed.set_footer(
-            text=f"{len(self.records)} hunt(s) · total {format_damage_for_embed(total)} "
-                 f"· avg {format_damage_for_embed(avg)}")
-        # Chart: one series per trap when 'both', else a single line.
-        if self.hunting_trap == 'both':
-            series = []
-            for t in self._trap_slots:
-                pts = [(datetime.strptime(r[0], "%Y-%m-%d"), int(r[2]))
-                       for r in self.records if r[1] == t]
-                if pts:
-                    series.append((f"Trap {t}", [p[0] for p in pts], [p[1] for p in pts]))
-            file = _render_damage_chart(
-                None, None, series=series,
-                title=f"{self.nickname} Damage Over Time", ylabel="Damage")
-        else:
-            dates = [datetime.strptime(r[0], "%Y-%m-%d") for r in self.records]
-            file = _render_damage_chart(
-                dates, values, title=f"{self.nickname} Damage Over Time", ylabel="Damage")
-        if file is not None:
-            embed.set_image(url="attachment://plot.png")
-        return embed, file
+            lines.append(f"`{dt}` · Trap {trap} · {rank_str} — `{format_damage_for_embed(dmg)}`{delta}")
+        return lines[::-1]
 
-    def _make_trap_cb(self, trap):
-        async def _cb(interaction: discord.Interaction):
-            if not await check_interaction_user(interaction, self.original_user_id):
-                return
-            if self.hunting_trap == trap:
-                await interaction.response.defer()
-                return
-            self.hunting_trap = trap
-            self._load()
-            self._build_components()
-            await self.render(interaction)
-        return _cb
+    def _chart(self) -> discord.File | None:
+        series = []
+        for trap in self._trap_slots:
+            points = [(datetime.strptime(r[0], "%Y-%m-%d"), int(r[2])) for r in self.records if r[1] == trap]
+            if points:
+                series.append((f"Trap {trap}", [p[0] for p in points], [p[1] for p in points]))
+        return _render_damage_chart(None, None, series=series, ylabel="Damage",
+                                    title=f"{_reshape_for_chart(self.nickname)} Damage Over Time")
+
+    def _build(self, chart: discord.File | None):
+        damages = [int(r[2]) for r in self.records]
+        blocks = [ui_v2.header(theme.chartIcon, f"{_isolate_rtl(self.nickname)} · {_trap_label(self.hunting_trap)}")]
+        if damages:
+            blocks += [
+                ui_v2.note(f"{count_text(len(damages), 'hunt')} · total {sum(damages):,} "
+                           f"· average {sum(damages) // len(damages):,}"),
+                ui_v2.listing(self._history_lines()[:25]),
+            ]
+        else:
+            blocks.append(ui_v2.text("No hunts recorded for this player yet."))
+        if chart is not None:
+            blocks.append(ui_v2.image(chart.filename))
+        blocks += _trap_picker(self._trap_slots, self.hunting_trap, self._on_trap)
+        self.show(*blocks, ui_v2.row(ui_v2.button("Back", self._on_back, emoji=theme.backIcon)))
 
     async def render(self, interaction: discord.Interaction):
         # Chart render can exceed the 3s ack window and blocks the loop — defer + off-thread.
         if not interaction.response.is_done():
             await interaction.response.defer()
-        embed, file = await asyncio.to_thread(self.build)
-        await interaction.edit_original_response(
-            embed=embed, view=self, attachments=[file] if file else [])
+        chart = await asyncio.to_thread(self._chart)
+        self._build(chart)
+        await self.display(interaction, chart)
+
+    async def _on_trap(self, interaction: discord.Interaction):
+        self.hunting_trap = _picked_trap(interaction)
+        self._load()
+        await self.render(interaction)
 
     async def _on_back(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        self.parent_view._build_components()
-        await interaction.response.edit_message(
-            embed=self.parent_view.build_embed(), view=self.parent_view, attachments=[])
+        await self.parent_view.display(interaction)
 
 
 # ---------------------------------------------------------------------------
 # BearSettingsView — settings management
 # ---------------------------------------------------------------------------
 
-class BearSettingsView(discord.ui.View):
+class BearSettingsView(ui_v2.MenuLayout):
     def __init__(self, cog, original_user_id):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
         self.original_user_id = original_user_id
         self.alliance_id: int | None = None
-        self._build_components()
+        self.notice = ""
+        self._build()
 
-    def _build_components(self):
-        self.clear_items()
-        options = build_alliance_options(self.cog.alliance_conn)
-        self.add_item(AllianceSelect(self, options, action="manage"))
-
-        has_alliance = self.alliance_id is not None
-        settings = self.cog.get_bear_settings(self.alliance_id) if has_alliance else {}
-
-        def access(key):
-            return "Admins only" if settings.get(key) else "Everyone"
-
-        # Rows: session behaviour, permissions, info message, then Back.
-        timeout_btn = discord.ui.Button(label="Session Timeout", style=discord.ButtonStyle.primary, emoji=theme.hourglassIcon, row=1, disabled=not has_alliance)
-        timeout_btn.callback = self._session_timeout_callback
-        self.add_item(timeout_btn)
-        self._add_setting_button("Auto-Delete", settings.get("auto_delete_screenshots"), theme.trashIcon, self._toggle_auto_delete_callback, 1)
-        self._add_setting_button("Name History", settings.get("match_all_history"), theme.listIcon, self._toggle_history_callback, 1)
-
-        self._add_setting_button("Uploaders", settings.get("admin_only_add"), theme.lockIcon, self._toggle_add_callback, 2,
-                                 state=access("admin_only_add"))
-        self._add_setting_button("Viewers", settings.get("admin_only_view"), theme.eyeIcon, self._toggle_view_callback, 2,
-                                 state=access("admin_only_view"))
-        editors = settings.get("review_editors", "uploader")
-        self._add_setting_button("Editors", editors != "uploader", theme.editListIcon, self._toggle_edit_callback, 2,
-                                 state=editor_mode_label(editors))
-
-        self._add_setting_button("Info Message", settings.get("post_info_message"), theme.documentIcon, self._toggle_info_message_callback, 3)
-        self._add_setting_button("Pin Info", settings.get("pin_info_message"), theme.pinIcon, self._toggle_pin_info_callback, 3)
-
-        back_btn = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary, emoji=theme.backIcon, row=4)
-        back_btn.callback = self._back_callback
-        self.add_item(back_btn)
-
-    def _add_setting_button(self, name, highlighted, emoji, callback, row, state=None):
-        """A setting shows its value ("Auto-Delete: On") and turns green when on or restricted."""
+    def _build(self):
+        picker = AllianceSelect(self, build_alliance_options(self.cog.alliance_conn), action="manage")
+        blocks = [ui_v2.header(theme.settingsIcon, "Bear Settings"), ui_v2.row(picker)]
         if self.alliance_id is None:
-            label, style = name, discord.ButtonStyle.secondary
+            blocks.append(ui_v2.text("Pick an alliance to see its settings."))
         else:
-            label = f"{name}: {state or ('On' if highlighted else 'Off')}"
-            style = discord.ButtonStyle.success if highlighted else discord.ButtonStyle.secondary
-        button = discord.ui.Button(label=label, style=style, emoji=emoji, row=row,
-                                   disabled=self.alliance_id is None)
-        button.callback = callback
-        self.add_item(button)
+            blocks += self._setting_blocks()
+        blocks.append(ui_v2.row(ui_v2.button("Back", self._back_callback, emoji=theme.backIcon)))
+        self.show(*blocks)
 
-    def _build_embed(self) -> discord.Embed:
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Bear Settings",
-            description=(
-                f"Operational settings: session pacing, cleanup, who "
-                f"can interact with the system and more. \n\n"
-                f"**Available Settings**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.hourglassIcon} **Session Timeout**\n"
-                f"└ Minutes to wait for more screenshots before finalising the event (1-60)\n\n"
-                f"{theme.trashIcon} **Auto-Delete**\n"
-                f"└ Delete uploaded screenshots after event submission\n\n"
-                f"{theme.listIcon} **Name History**\n"
-                f"└ Whether to match players by all their past names\n"
-                f"└ Their current & event-date names are always matched\n\n"
-                f"{theme.lockIcon} **Uploaders / Viewers**\n"
-                f"└ Whether everyone or only admins can add hunts and see saved data\n\n"
-                f"{theme.editListIcon} **Editors**\n"
-                f"└ Who can fix an uploaded hunt before it's saved: just the uploader, admins too, or anyone\n\n"
-                f"{theme.documentIcon} **Info Message / Pin Info**\n"
-                f"└ Pinned helper in the bear channel explaining which mail to upload\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1
-        )
+    def _setting_blocks(self) -> list:
+        settings = self.cog.get_bear_settings(self.alliance_id)
+        setting, toggle = ui_v2.setting_row, ui_v2.toggle_button
 
-        if self.alliance_id:
-            settings = self.cog.get_bear_settings(self.alliance_id)
-            view_text = "Admins only" if settings["admin_only_view"] else "Everyone"
-            add_text = "Admins only" if settings["admin_only_add"] else "Everyone"
-            timeout_min = settings["session_timeout_min"]
-            auto_delete_text = "On" if settings["auto_delete_screenshots"] else "Off"
-            history_text = "On" if settings["match_all_history"] else "Off"
-            if settings["post_info_message"] and settings["pin_info_message"]:
-                info_text = "On (Pinned)"
-            elif settings["post_info_message"]:
-                info_text = "On"
-            else:
-                info_text = "Off"
+        def access(key, callback):
+            admins_only = bool(settings[key])
+            return ui_v2.button("Admins only" if admins_only else "Everyone", callback,
+                                style=discord.ButtonStyle.success if admins_only else discord.ButtonStyle.secondary)
 
-            current_settings = (
-                f"{theme.upperDivider}\n"
-                f"**Session Timeout:** {timeout_min} min\n"
-                f"**Auto-Delete Screenshots:** {auto_delete_text}\n"
-                f"**Name History:** {history_text}\n"
-                f"**Info Message:** {info_text}\n"
-                f"**Uploaders:** {add_text}\n"
-                f"**Viewers:** {view_text}\n"
-                f"**Editors:** {editor_mode_label(settings['review_editors'])}\n"
-                f"{theme.lowerDivider}"
-            )
-            embed.add_field(name="Current Settings", value=current_settings, inline=False)
+        editors = settings["review_editors"]
+        blocks = [
+            ui_v2.subheader("Hunts"),
+            setting(theme.hourglassIcon, "Session Timeout", "Wait for more screenshots before saving the hunt",
+                    ui_v2.button(f"{settings['session_timeout_min']} min", self._session_timeout_callback,
+                                 style=discord.ButtonStyle.primary)),
+            setting(theme.trashIcon, "Auto-Delete", "Delete screenshots once the hunt is saved",
+                    toggle(settings["auto_delete_screenshots"], self._toggle_auto_delete_callback)),
+            setting(theme.listIcon, "Name History", "Match players by all their past names",
+                    toggle(settings["match_all_history"], self._toggle_history_callback)),
+            ui_v2.separator(),
+            ui_v2.subheader("Who can use it"),
+            setting(theme.lockIcon, "Uploaders", "Who can add hunts",
+                    access("admin_only_add", self._toggle_add_callback)),
+            setting(theme.eyeIcon, "Viewers", "Who can see saved hunts",
+                    access("admin_only_view", self._toggle_view_callback)),
+            setting(theme.editListIcon, "Editors", "Who can fix a hunt before it's saved",
+                    ui_v2.button(editor_mode_label(editors), self._toggle_edit_callback,
+                                 style=discord.ButtonStyle.secondary if editors == "uploader"
+                                 else discord.ButtonStyle.success)),
+            ui_v2.separator(),
+            ui_v2.subheader("Bear channel"),
+            setting(theme.documentIcon, "Info Message", "Explains which mail to upload",
+                    toggle(settings["post_info_message"], self._toggle_info_message_callback)),
+            setting(theme.pinIcon, "Pin Info", "Keep that message pinned",
+                    toggle(settings["pin_info_message"], self._toggle_pin_info_callback)),
+        ]
+        if self.notice:
+            blocks.append(ui_v2.text(f"{theme.warnIcon} {self.notice}"))
+        return blocks
 
-        return embed
+    async def refresh(self, interaction: discord.Interaction, notice: str = ""):
+        self.notice = notice
+        self._build()
+        await self.display(interaction)
 
     async def on_alliance_selected(self, interaction: discord.Interaction):
         """Called by AllianceSelect when an alliance is picked."""
-        if not self.alliance_id:
-            return
-        self._build_components()
-        embed = self._build_embed()
-        await interaction.response.edit_message(content=None, view=self, embed=embed)
+        await self.refresh(interaction)
+
+    async def _allowed(self, interaction: discord.Interaction) -> bool:
+        return await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
 
     async def _session_timeout_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
+        if not await self._allowed(interaction):
             return
         settings = self.cog.get_bear_settings(self.alliance_id)
         await interaction.response.send_modal(
             SessionTimeoutModal(self.cog, self.alliance_id, settings["session_timeout_min"], self)
         )
 
-    async def _toggle_auto_delete_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
+    async def _toggle(self, interaction: discord.Interaction, key: str, *, info_message: bool = False):
+        if not await self._allowed(interaction):
             return
         settings = self.cog.get_bear_settings(self.alliance_id)
-        new_value = 0 if settings["auto_delete_screenshots"] else 1
-        self.cog.update_bear_setting(self.alliance_id, "bear_auto_delete_screenshots", new_value)
-        self._build_components()
-        embed = self._build_embed()
-        on_off = "On" if new_value else "Off"
-        embed.description += f"\n{theme.verifiedIcon} Auto-delete is now **{on_off}**."
-        await safe_edit_message(interaction, embed=embed, view=self, content=None)
+        self.cog.update_bear_setting(self.alliance_id, f"bear_{key}", 0 if settings[key] else 1)
+        notice = await self._apply_info_refresh(settings["channel_id"]) if info_message else ""
+        await self.refresh(interaction, notice)
+
+    async def _toggle_auto_delete_callback(self, interaction: discord.Interaction):
+        await self._toggle(interaction, "auto_delete_screenshots")
 
     async def _toggle_history_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
-            return
-        settings = self.cog.get_bear_settings(self.alliance_id)
-        new_value = 0 if settings["match_all_history"] else 1
-        self.cog.update_bear_setting(self.alliance_id, "bear_match_all_history", new_value)
-        self._build_components()
-        embed = self._build_embed()
-        on_off = "On" if new_value else "Off"
-        embed.description += f"\n{theme.verifiedIcon} Name History is now **{on_off}**."
-        await safe_edit_message(interaction, embed=embed, view=self, content=None)
+        await self._toggle(interaction, "match_all_history")
 
     async def _toggle_info_message_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        if not await self.cog.check_bear_permission(interaction, self.alliance_id, "manage"):
-            return
-        settings = self.cog.get_bear_settings(self.alliance_id)
-        new_value = 0 if settings["post_info_message"] else 1
-        self.cog.update_bear_setting(self.alliance_id, "bear_post_info_message", new_value)
-        note = await self._apply_info_refresh(settings["channel_id"])
-        self._build_components()
-        embed = self._build_embed()
-        on_off = "On" if new_value else "Off"
-        embed.description += f"\n{theme.verifiedIcon} Info message is now **{on_off}**.{note}"
-        await safe_edit_message(interaction, embed=embed, view=self, content=None)
+        await self._toggle(interaction, "post_info_message", info_message=True)
 
     async def _toggle_pin_info_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        if not await self.cog.check_bear_permission(interaction, self.alliance_id, "manage"):
+        await self._toggle(interaction, "pin_info_message", info_message=True)
+
+    async def _toggle_add_callback(self, interaction: discord.Interaction):
+        await self._toggle(interaction, "admin_only_add")
+
+    async def _toggle_view_callback(self, interaction: discord.Interaction):
+        await self._toggle(interaction, "admin_only_view")
+
+    async def _toggle_edit_callback(self, interaction: discord.Interaction):
+        if not await self._allowed(interaction):
             return
         settings = self.cog.get_bear_settings(self.alliance_id)
-        new_value = 0 if settings["pin_info_message"] else 1
-        self.cog.update_bear_setting(self.alliance_id, "bear_pin_info_message", new_value)
-        note = await self._apply_info_refresh(settings["channel_id"])
-        self._build_components()
-        embed = self._build_embed()
-        on_off = "On" if new_value else "Off"
-        embed.description += f"\n{theme.verifiedIcon} Pin info is now **{on_off}**.{note}"
-        await safe_edit_message(interaction, embed=embed, view=self, content=None)
+        self.cog.update_bear_setting(self.alliance_id, "bear_review_editors",
+                                     next_editor_mode(settings["review_editors"]))
+        await self.refresh(interaction)
 
     async def _apply_info_refresh(self, channel_id) -> str:
-        """Refresh the channel's info message; return a short note if no channel
-        is configured yet (so the toggle still saves but the admin knows why
-        nothing was posted)."""
+        """Refresh the channel's info message. Returns a hint when no channel is set yet, since the
+        setting saves but nothing gets posted."""
         if not channel_id:
-            return " (set a bear channel first to post it)"
+            return "Set a bear channel first to post the info message."
         try:
             await self.cog.refresh_bear_info_message(self.alliance_id)
         except Exception as e:
             logger.warning(f"Could not refresh bear info message: {e}")
         return ""
 
-    async def _toggle_add_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
-            return
-        await self._toggle_permission(interaction, "add")
-
-    async def _toggle_view_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
-            return
-        await self._toggle_permission(interaction, "view")
-
-    async def _toggle_edit_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
-            return
-        settings = self.cog.get_bear_settings(self.alliance_id)
-        new_mode = next_editor_mode(settings["review_editors"])
-        self.cog.update_bear_setting(self.alliance_id, "bear_review_editors", new_mode)
-        self._build_components()
-        embed = self._build_embed()
-        embed.description += f"\n{theme.verifiedIcon} Editors set to **{editor_mode_label(new_mode)}**."
-        await safe_edit_message(interaction, embed=embed, view=self, content=None)
-
-    async def _toggle_permission(self, interaction: discord.Interaction, mode: str):
-        settings = self.cog.get_bear_settings(self.alliance_id)
-        key = f"admin_only_{mode}"
-        current = settings.get(key, 0)
-        new_value = 0 if current else 1
-
-        column = f"bear_admin_only_{mode}"
-        self.cog.update_bear_setting(self.alliance_id, column, new_value)
-
-        self._build_components()
-        embed = self._build_embed()
-        who = "Uploaders" if mode == "add" else "Viewers"
-        embed.description += f"\n{theme.verifiedIcon} {who} set to **{'Admins only' if new_value else 'Everyone'}**."
-        await safe_edit_message(interaction, embed=embed, view=self, content=None)
-
     async def _back_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
         await self.cog.show_bear_track_menu(interaction)
 
 
@@ -7140,7 +6182,7 @@ class BearSettingsView(discord.ui.View):
 # OCR language configuration
 # ---------------------------------------------------------------------------
 
-class BearOcrLanguagesView(discord.ui.View):
+class BearOcrLanguagesView(ui_v2.MenuLayout):
     """Per-alliance OCR language picker — a single primary engine plus
     any number of fallback engines to retry with when a row's name came
     back unreadable from the primary pass. Settings persist as soon as
@@ -7152,212 +6194,96 @@ class BearOcrLanguagesView(discord.ui.View):
         self.cog = cog
         self.alliance_id = alliance_id
         self.original_user_id = original_user_id
-        self.parent = parent_view
+        self.parent_view = parent_view
         self._build()
 
+    @staticmethod
+    def _language_options(selected, skip=None) -> list[discord.SelectOption]:
+        def cost(code):
+            fp = _OCR_LANG_FOOTPRINT_MB.get(code)
+            return f"~{fp['ram']} MB RAM · ~{fp['disk']} MB disk" if fp else None
+        return [discord.SelectOption(label=label, value=code, description=cost(code), default=code in selected)
+                for code, label in OCR_LANGUAGES if code != skip]
+
     def _build(self):
-        self.clear_items()
         primary, fallbacks = self.cog.get_ocr_language_settings(self.alliance_id)
         auto_manage = self.cog.get_ocr_auto_manage(self.alliance_id)
-
-        def _cost_description(code: str) -> str:
-            fp = _OCR_LANG_FOOTPRINT_MB.get(code)
-            if not fp:
-                return None
-            return f"~{fp['ram']} MB RAM · ~{fp['disk']} MB disk"
-
-        primary_opts = [
-            discord.SelectOption(
-                label=label, value=code,
-                description=_cost_description(code),
-                default=(code == primary),
-            )
-            for code, label in OCR_LANGUAGES
-        ]
-        primary_select = discord.ui.Select(
-            placeholder="Primary OCR language",
-            options=primary_opts, min_values=1, max_values=1, row=0,
-        )
-        primary_select.callback = self._on_primary_change
-        self.add_item(primary_select)
-
-        fb_opts = [
-            discord.SelectOption(
-                label=label, value=code,
-                description=_cost_description(code),
-                default=(code in fallbacks),
-            )
-            for code, label in OCR_LANGUAGES if code != primary
-        ]
-        if fb_opts:
-            fb_select = discord.ui.Select(
-                placeholder=("Fallbacks auto-managed from your roster"
-                             if auto_manage
-                             else "Fallback languages (optional, pick any number)"),
-                options=fb_opts,
-                min_values=0, max_values=len(fb_opts), row=1,
-                disabled=auto_manage,  # bot-managed → read-only; toggle off to edit
-            )
-            fb_select.callback = self._on_fallbacks_change
-            self.add_item(fb_select)
-
-        manage_btn = discord.ui.Button(
-            label=f"Auto-manage: {'On' if auto_manage else 'Off'}",
-            emoji=theme.cleanIcon,
-            style=discord.ButtonStyle.success if auto_manage else discord.ButtonStyle.secondary,
-            row=2,
-        )
-        manage_btn.callback = self._on_auto_manage_toggle
-        self.add_item(manage_btn)
-
-        back = discord.ui.Button(
-            label="Back", style=discord.ButtonStyle.secondary,
-            emoji=theme.backIcon, row=2,
-        )
-        back.callback = self._on_back
-        self.add_item(back)
-
-    def _build_embed(self):
-        primary, fallbacks = self.cog.get_ocr_language_settings(self.alliance_id)
-        primary_label = OCR_LANG_LABEL.get(primary, primary)
-        fb_labels = [OCR_LANG_LABEL.get(c, c) for c in fallbacks]
-
-        description = (
-            f"Pick which OCR models read player names off screenshots. Each "
-            f"model handles a specific script. Memory and disk cost per "
-            f"language are shown in the dropdowns.\n\n"
-            f"{theme.upperDivider}\n"
-            f"**Primary:** {primary_label}\n"
-            f"└ Runs first on every screenshot.\n\n"
-            f"**Fallbacks:** {', '.join(fb_labels) if fb_labels else '*(none)*'}\n"
-            f"└ Re-OCR rows the primary couldn't read (mixed-script alliances).\n\n"
-            f"{theme.cleanIcon} **Auto-manage**\n"
-            f"└ On: the bot picks fallback engines automatically from your "
-            f"members' name scripts. Cyrillic, Arabic, etc. are enabled only when a "
-            f"member actually uses them, and dropped when they leave. Turn off to "
-            f"choose fallbacks manually.\n"
-            f"{theme.lowerDivider}\n"
-        )
-        description += self._build_effectiveness_section(primary, fallbacks)
-        return discord.Embed(
-            title=f"{theme.globeIcon} Character Recognition",
-            description=description,
-            color=theme.emColor1,
+        fallback_options = self._language_options(fallbacks, skip=primary)
+        self.show(
+            ui_v2.header(theme.globeIcon, "Character Recognition"),
+            ui_v2.text("Pick the characters your players use in their names."),
+            ui_v2.text("**Primary**\n-# Reads every screenshot"),
+            ui_v2.select("Primary OCR language", self._language_options([primary]), self._on_primary_change),
+            ui_v2.text("**Fallbacks**\n-# Retry names the primary couldn't read"),
+            ui_v2.select("Picked by the bot" if auto_manage else "None picked",
+                         fallback_options, self._on_fallbacks_change,
+                         disabled=auto_manage, min_values=0, max_values=len(fallback_options)),
+            ui_v2.setting_row(theme.cleanIcon, "Auto-Manage", "Picks the fallbacks from your members' names",
+                              ui_v2.toggle_button(auto_manage, self._on_auto_manage_toggle)),
+            ui_v2.separator(),
+            ui_v2.subheader("Results so far"),
+            ui_v2.text(self._results_text(primary, fallbacks, auto_manage)),
+            ui_v2.row(ui_v2.button("Back", self._on_back, emoji=theme.backIcon)),
         )
 
-    def _build_effectiveness_section(self, primary: str, fallbacks: list) -> str:
-        """Per-language stats grouped into Primary / Fallback sections."""
-        stats = get_ocr_lang_stats(self.alliance_id)
+    def _results_text(self, primary: str, fallbacks: list, auto_manage: bool) -> str:
+        """How often each language ran and how many names it read."""
+        stats = sorted(get_ocr_lang_stats(self.alliance_id), key=lambda s: -s['runs'])
         if not stats:
-            return (
-                f"\n{theme.upperDivider}\n"
-                f"**Effectiveness**: *no OCR runs recorded yet for this "
-                f"alliance. Stats appear here after a few hunts.*\n"
-                f"{theme.lowerDivider}"
-            )
+            return "Nothing yet. Results show up after a few hunts."
 
         configured = {primary, *fallbacks}
-        primary_stats = sorted(
-            (s for s in stats if s['role'] == 'primary'),
-            key=lambda s: -s['runs'],
-        )
-        fallback_stats = sorted(
-            (s for s in stats if s['role'] == 'fallback'),
-            key=lambda s: -s['runs'],
-        )
+        stale = {s['lang'] for s in stats
+                 if s['role'] == 'fallback' and s['lang'] in configured
+                 and s['runs'] >= 5 and s['rows_filled'] == 0}
+        lines = []
+        for role, name in (('primary', "Primary"), ('fallback', "Fallbacks")):
+            of_role = [s for s in stats if s['role'] == role]
+            if of_role:
+                lines.append(f"**{name}**")
+            for s in of_role:
+                icon = (f"{theme.warnIcon} " if role == 'fallback' and s['lang'] in stale
+                        else f"{theme.verifiedIcon} " if s['rows_filled'] else "")
+                lines.append(f"{icon}{_ocr_lang_short(s['lang'])} · {count_text(s['runs'], 'run')} "
+                             f"· {count_text(s['rows_filled'], 'name')} read "
+                             f"· last used {_format_last_used(s.get('last_run_at'))}")
+        # Only actionable in manual mode — auto-manage already drops langs no
+        # member uses.
+        if stale and not auto_manage:
+            names = ", ".join(_ocr_lang_short(code) for code in sorted(stale))
+            lines.append(f"{theme.warnIcon} You can remove {names}. It hasn't read a name in 5 or more runs.")
 
-        def _fmt_row(s, is_fallback: bool) -> str:
-            runs = s['runs']
-            filled = s['rows_filled']
-            in_use = s['lang'] in configured
-            if is_fallback and in_use and runs >= 5 and filled == 0:
-                marker = theme.warnIcon
-            elif filled > 0:
-                marker = theme.verifiedIcon
-            else:
-                marker = "  "  # two-space pad keeps columns aligned
-            last_used = _format_last_used(s.get('last_run_at'))
-            return (
-                f"{marker} `{s['lang']:<11}` "
-                f"runs `{runs:>3}` · filled `{filled:>3}` · "
-                f"last used {last_used}"
-            )
-
-        lines = [f"\n{theme.upperDivider}"]
-        if primary_stats:
-            lines.append("**Primary engines** *(run on every screenshot)*")
-            for s in primary_stats:
-                lines.append(_fmt_row(s, is_fallback=False))
-        if fallback_stats:
-            if primary_stats:
-                lines.append("")  # visual separator
-            lines.append("**Fallback engines**")
-            for s in fallback_stats:
-                lines.append(_fmt_row(s, is_fallback=True))
-            stale = [s for s in fallback_stats
-                     if s['lang'] in configured
-                     and s['runs'] >= 5 and s['rows_filled'] == 0]
-            # Only actionable in manual mode — auto-manage already drops langs no
-            # member uses.
-            if stale and not self.cog.get_ocr_auto_manage(self.alliance_id):
-                names = ", ".join(f"`{s['lang']}`" for s in stale)
-                lines.append(
-                    f"\n{theme.warnIcon} *Consider removing: {names} — "
-                    f"5+ runs without filling a row.*"
-                )
-
-        # Engines configured but not yet recorded (fresh install / new fallback).
-        recorded_keys = {(s['lang'], s['role']) for s in stats}
-        pending = []
-        if (primary, 'primary') not in recorded_keys:
-            pending.append(primary)
-        for fb in fallbacks:
-            if (fb, 'fallback') not in recorded_keys and fb != primary:
-                pending.append(fb)
+        recorded = {(s['lang'], s['role']) for s in stats}
+        pending = [code for code, role in [(primary, 'primary'), *((fb, 'fallback') for fb in fallbacks)]
+                   if (code, role) not in recorded]
         if pending:
-            labels = ", ".join(f"`{c}`" for c in pending)
-            lines.append(f"\n*(configured but no runs yet: {labels})*")
-
-        lines.append(theme.lowerDivider)
+            lines.append(f"-# Not used yet: {', '.join(_ocr_lang_short(code) for code in pending)}")
         return "\n".join(lines)
 
+    async def _redraw(self, interaction):
+        self._build()
+        await self.display(interaction)
+
     async def _on_primary_change(self, interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        new_primary = interaction.data['values'][0]
         try:
-            self.cog.set_ocr_language_settings(self.alliance_id, primary=new_primary)
+            self.cog.set_ocr_language_settings(self.alliance_id, primary=interaction.data['values'][0])
         except ValueError as e:
             await interaction.response.send_message(
                 f"{theme.deniedIcon} {e}", ephemeral=True
             )
             return
-        self._build()
-        await interaction.response.edit_message(embed=self._build_embed(), view=self)
+        await self._redraw(interaction)
 
     async def _on_fallbacks_change(self, interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        selected = list(interaction.data.get('values') or [])
-        self.cog.set_ocr_language_settings(self.alliance_id, fallbacks=selected)
-        self._build()
-        await interaction.response.edit_message(embed=self._build_embed(), view=self)
+        self.cog.set_ocr_language_settings(self.alliance_id, fallbacks=list(interaction.data.get('values') or []))
+        await self._redraw(interaction)
 
     async def _on_auto_manage_toggle(self, interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        new_value = not self.cog.get_ocr_auto_manage(self.alliance_id)
-        self.cog.set_ocr_auto_manage(self.alliance_id, new_value)
-        self._build()
-        await interaction.response.edit_message(embed=self._build_embed(), view=self)
+        self.cog.set_ocr_auto_manage(self.alliance_id, not self.cog.get_ocr_auto_manage(self.alliance_id))
+        await self._redraw(interaction)
 
     async def _on_back(self, interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        self.parent._build_components()
-        await interaction.response.edit_message(
-            embed=self.parent._build_embed(), view=self.parent,
-        )
+        await self.parent_view.refresh(interaction)
 
 
 # ---------------------------------------------------------------------------
@@ -7398,7 +6324,7 @@ class DateRangeModal(discord.ui.Modal, title="Select Date Range"):
         await self.parent_view.try_redraw(interaction)
 
 
-class BearChannelSetupView(discord.ui.View):
+class BearChannelSetupView(ui_v2.MenuLayout):
     """Per-alliance bear setup: where to listen, what to listen for, and
     how to read the screenshots. Operational settings live in
     `BearSettingsView`."""
@@ -7408,225 +6334,95 @@ class BearChannelSetupView(discord.ui.View):
         self.cog = cog
         self.original_user_id = original_user_id
         self.alliance_id: int | None = None
-        self._build_components()
+        self._build()
 
-    def _build_components(self):
-        self.clear_items()
-        opts = build_alliance_options(self.cog.alliance_conn)
-        for opt in opts:
-            opt.default = (int(opt.value) == (self.alliance_id or 0))
-        self.add_item(AllianceSelect(self, opts, action="manage"))
+    def _build(self, notice: str = ""):
+        picker = AllianceSelect(self, build_alliance_options(self.cog.alliance_conn), action="manage")
+        blocks = [ui_v2.header(theme.editListIcon, "Bear Channel Setup"), ui_v2.row(picker)]
+        if self.alliance_id is None:
+            blocks.append(ui_v2.text("Pick an alliance to see its setup."))
+        else:
+            blocks += self._setup_blocks()
+        if notice:
+            blocks.append(ui_v2.text(f"{theme.warnIcon} {notice}"))
+        self.show(*blocks, ui_v2.row(ui_v2.button("Back", self._back_callback, emoji=theme.backIcon)))
 
-        has_alliance = self.alliance_id is not None
+    def _setup_blocks(self) -> list:
+        settings = self.cog.get_bear_settings(self.alliance_id)
+        primary, fallbacks = self.cog.get_ocr_language_settings(self.alliance_id)
+        languages = ", ".join(_ocr_lang_short(code) for code in (primary, *fallbacks))
+        keywords, days = settings["keywords"], settings["damage_range"]
+        primary_style = discord.ButtonStyle.primary
+        channel = self.cog.bot.get_channel(settings["channel_id"]) if settings["channel_id"] else None
+        channel_picker = discord.ui.ChannelSelect(
+            placeholder="Pick a channel…", default_values=[channel] if channel else [],
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news])
+        channel_picker.callback = self._on_channel
+        return [
+            ui_v2.text(f"{theme.announceIcon} **Channel**\n-# Where players upload their bear screenshots"),
+            ui_v2.row(channel_picker),
+            ui_v2.setting_row(theme.globeIcon, "Character Recognition", f"Reads names in {languages}",
+                              ui_v2.button("Change", self._ocr_languages_callback, style=primary_style)),
+            ui_v2.setting_row(theme.editListIcon, "Keywords",
+                              f"Only reads messages with: {', '.join(keywords)}" if keywords
+                              else "Every uploaded screenshot is read",
+                              ui_v2.button("Change", self._manage_keywords_callback, style=primary_style)),
+            ui_v2.setting_row(theme.chartIcon, "Damage Range", "How far back the chart goes after each hunt",
+                              ui_v2.button(count_text(days, "day") if days else "All hunts",
+                                           self._set_range_callback, style=primary_style)),
+        ]
 
-        channel_btn = discord.ui.Button(label="Change Channel", style=discord.ButtonStyle.primary, emoji=theme.announceIcon, row=2, disabled=not has_alliance)
-        channel_btn.callback = self._change_channel_callback
-        self.add_item(channel_btn)
-
-        ocr_btn = discord.ui.Button(label="Character Recognition", style=discord.ButtonStyle.primary, emoji=theme.globeIcon, row=2, disabled=not has_alliance)
-        ocr_btn.callback = self._ocr_languages_callback
-        self.add_item(ocr_btn)
-
-        keywords_btn = discord.ui.Button(label="Keywords", style=discord.ButtonStyle.primary, emoji=theme.editListIcon, row=2, disabled=not has_alliance)
-        keywords_btn.callback = self._manage_keywords_callback
-        self.add_item(keywords_btn)
-
-        range_btn = discord.ui.Button(label="Damage Range", style=discord.ButtonStyle.primary, emoji=theme.chartIcon, row=2, disabled=not has_alliance)
-        range_btn.callback = self._set_range_callback
-        self.add_item(range_btn)
-
-        back_btn = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary, emoji=theme.backIcon, row=3)
-        back_btn.callback = self._back_callback
-        self.add_item(back_btn)
-
-    def _build_embed(self) -> discord.Embed:
-        embed = discord.Embed(
-            title=f"{theme.editListIcon} Bear Channel Setup",
-            description=(
-                f"Per-alliance setup for screenshot collection: which "
-                f"channel to watch, which messages to process, and how to "
-                f"read them.\n\n"
-                f"**Available Operations**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.announceIcon} **Change Channel**\n"
-                f"└ Which channel the bot watches for Bear screenshot uploads "
-                f"(**required**)\n\n"
-                f"{theme.globeIcon} **Character Recognition**\n"
-                f"└ Pick the characters the bot should recognize in player "
-                f"names; adjust based on what your names use\n\n"
-                f"{theme.editListIcon} **Keywords**\n"
-                f"└ Words required in the message text to trigger processing; "
-                f"use this if folks upload other images in the same channel; "
-                f"blank = accept all (default)\n\n"
-                f"{theme.chartIcon} **Damage Range**\n"
-                f"└ Default lookback for the auto-posted summary chart "
-                f"after each hunt; `0` = full history (default)\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1,
-        )
-
-        if self.alliance_id is not None:
-            settings = self.cog.get_bear_settings(self.alliance_id)
-            channel = (
-                f"<#{settings['channel_id']}>" if settings.get('channel_id')
-                else "**Not set** — required"
-            )
-            keywords = ", ".join(settings["keywords"]) if settings["keywords"] else "None"
-            damage_range = settings["damage_range"]
-            primary, fallbacks = self.cog.get_ocr_language_settings(self.alliance_id)
-            primary_label = OCR_LANG_LABEL.get(primary, primary)
-            fb_labels = [OCR_LANG_LABEL.get(c, c) for c in fallbacks]
-            ocr_summary = primary_label + (
-                f" · fallbacks: {', '.join(fb_labels)}" if fb_labels else ""
-            )
-            embed.add_field(
-                name="Current Setup",
-                value=(
-                    f"{theme.upperDivider}\n"
-                    f"**Channel:** {channel}\n"
-                    f"**Keywords:** {keywords}\n"
-                    f"**Damage Range:** {damage_range} day(s)"
-                    f"{' (full history)' if damage_range == 0 else ''}\n"
-                    f"**OCR:** {ocr_summary}\n"
-                    f"{theme.lowerDivider}"
-                ),
-                inline=False,
-            )
-        return embed
+    async def refresh(self, interaction: discord.Interaction, notice: str = ""):
+        self._build(notice)
+        await self.display(interaction)
 
     async def on_alliance_selected(self, interaction: discord.Interaction):
-        self._build_components()
-        await interaction.response.edit_message(embed=self._build_embed(), view=self)
+        """Called by AllianceSelect when an alliance is picked."""
+        await self.refresh(interaction)
 
-    async def _change_channel_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
+    async def _can_manage(self, interaction: discord.Interaction) -> bool:
+        return await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
+
+    async def _on_channel(self, interaction: discord.Interaction):
+        if not await self._can_manage(interaction):
             return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
+        await interaction.response.defer()
+        channel_id = int(interaction.data['values'][0])
+
+        # Refuse a channel that already serves another alliance for Bear or Screenshot Upload.
+        from .attendance_ocr_setup import find_conflicting_channel_owner, format_channel_conflict
+        conflict = find_conflicting_channel_owner(channel_id, self.alliance_id)
+        if conflict is not None:
+            await self.refresh(interaction, format_channel_conflict(conflict, f"<#{channel_id}>"))
             return
-        view = BearChannelSelectView(
-            cog=self.cog, alliance_id=self.alliance_id,
-            parent_view=self, parent_message=interaction.message,
-        )
-        await interaction.response.send_message(
-            "Select the bear score channel for this alliance:",
-            view=view, ephemeral=True,
-        )
+
+        self.cog.update_bear_setting(self.alliance_id, "bear_score_channel", channel_id)
+        # Post/refresh the "what to upload" info message in the new channel.
+        try:
+            await self.cog.refresh_bear_info_message(self.alliance_id)
+        except Exception as e:
+            logger.warning(f"Could not refresh bear info message: {e}")
+        await self.refresh(interaction)
 
     async def _manage_keywords_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
+        if not await self._can_manage(interaction):
             return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
-            return
-        settings = self.cog.get_bear_settings(self.alliance_id)
-        current_keywords = ", ".join(settings["keywords"])
-        await interaction.response.send_modal(
-            KeywordsModal(current_keywords, self.cog, self.alliance_id, self)
-        )
+        keywords = ", ".join(self.cog.get_bear_settings(self.alliance_id)["keywords"])
+        await interaction.response.send_modal(KeywordsModal(keywords, self.cog, self.alliance_id, self))
 
     async def _set_range_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
+        if not await self._can_manage(interaction):
             return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
-            return
-        settings = self.cog.get_bear_settings(self.alliance_id)
-        await interaction.response.send_modal(
-            DamageRangeModal(self.cog, self.alliance_id, settings["damage_range"], self)
-        )
+        days = self.cog.get_bear_settings(self.alliance_id)["damage_range"]
+        await interaction.response.send_modal(DamageRangeModal(self.cog, self.alliance_id, days, self))
 
     async def _ocr_languages_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
+        if not await self._can_manage(interaction):
             return
-        allowed = await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
-        if not allowed:
-            return
-        view = BearOcrLanguagesView(self.cog, self.alliance_id, self.original_user_id, self)
-        await interaction.response.edit_message(embed=view._build_embed(), view=view)
+        await BearOcrLanguagesView(self.cog, self.alliance_id, self.original_user_id, self).display(interaction)
 
     async def _back_callback(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
         await self.cog.show_bear_track_menu(interaction)
-
-
-class BearChannelSelectView(discord.ui.View):
-    def __init__(self, cog, alliance_id: int, parent_view, parent_message: discord.Message = None):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.alliance_id = alliance_id
-        self.parent_view = parent_view
-        self.parent_message = parent_message
-        self.add_item(BearChannelSelect(self))
-
-
-class BearChannelSelect(discord.ui.ChannelSelect):
-    def __init__(self, parent_view: BearChannelSelectView):
-        super().__init__(
-            placeholder="Select a channel...",
-            min_values=1,
-            max_values=1,
-            channel_types=[discord.ChannelType.text, discord.ChannelType.news]
-        )
-        self.parent_view = parent_view
-
-    async def callback(self, interaction: discord.Interaction):
-        try:
-            selected_channel = self.values[0]
-            channel_id = selected_channel.id
-
-            # Reservation check: refuse if this channel already serves another
-            # alliance for Bear or Screenshot Upload.
-            from .attendance_ocr_setup import (
-                find_conflicting_channel_owner, format_channel_conflict,
-            )
-            conflict = find_conflicting_channel_owner(
-                channel_id, self.parent_view.alliance_id
-            )
-            if conflict is not None:
-                await interaction.response.edit_message(
-                    content=f"{theme.deniedIcon} " + format_channel_conflict(
-                        conflict, selected_channel.mention
-                    ),
-                    view=None,
-                )
-                return
-
-            self.parent_view.cog.update_bear_setting(
-                self.parent_view.alliance_id,
-                "bear_score_channel",
-                channel_id
-            )
-
-            # Post/refresh the "what to upload" info message in the new channel.
-            try:
-                await self.parent_view.cog.refresh_bear_info_message(self.parent_view.alliance_id)
-            except Exception as e:
-                logger.warning(f"Could not refresh bear info message: {e}")
-
-            await interaction.response.edit_message(
-                content=f"{theme.verifiedIcon} Bear score channel set to {selected_channel.mention}",
-                view=None
-            )
-
-            # Refresh parent settings embed on the original message
-            try:
-                parent_msg = self.parent_view.parent_message
-                if parent_msg:
-                    settings_view = self.parent_view.parent_view
-                    embed = settings_view._build_embed()
-                    await parent_msg.edit(embed=embed, view=settings_view)
-            except Exception as e:
-                logger.warning(f"Could not refresh parent settings embed: {e}")
-
-        except Exception as e:
-            logger.error(f"BearChannelSelect callback error: {e}")
-            print(f"[ERROR] BearChannelSelect callback error: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Failed to save channel.", ephemeral=True
-            )
 
 
 class KeywordsModal(discord.ui.Modal):
@@ -7654,9 +6450,7 @@ class KeywordsModal(discord.ui.Modal):
 
             self.cog.update_bear_setting(self.alliance_id, "bear_keywords", keyword_csv)
 
-            embed = self.parent_view._build_embed()
-            embed.description += f"\n{theme.verifiedIcon} Keywords updated."
-            await safe_edit_message(interaction, embed=embed, view=self.parent_view, content=None)
+            await self.parent_view.refresh(interaction)
 
         except Exception as e:
             logger.error(f"KeywordsModal error: {e}")
@@ -7704,9 +6498,7 @@ class DamageRangeModal(discord.ui.Modal):
             )
             return
 
-        embed = self.parent_view._build_embed()
-        embed.description += f"\n{theme.verifiedIcon} Damage range set to {days} days."
-        await safe_edit_message(interaction, embed=embed, view=self.parent_view, content=None)
+        await self.parent_view.refresh(interaction)
 
 
 class SessionTimeoutModal(discord.ui.Modal):
@@ -7748,9 +6540,7 @@ class SessionTimeoutModal(discord.ui.Modal):
             )
             return
 
-        embed = self.parent_view._build_embed()
-        embed.description += f"\n{theme.verifiedIcon} Session timeout set to {minutes} min."
-        await safe_edit_message(interaction, embed=embed, view=self.parent_view, content=None)
+        await self.parent_view.refresh(interaction)
 
 
 # ---------------------------------------------------------------------------
@@ -7810,7 +6600,7 @@ class DataSubmit:
                                        alliance_id=None, alliance_name=None,
                                        existing_hunt_id=None):
         """Insert one hunt row (and any provided player rows), then build
-        and send the standard per-trap chart embed."""
+        and send the standard per-trap chart."""
         if not interaction.response.is_done():
             await interaction.response.defer()
 
@@ -7928,11 +6718,11 @@ class DataSubmit:
                 logger.error(f"Bear attendance sync failed for hunt {hunt_id}: {e}")
                 print(f"[ERROR] Bear attendance sync failed for hunt {hunt_id}: {e}")
 
-        title_suffix = "Updated Submission" if edited else "Latest Submission"
+        summary = f"{theme.verifiedIcon} Hunt {'updated' if edited else 'saved'}"
         if player_rows:
-            title_suffix += f" · {matched} player(s)"
-            if unmatched:
-                title_suffix += f" · {unmatched} unmatched"
+            summary += f" · {count_text(matched, 'player')}"
+        if unmatched:
+            summary += f" · {count_text(unmatched, 'name')} not matched (see Bear Damage > Hunts)"
 
         # Pull damage-range setting + per-trap history for the chart.
         self.alliance_cursor.execute(
@@ -7963,33 +6753,23 @@ class DataSubmit:
         total_damages = [int(r[2]) if r[2] else 0 for r in filtered_rows]
 
         try:
-            embed, image_file = bear_data_embed(
-                alliance_id=alliance_id, alliance_name=alliance_name,
+            blocks, image_file = bear_data_blocks(
+                alliance_name=alliance_name,
                 hunting_trap=hunting_trap, dates=dates,
                 rallies_list=rallies_list, total_damages=total_damages,
-                title_suffix=title_suffix,
-                damage_range_days=damage_range_days,
             )
         except Exception as e:
-            logger.error(f"Failed to generate submission embed: {e}")
-            print(f"[ERROR] Failed to generate submission embed: {e}")
+            logger.error(f"Failed to generate submission chart: {e}")
+            print(f"[ERROR] Failed to generate submission chart: {e}")
             saved_total = matched + unmatched
             msg = (f"{theme.deniedIcon} Data saved ({saved_total} player rows) but chart generation failed."
                    if saved_total else f"{theme.deniedIcon} Error generating graph.")
             await interaction.followup.send(msg, ephemeral=True)
             return True  # hunt persisted; resolved even if the chart failed
 
-        if unmatched:
-            embed.set_footer(
-                text=f"{matched} matched · {unmatched} saved as unmatched. "
-                     f"Resolve from Bear Damage Records when ready."
-            )
+        blocks.append(ui_v2.note(summary))
 
-        # Build the per-player breakdown alongside the chart so both ride in a
-        # single message (two embeds + the chart attachment). Previously this
-        # posted as a separate follow-up, which split the submission across two
-        # messages and made the chart-vs-breakdown relationship harder to read.
-        breakdown_embed = None
+        # The per-player breakdown rides in the same message as the chart.
         if matched:
             try:
                 players, prev_id = _compute_player_deltas(
@@ -7997,27 +6777,20 @@ class DataSubmit:
                     hunting_trap=hunting_trap, date=date,
                 )
                 if players:
-                    breakdown_embed = _build_player_breakdown_embed(
-                        alliance_name=alliance_name, hunting_trap=hunting_trap,
-                        players=players, has_baseline=prev_id is not None,
-                    )
+                    blocks += _player_breakdown_blocks(
+                        hunting_trap=hunting_trap, players=players, has_baseline=prev_id is not None)
             except Exception as e:
                 logger.error(f"Failed to build player breakdown: {e}")
                 print(f"[ERROR] Failed to build player breakdown: {e}")
-        embeds = [embed] + ([breakdown_embed] if breakdown_embed else [])
+        result = ui_v2.page(*blocks)
 
         try:
-            await interaction.edit_original_response(
-                embeds=embeds,
-                attachments=[image_file] if image_file else [], view=None,
-            )
+            await result.display(interaction, image_file)
         except discord.NotFound:
             # Original response unavailable (e.g. OCR flow used channel.send).
             try:
-                if image_file:
-                    await interaction.followup.send(embeds=embeds, file=image_file)
-                else:
-                    await interaction.followup.send(embeds=embeds)
+                extra = {"file": image_file} if image_file else {}
+                await interaction.followup.send(view=result, allowed_mentions=ui_v2.NO_PINGS, **extra)
             except Exception as e:
                 logger.error(f"Failed to send submission result: {e}")
                 print(f"[ERROR] Failed to send submission result: {e}")
@@ -8029,7 +6802,7 @@ class DataSubmit:
     async def process_view(self, *, alliance_id: int, hunting_trap,
                            from_date: str | None = None, to_date: str | None = None,
                            alliance_name: str | None = None):
-        """Generate a view embed and chart. `hunting_trap` is 1, 2, or 'both'."""
+        """Build the chart screen's blocks and file. `hunting_trap` is 1, 2, or 'both'."""
         if alliance_name is None:
             self.alliance_cursor.execute(
                 "SELECT name FROM alliance_list WHERE alliance_id = ?",
@@ -8080,23 +6853,18 @@ class DataSubmit:
         total_damages = [int(r[2]) if r[2] else 0 for r in filtered_rows]
 
         try:
-            embed, file = await asyncio.to_thread(
-                bear_data_embed,
-                alliance_id=alliance_id,
+            return await asyncio.to_thread(
+                bear_data_blocks,
                 alliance_name=alliance_name,
                 hunting_trap=hunting_trap,
                 dates=dates,
                 rallies_list=rallies_list,
                 total_damages=total_damages,
-                title_suffix="View Damage",
-                damage_range_days=None
             )
         except Exception as e:
-            logger.error(f"bear_data_embed failed: {e}")
-            print(f"[ERROR] bear_data_embed failed: {e}")
+            logger.error(f"bear_data_blocks failed: {e}")
+            print(f"[ERROR] bear_data_blocks failed: {e}")
             return None, None
-
-        return embed, file
 
     async def _process_view_combined(self, *, alliance_id, alliance_name,
                                      from_date, to_date):
@@ -8138,18 +6906,15 @@ class DataSubmit:
             return None, None
 
         try:
-            embed, file = await asyncio.to_thread(
-                bear_data_embed_combined,
-                alliance_id=alliance_id,
+            return await asyncio.to_thread(
+                bear_data_blocks_combined,
                 alliance_name=alliance_name,
                 trap_series=trap_series,
-                title_suffix="View Damage",
             )
         except Exception as e:
-            logger.error(f"bear_data_embed_combined failed: {e}")
-            print(f"[ERROR] bear_data_embed_combined failed: {e}")
+            logger.error(f"bear_data_blocks_combined failed: {e}")
+            print(f"[ERROR] bear_data_blocks_combined failed: {e}")
             return None, None
-        return embed, file
 
 
 # ---------------------------------------------------------------------------

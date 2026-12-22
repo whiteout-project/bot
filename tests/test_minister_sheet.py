@@ -26,6 +26,7 @@ from cogs.minister_signup import (
     upsert_player,
     withdraw_application,
 )
+from v2_text import Click, pick, press, v2_labels, v2_select, v2_text
 
 GUILD = 1
 
@@ -406,10 +407,10 @@ def test_import_now_shows_a_plain_message_when_the_import_breaks(cog, monkeypatc
     async def broken(now=None):
         raise RuntimeError("boom")
     monkeypatch.setattr(cog, "run_import", broken)
-    pressed = FakeInteraction()
+    pressed = Click()
     with caplog.at_level("ERROR", logger="bot"):
         run(cog.import_from_panel(pressed, None))
-    assert ms.IMPORT_FAILED in pressed.edited["embed"].description
+    assert ms.IMPORT_FAILED in pressed.text
     assert any(record.levelname == "ERROR" for record in caplog.records)
 
 
@@ -658,32 +659,17 @@ def test_body_over_five_megabytes_is_refused(cog, caplog):
     assert any("5 MB" in record.getMessage() for record in caplog.records)
 
 
-class FakeDeferResponse:
-    async def defer(self, **kwargs):
-        self.deferred = kwargs
-
-
-class FakeInteraction:
-    def __init__(self):
-        self.message = SimpleNamespace(flags=SimpleNamespace(ephemeral=True))
-        self.guild = SimpleNamespace(id=GUILD)
-        self.response, self.edited = FakeDeferResponse(), None
-
-    async def edit_original_response(self, **kwargs):
-        self.edited = kwargs
-
-
 def test_failed_import_shows_the_warning_icon(cog):
     cog.session_factory = FakeSession(FakeResponse(404, "nope", "text/plain"))
 
     async def back(interaction):
         pass
-    on_panel, in_menu = FakeInteraction(), FakeInteraction()
+    on_panel, in_menu = Click(), Click()
     run(cog.import_from_panel(on_panel, None))
     run(cog.import_from_panel(in_menu, back))
     from cogs.pimp_my_bot import theme
-    assert on_panel.edited["embed"].description.startswith(f"{theme.warnIcon} ")
-    assert in_menu.edited["embed"].description.startswith(f"{theme.warnIcon} {ms.SHARE_HINT}")
+    assert on_panel.text.startswith(f"{theme.warnIcon} ")
+    assert f"{theme.warnIcon} {ms.SHARE_HINT}" in in_menu.text
 
 
 def test_run_import_with_incomplete_mapping_says_what_is_missing(cog):
@@ -716,73 +702,60 @@ def build(factory):
     return run(make())
 
 
-def labels_of(view):
-    return [item.label for item in view.children if getattr(item, "label", None)]
-
-
-def test_panel_rows_with_and_without_sheet(cog):
+def test_panel_shows_the_import_only_with_a_sheet(cog):
     leaders = cog.leaders()
-    plain = build(lambda: ml.LeadersPanelView(leaders, sheet=False))
-    assert labels_of(plain)[3:] == ["Start New Cycle", "Sheet Settings"]
-    full = build(lambda: ml.LeadersPanelView(leaders, sheet=True))
-    assert labels_of(full)[3:] == ["Start New Cycle", "Sheet Settings", "Import Now", "Sheet Problems"]
-    assert [item.row for item in full.children] == [0, 0, 0, 1, 1, 1, 1]
-
-    async def back(interaction):
-        pass
-    days = build(lambda: ml.LeaderDaysView(leaders, GUILD, back))
-    assert labels_of(days)[3:] == ["Start New Cycle", "Sheet Settings", "Import Now", "Sheet Problems", "Back"]
-    assert [item.row for item in days.children] == [0, 0, 0, 1, 1, 1, 2, 2]
-    text = ml.panel_embed(True).description
-    assert text.index("Sheet Settings") < text.index("Import Now") < text.index("Sheet Problems")
+    plain = v2_text(build(lambda: ml.LeadersPanel(leaders, sheet=False)))
+    assert "Sheet Settings" in plain and "Import Now" not in plain and "Sheet Problems" not in plain
+    in_channel = v2_text(build(lambda: ml.LeadersPanel(leaders, sheet=True)))
+    in_menu = v2_text(build(lambda: ml.LeaderDays(leaders, GUILD, no_back)))
+    for text in (in_channel, in_menu):
+        assert text.index("Start New Cycle") < text.index("Sheet Settings") < text.index("Import Now") \
+            < text.index("Sheet Problems")
 
 
-def test_mapping_view_pages_selects_and_previews(cog):
+async def no_back(interaction):
+    pass
+
+
+def test_settings_show_the_columns_and_a_preview(cog):
     cog.sheet_text[GUILD] = one_row() + "11/16/2026 13:06:00,124,Bob,LOL,Construction,1 PM,6 PM,\n"
-    view = build(lambda: ms.SheetSettingsView(cog, GUILD, None))
-    selects = [item for item in view.children if hasattr(item, "options")]
-    assert len(selects) == 3 and all(len(item.options) <= 25 for item in selects)
-    assert selects[0].options[-1].label == "Player ID: Not in the sheet"
-    assert selects[0].options[1].default and selects[0].options[1].label == "Player ID: ID"
-    text = view.build_embed().description
-    assert ms.PRIVACY_LINE in text and "Alice" in text and "Bob" in text
-    pages = {item.label for item in view.children if getattr(item, "label", None)}
-    assert {"Next", "Change Link", "Remove Sheet"} <= pages
+    page = build(lambda: ms.SheetSettings(cog, GUILD, None))
+    text = v2_text(page)
+    assert ms.PRIVACY_LINE in text and "Alice" in text and "Bob" in text and "**Player ID:** ID" in text
+    picked = pick(page, "Pick a detail to change its column", "id")
+    options = v2_select(picked.view, "Column for Player ID").options
+    assert options[0].label == "Not in the sheet" and [o.label for o in options if o.default] == ["ID"]
 
 
-ROW_WIDTH_LIMIT, BUTTON_CHROME = 100, 6
+def test_picking_a_column_saves_it(cog):
+    cog.sheet_text[GUILD] = one_row()
+    picked = pick(build(lambda: ms.SheetSettings(cog, GUILD, None)), "Pick a detail to change its column", "name")
+    name = next(o.value for o in v2_select(picked.view, "Column for Name").options if o.label == "Tag")
+    assert "**Name:** Tag" in picked.pick("Column for Name", name).text
+    assert json.loads(ms.get_setting(cog.svs_conn, GUILD, "sheet_mapping"))["name"] == "Tag"
 
 
-def button_rows(view):
-    rows = {}
-    for item in view.children:
-        if getattr(item, "label", None) and not hasattr(item, "options"):
-            rows.setdefault(item.row, []).append(item.label)
-    return [rows[row] for row in sorted(rows)]
-
-
-@pytest.mark.parametrize("with_back,linked,counts", [(True, True, [3, 2]), (False, True, [2, 2]),
-                                                      (True, False, [2]), (False, False, [1])])
-def test_settings_button_rows_stay_even_and_fit(cog, with_back, linked, counts):
-    async def back(interaction):
-        pass
+@pytest.mark.parametrize("back,linked,labels", [
+    (no_back, True, ["Back", "Change Link", "Remove Sheet"]), (None, True, ["Change Link", "Remove Sheet"]),
+    (no_back, False, ["Back", "Set Link"]), (None, False, ["Set Link"])])
+def test_settings_buttons(cog, back, linked, labels):
     if not linked:
         set_setting(cog.svs_conn, GUILD, "sheet_url", None)
     cog.sheet_text[GUILD] = one_row()
-    view = build(lambda: ms.SheetSettingsView(cog, GUILD, back if with_back else None))
-    rows = button_rows(view)
-    assert [len(labels) for labels in rows] == counts
-    assert all(sum(map(len, labels)) + BUTTON_CHROME * len(labels) <= ROW_WIDTH_LIMIT for labels in rows)
-    assert len({item.row for item in view.children}) <= 5
-    if with_back:
-        assert rows[-1][-1] == "Back"
+    assert v2_labels(build(lambda: ms.SheetSettings(cog, GUILD, back))) == labels
 
 
-def test_select_default_marks_only_the_first_match(cog):
+def test_remove_sheet_asks_first(cog):
+    asked = press(build(lambda: ms.SheetSettings(cog, GUILD, None)), "Remove Sheet")
+    assert "forgets the column choices" in asked.text and ms.get_setting(cog.svs_conn, GUILD, "sheet_url")
+    assert ms.SHEET_REMOVED in asked.press("Remove Sheet").text
+    assert ms.get_setting(cog.svs_conn, GUILD, "sheet_url") is None
+
+
+def test_only_the_first_of_two_equal_columns_is_picked(cog):
     cog.sheet_text[GUILD] = "ID,ID,Day\n123,124,Research\n"
-    view = build(lambda: ms.SheetSettingsView(cog, GUILD, None))
-    first = next(item for item in view.children if hasattr(item, "options"))
-    assert [option.label for option in first.options if option.default] == ["Player ID: ID"]
+    page = build(lambda: ms.SheetSettings(cog, GUILD, None, picked="id"))
+    assert [o.label for o in v2_select(page, "Column for Player ID").options if o.default] == ["ID"]
 
 
 def test_problems_screen_lists_rows_plainly_and_explains(cog):
@@ -790,7 +763,7 @@ def test_problems_screen_lists_rows_plainly_and_explains(cog):
                          "'Phatty', '')")
     cog.svs_conn.execute(f"INSERT INTO minister_sheet_problems VALUES ({GUILD}, '77|Construction Day', 'slot taken', '', '')")
     cog.svs_conn.commit()
-    text = ms.problems_embed(cog.svs_conn, GUILD).description
+    text = v2_text(build(lambda: ms.problems_page(cog.svs_conn, GUILD, None)))
     assert "Phatty (12345), Research Day: not in the member list" in text
     assert "77, Construction Day: slot taken" in text and "|" not in text and "Edit Slots" in text
     assert "turn on Open Registration in Sign-ups to allow them" in text
@@ -799,7 +772,7 @@ def test_problems_screen_lists_rows_plainly_and_explains(cog):
 def test_problems_screen_has_no_registration_hint_without_member_problems(cog):
     cog.svs_conn.execute(f"INSERT INTO minister_sheet_problems VALUES ({GUILD}, '77|Construction Day', 'slot taken', '', '')")
     cog.svs_conn.commit()
-    assert "Open Registration" not in ms.problems_embed(cog.svs_conn, GUILD).description
+    assert "Open Registration" not in v2_text(build(lambda: ms.problems_page(cog.svs_conn, GUILD, None)))
 
 
 CYCLE_START = datetime(2026, 11, 16, 9, 30, tzinfo=timezone.utc)
@@ -934,8 +907,8 @@ def test_problem_rows_remember_the_name_from_the_sheet(conn, users):
 def test_an_import_posts_one_summary_to_the_minister_log_channel(cog, monkeypatch):
     sent = []
 
-    async def send(embed):
-        sent.append(embed)
+    async def send(view, **_):
+        sent.append(v2_text(view))
     cog.svs_conn.execute("INSERT OR REPLACE INTO reference (guild_id, context, context_id) VALUES (?, 'minister log channel', 55)", (GUILD,))
     cog.svs_conn.commit()
     cog.bot.get_channel = lambda channel_id: SimpleNamespace(send=send)
@@ -943,9 +916,8 @@ def test_an_import_posts_one_summary_to_the_minister_log_channel(cog, monkeypatc
     cog.session_factory = FakeSession(FakeResponse(200, one_row(), "text/csv"))
     run(cog.run_import(GUILD))
     run(cog.run_import(GUILD))
-    assert [embed.title for embed in sent] == ["Google Sheet import"]
-    assert sent[0].description == "**Research Day:** [SIR] Alice (123) applied"
-    assert sent[0].author.name == "From Google Sheet import"
+    assert len(sent) == 1 and "Google Sheet import" in sent[0]
+    assert "**Research Day:** [SIR] Alice (123) applied" in sent[0] and "From Google Sheet import" in sent[0]
 
 
 def test_unchanged_problems_are_not_rewritten(conn, monkeypatch):

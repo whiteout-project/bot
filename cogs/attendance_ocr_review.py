@@ -14,7 +14,8 @@ from typing import Optional
 
 import discord
 
-from .pimp_my_bot import theme, menu_timeout, confirm_timeout, safe_edit_message
+from . import ui_v2
+from .pimp_my_bot import theme, menu_timeout, confirm_timeout, count_text
 from .attendance_ocr_parsers import can_edit_session
 from .bear_track import _isolate_rtl, _ltr_line
 from .alliance_member_edit import new_member_name_input, unknown_fid_refusal
@@ -109,7 +110,7 @@ def _format_compact(n: Optional[int]) -> str:
     return str(n)
 
 
-class EventReviewView(discord.ui.View):
+class EventReviewView(ui_v2.MenuLayout):
     """Review for a Foundry/Canyon event — mode auto-detected from the row lists."""
 
     ROWS_PER_PAGE = 25
@@ -153,7 +154,7 @@ class EventReviewView(discord.ui.View):
         # When on, the dropdown + visible list show only rows still needing a
         # player assigned — so admins can fix a big roster without paging all.
         self.show_unmatched_only = False
-        self._build_components()
+        self._build()
 
     def _reconcile_result_twins(self, reg_fids: set) -> None:
         """A result row matched to a duplicate-name twin who didn't register is
@@ -321,189 +322,123 @@ class EventReviewView(discord.ui.View):
         return rows
 
     def _status_banner(self) -> str:
-        scope = self._event_scope_phrase()
+        """What Submit will do. In edit mode there is no Submit."""
+        if self.edit_mode:
+            return f"{theme.infoIcon} Changes are saved as you make them."
         if getattr(self.session, "power_only_snapshot", False):
-            return (
-                f"{theme.infoIcon} **Power snapshot** — Submit updates each matched "
-                f"player's Power. Unmatched rows are skipped; no attendance is recorded."
-            )
-        if self.simple:
-            return (
-                f"{theme.infoIcon} **Scored players** — everyone in the alliance "
-                f"takes part; this records who actually scored. Players who didn't "
-                f"score simply aren't listed."
-            )
-        if self.enriching_open_session_id:
-            return (
-                f"{theme.verifiedIcon} **Matched existing event registration** — "
-                f"Submit closes the event and marks no-shows Absent."
-            )
-        if self.mode == "complete":
-            return (f"{theme.verifiedIcon} **Registration + Result captured** — "
-                    "Submit closes this event.")
-        if self.mode == "registration":
-            return (
-                f"{theme.warnIcon} **Registration only** — Submit saves this "
-                f"{scope}; the result mail you upload later will close it."
-            )
-        tail = ("0-point players are marked absent." if self.zero_is_absent
-                else "no Absent flip.")
-        return (f"{theme.warnIcon} **Result only** — no matching registration "
-                f"found. Submit records results; {tail}")
-
-    def _event_scope_phrase(self) -> str:
-        """Short human phrase identifying this session (legion + date)."""
-        bits = []
-        if self.session.detected_legion:
-            bits.append(self.session.detected_legion)
-        if self.session.detected_date:
-            bits.append(f"on {self.session.detected_date.isoformat()}")
-        return " ".join(bits) if bits else "event"
-
-    def build_embed(self) -> discord.Embed:
-        cfg = EVENT_TYPES.get(self.session.event_type)
-        label = cfg.label if cfg else self.session.event_type
-
-        title_bits = [f"{theme.verifiedIcon} {label}"]
-        if self.session.detected_legion:
-            title_bits.append(f"· {self.session.detected_legion}")
-        if self.session.detected_date:
-            date_part = self.session.detected_date.isoformat()
-            if self.session.detected_time:
-                date_part += f" {self.session.detected_time} UTC"
-            title_bits.append(f"· {date_part}")
-
-        if self.simple:
-            legend = (f"• Icons: {theme.verifiedIcon} matched · "
-                      f"{theme.warnIcon} check · {theme.deniedIcon} unmatched")
-        else:
-            legend = f"• Icons: {theme.verifiedIcon} present · {theme.deniedIcon} absent"
-        desc_lines = [
-            f"{theme.upperDivider}",
-            self._status_banner(),
-            "",
-            "• Edit any rows that need fixing, then Submit.",
-            "• Empty the Name field on edit to delete a row.",
-            legend,
-        ]
-        if self.zero_is_absent:
-            desc_lines.append("• Set a player's points to `0` to mark them **absent**.")
-        if self.existing_session_id is not None:
-            desc_lines.append(
-                f"\n{theme.refreshIcon} **Editing existing record** — Submit will "
-                "UPDATE the stored data, merging your changes with what was saved before."
-            )
-        if self.session.detected_time is None:
-            allowed = _allowed_time_slots(self.session.db_event_type)
-            if allowed:
-                desc_lines.append(
-                    f"\n{theme.warnIcon} **Event time not set** — use the "
-                    f"**Time** button to pick a UTC slot ({', '.join(allowed)})."
-                )
-        # Status counts up top where they're actually seen (was an easily-missed
-        # footer). Lists what still needs the admin's attention before submit.
-        attention = self._build_footer_bits()
-        if attention:
-            desc_lines.append(f"\n**{theme.warnIcon} Needs attention**")
-            desc_lines.extend(f"• {bit}" for bit in attention)
-
-        if self.session.alliance_rank is not None:
-            desc_lines.append(
-                f"\n**{theme.crownIcon} Alliance ranked No. {self.session.alliance_rank}**"
-            )
-
-        if self.session.alliance_scores:
-            desc_lines.append(f"\n**{theme.shieldIcon} Scoreboard**")
-            medal = ["🥇", "🥈", "🥉"]
-            for i, sc in enumerate(self.session.alliance_scores):
-                m = medal[i] if i < len(medal) else "•"
-                legion = f" · {sc['legion']}" if sc.get("legion") else ""
-                number = (f"#{sc['rank']}" if sc.get("rank") is not None
-                          else f"{theme.warnIcon} {CARD_NUMBER_WORD.lower()} number missing")
-                desc_lines.append(
-                    f"{m} {number} {_card_name(sc)} — `{_format_int(sc.get('score'))}`{legion}"
-                )
-
-        if self.session.stats:
-            desc_lines.append(f"\n**{theme.chartIcon} Battle Stats**")
-            stat_pairs = [
-                f"{_STAT_LABELS.get(k, k)}: `{_format_compact(v)}`"
-                for k, v in self.session.stats.items()
-            ]
-            for i in range(0, len(stat_pairs), 4):
-                desc_lines.append(" · ".join(stat_pairs[i:i + 4]))
-
-        if self.session.mvps:
-            # Group by MVP name so a one-line summary reads compactly:
-            #   MVPs: MIMOUN (Fuel, Squads, Buildings) · HOGER KURDI (Speedups) · …
-            by_name: dict[str, list[str]] = {}
-            for mvp in self.session.mvps:
-                stat_label = _STAT_LABELS.get(mvp["stat_key"], mvp["stat_key"])
-                by_name.setdefault(mvp["name"], []).append(stat_label)
-            mvp_bits = [f"**{name}** ({', '.join(stats)})"
-                        for name, stats in by_name.items()]
-            desc_lines.append(f"\n**{theme.crownIcon} MVPs:** " + " · ".join(mvp_bits))
-
-        # The visible list: filtered view when the Unmatched-only toggle is on;
-        # otherwise complete mode inlines the merged table into the description
-        # (4096 chars vs a 1024 field), and other modes use the fields below.
-        if self.show_unmatched_only:
-            self._append_filtered_lines(desc_lines)
+            text = f"{theme.infoIcon} Submit updates the Power of every matched player."
+        elif self.simple:
+            text = f"{theme.infoIcon} Everyone who scored. Submit saves the event."
+        elif self.enriching_open_session_id:
+            text = (f"{theme.verifiedIcon} This event's registration was found. "
+                    "Submit closes the event and marks no-shows absent.")
         elif self.mode == "complete":
-            self._append_merged_player_lines(desc_lines)
+            text = f"{theme.verifiedIcon} Registration and result are both here. Submit closes the event."
+        elif self.mode == "registration":
+            text = f"{theme.warnIcon} Registration only. Upload the result mail later to close the event."
         else:
-            self._append_section_lines(desc_lines)
+            text = f"{theme.warnIcon} Result only, without a registration."
+            if self.zero_is_absent:
+                text += " Players with 0 points are marked absent."
+        if self.existing_session_id is not None:
+            text += f"\n{theme.refreshIcon} This event was saved before. Submit updates it."
+        return text
 
-        desc_lines.append(f"{theme.lowerDivider}")
+    def _title(self) -> str:
+        session = self.session
+        cfg = EVENT_TYPES.get(session.event_type)
+        bits = [cfg.label if cfg else session.event_type]
+        if session.detected_legion:
+            bits.append(session.detected_legion)
+        if session.detected_date:
+            bits.append(session.detected_date.isoformat()
+                        + (f" {session.detected_time} UTC" if session.detected_time else ""))
+        return " · ".join(bits)
 
-        embed = discord.Embed(
-            title=" ".join(title_bits),
-            description="\n".join(desc_lines),
-            color=theme.emColor3,
-        )
+    def _facts(self, mark_own: bool = False) -> list[str]:
+        """The alliance's rank, the scoreboard, battle stats and MVPs, one text each."""
+        session, facts = self.session, []
+        if session.alliance_rank is not None:
+            facts.append(f"{theme.crownIcon} **Alliance rank:** No. {session.alliance_rank}")
+        if session.alliance_scores:
+            lines = [f"{theme.shieldIcon} **Scoreboard**"]
+            for i, card in enumerate(session.alliance_scores):
+                number = (f"#{card['rank']}" if card.get("rank") is not None
+                          else f"{theme.warnIcon} {CARD_NUMBER_WORD.lower()} number missing")
+                own = " **(you)**" if mark_own and self._is_own_scoreboard_entry(card) else ""
+                legion = f" · {card['legion']}" if card.get("legion") else ""
+                lines.append(f"{'🥇🥈🥉'[i] if i < 3 else '•'} {number} {_card_name(card)}{own} · "
+                             f"`{_format_int(card.get('score'))}`{legion}")
+            facts.append("\n".join(lines))
+        if session.stats:
+            pairs = [f"{_STAT_LABELS.get(k, k)}: `{_format_compact(v)}`" for k, v in session.stats.items()]
+            facts.append("\n".join([f"{theme.chartIcon} **Battle Stats**",
+                                    *(" · ".join(pairs[i:i + 4]) for i in range(0, len(pairs), 4))]))
+        if session.mvps:
+            by_name: dict[str, list[str]] = {}
+            for mvp in session.mvps:
+                by_name.setdefault(mvp["name"], []).append(
+                    f"{_STAT_LABELS.get(mvp['stat_key'], mvp['stat_key'])} `{_format_compact(mvp['value'])}`")
+            facts.append("\n".join([f"{theme.crownIcon} **MVPs**",
+                                    *(f"**{name}** · {', '.join(stats)}" for name, stats in by_name.items())]))
+        return facts
 
-        if not self.all_rows:
-            embed.add_field(
-                name="Players",
-                value="*No player rows detected. Use Add Row to add manually.*",
-                inline=False,
-            )
-        return embed
-
-    def _append_section_lines(self, desc_lines: list[str]) -> None:
-        """Non-complete mode shows exactly one populated section (registered XOR
-        result). Rendered into the description (4096 budget) so a full page fits
-        without the awkward mid-page '(truncated)' — pagination shows the rest."""
+    def _list_title(self) -> str:
+        if self.show_unmatched_only:
+            return f"{theme.deniedIcon} **Unmatched · {self._unmatched_total()}**"
+        if self.mode == "complete":
+            merged = self._build_merged_view()
+            counts = {state: sum(1 for r in merged if r["attendance"] == state)
+                      for state in ("present", "absent", "needs_review")}
+            bits = [f"{theme.verifiedIcon} {counts['present']} present"]
+            if counts["absent"]:
+                bits.append(f"{theme.deniedIcon} {counts['absent']} absent")
+            if counts["needs_review"]:
+                bits.append(f"{theme.warnIcon} {counts['needs_review']} to check")
+            return f"{theme.membersIcon} **Players · {len(merged)}** ({' · '.join(bits)})"
         if self.has_registration:
-            rows = self.registered_rows
-            label = f"{theme.userIcon} Registered ({self.registration_value_label})"
+            return f"{theme.userIcon} **Registered · {len(self.registered_rows)}** ({self.registration_value_label})"
+        return f"{theme.chartIcon} **Results · {len(self.result_rows)}** ({self.result_value_label})"
+
+    def _entry_line(self, kind: str, key: int, row: dict, unmatched: bool) -> str:
+        """One player in the visible list."""
+        name = _isolate_rtl(row.get("nickname") or row.get("name") or "?")  # never empty: empty backticks break the line
+        if kind == "merged":
+            number, icon = key + 1, _ATTENDANCE_ICON.get(row["attendance"], "")
+            unsure = row["match_status"] in ("likely", "review")
+            values = []
+            if row["registered_value"] is not None:
+                values.append(f"{self._fmt_reg(row['registered_value'])} {self._reg_tag()}")
+            if row["attendance"] == "absent":
+                values.append("Absent")
+            elif row["result_value"] is not None:
+                values.append(f"{_format_compact(row['result_value'])} Pts")
         else:
-            rows = self.result_rows
-            label = f"{theme.chartIcon} Results ({self.result_value_label})"
-        if not rows:
-            return
-        start = self.page * self.ROWS_PER_PAGE
-        page_rows = rows[start:start + self.ROWS_PER_PAGE]
-        desc_lines.append(f"\n**{label} · {len(rows)}**")
-        budget_remaining = 4096 - sum(len(l) + 1 for l in desc_lines) - 120
-        is_result = not self.has_registration
-        for offset, r in enumerate(page_rows):
-            i = start + offset + 1  # global row number, stable across pages
-            absent = is_result and self.zero_is_absent and not r["value"]
-            icon = theme.deniedIcon if absent else _STATUS_ICON.get(r["status"], "")
-            name = _isolate_rtl(r["nickname"] or r["name"] or "?")  # never empty: empty backticks break the line
-            if r["status"] in ("auto", "manual") and r["fid"] and r["fid"] > 0:
-                player = f"`{name}` (`{r['fid']}`)"
-            elif r["status"] in ("likely", "review") and r["fid"] and r["fid"] > 0:
-                player = f"`{name}` ({r['status']}) (`{r['fid']}`)"
-            else:
-                player = f"`{name}` — no match"
-            tail = "`Absent`" if absent else f"`{_format_int(r['value'])}`"
-            line = _ltr_line(f"**#{i}** {icon} {player} — {tail}")
-            if budget_remaining - len(line) - 1 < 0:
-                break  # rest is on the next page — pagination, not a truncation note
-            desc_lines.append(line)
-            budget_remaining -= len(line) + 1
+            number = self._global_to_local(key)[1] + 1
+            absent = row["_kind"] == "result" and self.zero_is_absent and not row["value"]
+            icon = theme.deniedIcon if absent else _STATUS_ICON.get(row["status"], "")
+            unsure = row["status"] in ("likely", "review")
+            values = ["Absent" if absent else _format_int(row["value"])]
+        about = " *(unmatched)*" if unmatched else f" `{row['fid']}`" + (" *(unsure)*" if unsure else "")
+        return _ltr_line(f"**#{number}** {icon} `{name}`{about} · {' · '.join(f'`{v}`' for v in values)}")
+
+    def _entry_option(self, kind: str, key: int, row: dict, unmatched: bool) -> discord.SelectOption:
+        number = key + 1 if kind == "merged" else self._global_to_local(key)[1] + 1
+        status = row["match_status"] if kind == "merged" else row["status"]
+        tag = " (unmatched)" if unmatched else " (unsure)" if status in ("likely", "review") else ""
+        if kind == "merged":
+            values = []
+            if row["registered_value"] is not None:
+                values.append(f"{self._fmt_reg(row['registered_value'])} {self._reg_tag()}")
+            if row["result_value"] is not None:
+                values.append(f"{_format_compact(row['result_value'])} Pts")
+            elif row["attendance"] == "absent":
+                values.append("Absent")
+        else:
+            values = [_format_int(row["value"])] + ([] if unmatched else [f"ID {row['fid']}"])
+        return discord.SelectOption(
+            label=_ltr_line(f"#{number} {row['nickname'] or row['name'] or '(unreadable)'}{tag}")[:100],
+            value=f"{kind}:{key}", description=" · ".join(values)[:100])
 
     def _reg_tag(self) -> str:
         return "CP" if self.registration_value_label == "Combat Power" else "Pwr"
@@ -514,122 +449,30 @@ class EventReviewView(discord.ui.View):
             return _format_int(value)
         return _format_compact(value)
 
-    def _append_merged_player_lines(self, desc_lines: list[str]) -> None:
-        """One row per player into the description (present → needs-review →
-        absent), truncating with a hint near the 4096-char budget."""
-        merged = self._build_merged_view()
-        if not merged:
-            return
-        present = sum(1 for r in merged if r["attendance"] == "present")
-        absent = sum(1 for r in merged if r["attendance"] == "absent")
-        needs_review = sum(1 for r in merged if r["attendance"] == "needs_review")
-        header_bits = [f"{theme.verifiedIcon} {present} present"]
-        if absent:
-            header_bits.append(f"{theme.deniedIcon} {absent} absent")
-        if needs_review:
-            header_bits.append(f"{theme.warnIcon} {needs_review} needs review")
-        desc_lines.append(
-            f"\n**Players · {len(merged)} ({' · '.join(header_bits)})**"
-        )
-
-        # Page the visible list to match the dropdown so Prev/Next move through it.
-        start = self.page * self.ROWS_PER_PAGE
-        page_rows = merged[start:start + self.ROWS_PER_PAGE]
-        rendered = 0
-        budget_remaining = 4096 - sum(len(l) + 1 for l in desc_lines) - 100
-        for offset, r in enumerate(page_rows):
-            i = start + offset + 1
-            att = _ATTENDANCE_ICON.get(r["attendance"], "")
-            display = _isolate_rtl(r["nickname"] or r["name"] or "?")
-            ms = r["match_status"]
-            if not r["fid"] or r["fid"] < 0:
-                qual = " *(unmatched)*"
-            elif ms in ("likely", "review"):
-                qual = " *(unsure)*"
-            else:
-                qual = ""
-            bits = [f"**#{i}** {att} `{display}`{qual}"]
-            if r["fid"] and r["fid"] > 0:
-                bits.append(f"`{r['fid']}`")
-            if r["registered_value"] is not None:
-                bits.append(f"`{self._fmt_reg(r['registered_value'])}` {self._reg_tag()}")
-            if r["attendance"] == "absent":
-                bits.append("`Absent`")
-            elif r["result_value"] is not None:
-                bits.append(f"`{_format_compact(r['result_value'])}` Pts")
-            line = _ltr_line(" · ".join(bits))
-            if budget_remaining - len(line) - 1 < 0:
-                desc_lines.append(f"_…and {len(page_rows) - rendered} more on this "
-                                  "page. Open Edit a player row to see all_")
-                return
-            desc_lines.append(line)
-            budget_remaining -= len(line) + 1
-            rendered += 1
-
-    def _append_filtered_lines(self, desc_lines: list[str]) -> None:
-        """Render the Unmatched-only list (page slice) into the description.
-        Names only — the admin matches by name via the dropdown."""
-        entries = self._edit_entries()  # already filtered to unmatched
-        total = len(entries)
-        desc_lines.append(f"\n**{theme.deniedIcon} Unmatched rows · {total}**")
-        if total == 0:
-            desc_lines.append(
-                f"{theme.verifiedIcon} All rows are matched. Nothing to assign."
-            )
-            return
-        start = self.page * self.ROWS_PER_PAGE
-        page_rows = entries[start:start + self.ROWS_PER_PAGE]
-        budget_remaining = 4096 - sum(len(l) + 1 for l in desc_lines) - 120
-        for offset, (kind, _key, row, _um) in enumerate(page_rows):
-            name = _isolate_rtl(row.get("nickname") or row.get("name") or "(unreadable)")
-            if kind == "merged":
-                vbits = []
-                if row.get("registered_value") is not None:
-                    vbits.append(f"{self._fmt_reg(row['registered_value'])} {self._reg_tag()}")
-                if row.get("result_value") is not None:
-                    vbits.append(f"{_format_compact(row['result_value'])} Pts")
-                tail = " · ".join(vbits) if vbits else "—"
-            else:
-                tail = f"`{_format_int(row['value'])}`"
-            line = _ltr_line(f"{theme.deniedIcon} `{name}` — {tail}")
-            if budget_remaining - len(line) - 1 < 0:
-                desc_lines.append(
-                    f"_…and {total - (start + offset)} more. Use the dropdown_"
-                )
-                return
-            desc_lines.append(line)
-            budget_remaining -= len(line) + 1
-
-    def _build_footer_bits(self) -> list[str]:
-        bits = []
+    def _attention(self) -> list[str]:
+        """What the admin should look at before submitting."""
         if self.mode == "complete":
             merged = self._build_merged_view()
-            needs_review = sum(1 for r in merged if r["attendance"] == "needs_review")
+            to_check = sum(1 for r in merged if r["attendance"] == "needs_review")
             absent = sum(1 for r in merged if r["attendance"] == "absent")
-            unmatched = sum(1 for r in merged if not r["fid"] or r["fid"] < 0)
-            low_conf = sum(
-                1 for r in merged
-                if r["fid"] and r["fid"] > 0 and r["match_status"] in ("likely", "review")
-            )
-            if needs_review:
-                bits.append(f"{needs_review} needs review")
-            if unmatched:
-                bits.append(f"{unmatched} unmatched: use Edit a player row to assign")
-            if low_conf:
-                bits.append(f"{low_conf} low-confidence: verify before submit")
-            if absent:
-                bits.append(f"{absent} will be marked Absent")
-            return bits
-
-        unmatched = sum(1 for r in self.all_rows if not r["fid"])
-        low_conf = sum(1 for r in self.all_rows if r["status"] in ("likely", "review"))
-        absent_count = self._would_be_absent_count()
+            unsure = sum(1 for r in merged if not self._fid_unmatched(r["fid"])
+                         and r["match_status"] in ("likely", "review"))
+        else:
+            to_check = 0
+            absent = self._would_be_absent_count()
+            unsure = sum(1 for r in self.all_rows if r["status"] in ("likely", "review"))
+        unmatched = self._unmatched_total()
+        bits = []
+        if to_check:
+            bits.append(f"{to_check} played without a registration")
         if unmatched:
-            bits.append(f"{unmatched} unmatched: use Edit a player row to assign")
-        if low_conf:
-            bits.append(f"{low_conf} low-confidence: verify before submit")
-        if absent_count:
-            bits.append(f"{absent_count} will be marked Absent")
+            bits.append(f"{unmatched} unmatched, pick a player for {'it' if unmatched == 1 else 'them'}")
+        if unsure:
+            bits.append(f"{unsure} unsure {'match' if unsure == 1 else 'matches'}")
+        if absent:
+            bits.append(f"{absent} will be marked absent")
+        if self.session.detected_time is None and _allowed_time_slots(self.session.db_event_type):
+            bits.append("The event time isn't set")
         return bits
 
     def _would_be_absent_count(self) -> int:
@@ -699,140 +542,70 @@ class EventReviewView(discord.ui.View):
     def _total_pages(self) -> int:
         return max(1, (self._dropdown_count() + self.ROWS_PER_PAGE - 1) // self.ROWS_PER_PAGE)
 
-    def _build_components(self):
-        self.clear_items()
-        # Clamp the page in case the filtered list shrank under the cursor
-        # (e.g. the last unmatched row on this page was just assigned).
-        self.page = max(0, min(self.page, self._total_pages() - 1))
+    def _build(self):
+        pages = self._total_pages()
+        # The filtered list can shrink below the open page, e.g. after its last unmatched row was assigned.
+        self.page = max(0, min(self.page, pages - 1))
         entries = self._edit_entries()
-        total = len(entries)
-        if total:
-            start = self.page * self.ROWS_PER_PAGE
-            end = min(start + self.ROWS_PER_PAGE, total)
-            options = []
-            for kind, key, row, um in entries[start:end]:
-                if kind == "merged":
-                    name_part = row["nickname"] or row["name"] or "(unreadable)"
-                    tag = " (unmatched)" if um else (
-                        " (unsure)" if row["match_status"] in ("likely", "review") else "")
-                    label = _ltr_line(f"#{key + 1} {name_part}{tag}")[:100]
-                    desc_bits = []
-                    if row["registered_value"] is not None:
-                        desc_bits.append(f"{self._fmt_reg(row['registered_value'])} {self._reg_tag()}")
-                    if row["result_value"] is not None:
-                        desc_bits.append(f"{_format_compact(row['result_value'])} Pts")
-                    elif row["attendance"] == "absent":
-                        desc_bits.append("Absent")
-                    desc = " · ".join(desc_bits)[:100]
-                    options.append(discord.SelectOption(
-                        label=label, value=f"merged:{key}", description=desc,
-                    ))
-                else:
-                    _bucket, local_idx = self._global_to_local(key)
-                    name_part = row["nickname"] or row["name"] or "(unreadable)"
-                    fid_part = f" · {row['fid']}" if row.get("fid") else ""
-                    tag = " (unmatched)" if um else ""
-                    label = _ltr_line(f"#{local_idx + 1} {name_part}{fid_part}{tag}")[:100]
-                    desc = f"{_format_int(row['value'])} · {row['status']}"[:100]
-                    options.append(discord.SelectOption(
-                        label=label, value=f"raw:{key}", description=desc,
-                    ))
-            placeholder = ("Edit an unmatched row…" if self.show_unmatched_only
-                           else "Edit a player row…")
-            select = discord.ui.Select(
-                placeholder=placeholder, options=options, row=0,
-            )
-            select.callback = self._on_edit_row
-            self.add_item(select)
+        first = self.page * self.ROWS_PER_PAGE
+        shown = entries[first:first + self.ROWS_PER_PAGE]
+        attention = self._attention()
 
-        # Row 1: pagination — sits directly under the dropdown so navigation
-        # is right next to what it affects. Auto-hidden when only 1 page.
-        total_pages = self._total_pages()
-        if total_pages > 1:
-            prev = discord.ui.Button(
-                label="Prev", emoji=theme.prevIcon,
-                style=discord.ButtonStyle.secondary, row=1,
-                disabled=self.page == 0,
-            )
-            prev.callback = self._on_prev
-            self.add_item(prev)
-            page_label = discord.ui.Button(
-                label=f"Page {self.page + 1}/{total_pages}",
-                style=discord.ButtonStyle.secondary, row=1, disabled=True,
-            )
-            self.add_item(page_label)
-            nxt = discord.ui.Button(
-                label="Next", emoji=theme.nextIcon,
-                style=discord.ButtonStyle.secondary, row=1,
-                disabled=self.page >= total_pages - 1,
-            )
-            nxt.callback = self._on_next
-            self.add_item(nxt)
-
-        # Row 2: Time / Add Row / Edit Event Info
-        if _allowed_time_slots(self.session.db_event_type):
-            time_label = self.session.detected_time or "not set"
-            time_btn = discord.ui.Button(
-                label=f"Time: {time_label}",
-                emoji=theme.timeIcon,
-                style=(discord.ButtonStyle.success if self.session.detected_time
-                       else discord.ButtonStyle.secondary),
-                row=2,
-            )
-            time_btn.callback = self._on_set_time
-            self.add_item(time_btn)
-        # Unmatched-only filter — shown when there's something to filter (or the
-        # filter is already on, so you can switch back).
-        um_total = self._unmatched_total()
-        if um_total or self.show_unmatched_only:
-            on = self.show_unmatched_only
-            label = f"Unmatched: {'On' if on else 'Off'}"
-            toggle = discord.ui.Button(
-                label=label, emoji=theme.eyeIcon,
-                style=discord.ButtonStyle.success if on else discord.ButtonStyle.secondary,
-                row=2,
-            )
-            toggle.callback = self._on_toggle_unmatched
-            self.add_item(toggle)
-        # A power snapshot has no event fields but the date — label it plainly.
-        header_label = ("Set Date" if getattr(self.session, "power_only_snapshot", False)
-                        else "Edit Event Info")
-        for label, emoji, style, cb in (
-            ("Add Row", theme.addIcon, discord.ButtonStyle.secondary, self._on_add_row),
-            (header_label, theme.editListIcon, discord.ButtonStyle.secondary, self._on_edit_header),
-        ):
-            btn = discord.ui.Button(label=label, emoji=emoji, style=style, row=2)
-            btn.callback = cb
-            self.add_item(btn)
-
-        # Canyon result mails carry a stats + MVP panel; always offer the editor
-        # there (fix a misread, or fill a panel OCR missed), plus wherever any
-        # stat/MVP was parsed.
-        if self.session.db_event_type in STATS_PANEL_EVENTS or self.session.stats or self.session.mvps:
-            stats_btn = discord.ui.Button(
-                label="Stats & MVPs", emoji=theme.crownIcon,
-                style=discord.ButtonStyle.secondary, row=2)
-            stats_btn.callback = self._on_edit_stats
-            self.add_item(stats_btn)
-
-        # Row 3: Back (edit mode autosaves) — or Submit / Cancel (upload review).
-        if self.edit_mode:
-            row3 = [
-                ("Back", theme.backIcon, discord.ButtonStyle.secondary, self._on_back_edit),
-                ("Delete Event", theme.trashIcon, discord.ButtonStyle.danger, self._on_delete_event),
-            ]
+        blocks = [ui_v2.header(theme.documentIcon, self._title()), ui_v2.text(self._status_banner())]
+        if attention:
+            blocks.append(ui_v2.text("\n".join([f"{theme.warnIcon} **To check**", *(f"• {bit}" for bit in attention)])))
+        blocks.append(ui_v2.separator())
+        facts = self._facts()
+        if facts:
+            blocks += [ui_v2.text("\n\n".join(facts)), ui_v2.separator()]
+        blocks.append(ui_v2.text(self._list_title()))
+        tips = "Clear the name to delete a row."
+        if self.zero_is_absent:
+            tips += " 0 points means absent."
+        if shown:
+            used = sum(len(block.content) for block in blocks if isinstance(block, discord.ui.TextDisplay))
+            blocks += [
+                ui_v2.listing([self._entry_line(*entry) for entry in shown], "more in the dropdown",
+                              3900 - used - len(tips)),
+                ui_v2.select("Pick a row to edit", [self._entry_option(*entry) for entry in shown], self._on_edit_row),
+                *ui_v2.pager(self.page, pages, self._on_prev, self._on_next),
+                ui_v2.note(tips)]
         else:
-            row3 = [
-                ("Submit", theme.verifiedIcon, discord.ButtonStyle.success, self._on_submit),
-                ("Cancel", theme.deniedIcon, discord.ButtonStyle.danger, self._on_cancel),
-            ]
-        if self.session.alliance_scores:
-            row3.insert(0, ("Edit Scoreboard", theme.shieldIcon, discord.ButtonStyle.secondary,
-                            self._on_edit_scoreboard))
-        for label, emoji, style, cb in row3:
-            btn = discord.ui.Button(label=label, emoji=emoji, style=style, row=3)
-            btn.callback = cb
-            self.add_item(btn)
+            blocks.append(ui_v2.text(f"{theme.verifiedIcon} Every row has a player." if self.show_unmatched_only
+                                     else "No players were read. **Add Row** adds one by hand."))
+        self.show(*blocks, ui_v2.separator(), ui_v2.row(*self._edit_buttons()), ui_v2.row(*self._end_buttons()),
+                  color=theme.emColor3)
+
+    def _edit_buttons(self) -> list[discord.ui.Button]:
+        session = self.session
+        buttons = [ui_v2.button("Add Row", self._on_add_row, emoji=theme.addIcon),
+                   # A power snapshot has no event fields but the date.
+                   ui_v2.button("Set Date" if getattr(session, "power_only_snapshot", False) else "Edit Event Info",
+                                self._on_edit_header, emoji=theme.editListIcon)]
+        if _allowed_time_slots(session.db_event_type):
+            buttons.append(ui_v2.button(f"Time: {session.detected_time or 'not set'}", self._on_set_time,
+                                        emoji=theme.timeIcon))
+        # Canyon result mails have a stats and MVP panel, so it can always be filled in there.
+        if session.db_event_type in STATS_PANEL_EVENTS or session.stats or session.mvps:
+            buttons.append(ui_v2.button("Stats & MVPs", self._on_edit_stats, emoji=theme.crownIcon))
+        if session.alliance_scores:
+            buttons.append(ui_v2.button("Edit Scoreboard", self._on_edit_scoreboard, emoji=theme.shieldIcon))
+        return buttons
+
+    def _end_buttons(self) -> list[discord.ui.Button]:
+        if self.edit_mode:
+            buttons = [ui_v2.button("Back", self._on_back_edit, emoji=theme.backIcon),
+                       ui_v2.button("Delete Event", self._on_delete_event, emoji=theme.trashIcon,
+                                    style=discord.ButtonStyle.danger)]
+        else:
+            buttons = [ui_v2.button("Submit", self._on_submit, emoji=theme.verifiedIcon,
+                                    style=discord.ButtonStyle.success),
+                       ui_v2.button("Cancel", self._on_cancel, emoji=theme.deniedIcon,
+                                    style=discord.ButtonStyle.danger)]
+        if self._unmatched_total() or self.show_unmatched_only:
+            buttons.insert(1, ui_v2.button("Show All" if self.show_unmatched_only else "Only Unmatched",
+                                           self._on_toggle_unmatched, emoji=theme.eyeIcon))
+        return buttons
 
     # ── interaction guards ────────────────────────────────────────────────
 
@@ -840,31 +613,18 @@ class EventReviewView(discord.ui.View):
         return await can_edit_session(self.session, interaction)
 
     async def on_timeout(self):
-        """Replace the big review embed with a small expiry notice so the
-        channel doesn't keep a stale table sitting around after a walked-away
-        review."""
+        """Replaces a review nobody finished, so the channel doesn't keep a stale table."""
         # Skip if the review was already resolved (submitted/cancelled).
         if (self.session.channel.id, self.session.uploader_id) not in self.session.cog.active_sessions:
             return
         if self.session.progress_message:
             try:
-                await self.session.progress_message.edit(
-                    embed=discord.Embed(
-                        title=f"{theme.warnIcon} Review session expired",
-                        description=(
-                            "No activity in this review for a while, so the "
-                            "session was discarded. **Upload the screenshots "
-                            "again** to start a fresh review."
-                        ),
-                        color=theme.emColor2,
-                    ),
-                    view=None,
-                )
+                await ui_v2.change(self.session.progress_message, ui_v2.notice(
+                    "Nobody finished this review, so nothing was saved. Upload the screenshots again to start over.",
+                    title=f"{theme.hourglassIcon} Review Expired"))
             except (discord.NotFound, discord.HTTPException):
                 pass
-        self.session.cog.end_session(
-            self.session.channel.id, self.session.uploader_id,
-        )
+        self.session.cog.end_session(self.session.channel.id, self.session.uploader_id)
 
     # ── callbacks ─────────────────────────────────────────────────────────
 
@@ -897,11 +657,7 @@ class EventReviewView(discord.ui.View):
     async def _on_add_row(self, interaction: discord.Interaction):
         if self.mode == "complete":
             # Ask which bucket the row goes into.
-            view = _AddRowBucketView(self)
-            await interaction.response.send_message(
-                content=f"{theme.questionIcon} Add as a Registered or Result row?",
-                view=view, ephemeral=True,
-            )
+            await _AddRowBucketView(self).display(interaction)
             return
         # Single-mode sessions: target the bucket that's populated.
         target = "registration" if self.mode == "registration" else "result"
@@ -914,18 +670,7 @@ class EventReviewView(discord.ui.View):
         await interaction.response.send_modal(_EditScoreboardModal(self))
 
     async def _on_set_time(self, interaction: discord.Interaction):
-        allowed = _allowed_time_slots(self.session.db_event_type)
-        if not allowed:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} No time slots configured for this event type.",
-                ephemeral=True,
-            )
-            return
-        view = _TimeSlotPickerView(self, allowed)
-        await interaction.response.send_message(
-            content=f"{theme.timeIcon} Pick the UTC slot this event ran at:",
-            view=view, ephemeral=True,
-        )
+        await _TimeSlotPickerView(self, _allowed_time_slots(self.session.db_event_type)).display(interaction)
 
     async def _on_prev(self, interaction: discord.Interaction):
         if self.page > 0:
@@ -943,12 +688,7 @@ class EventReviewView(discord.ui.View):
         await self.refresh(interaction)
 
     async def _on_cancel(self, interaction: discord.Interaction):
-        embed = discord.Embed(
-            title=f"{theme.deniedIcon} Upload cancelled",
-            description="Review discarded; nothing was saved.",
-            color=theme.emColor2,
-        )
-        await interaction.response.edit_message(embed=embed, view=None)
+        await ui_v2.notice("Nothing was saved.", title=f"{theme.deniedIcon} Upload Cancelled").display(interaction)
         self.session.cog.end_session(self.session.channel.id, self.session.uploader_id)
         self.stop()
 
@@ -960,17 +700,7 @@ class EventReviewView(discord.ui.View):
                 interaction, self.session.alliance_id)
 
     async def _on_delete_event(self, interaction: discord.Interaction):
-        embed = discord.Embed(
-            title=f"{theme.warnIcon} Delete this event?",
-            description=(
-                "This permanently removes the event and its recorded attendance. "
-                "Player Power / Combat Power is **not** affected.\n\n"
-                "_To restore it, re-upload the screenshots._"
-            ),
-            color=theme.emColor2,
-        )
-        await interaction.response.edit_message(
-            embed=embed, view=_ConfirmDeleteEventView(self))
+        await _ConfirmDeleteEventView(self).display(interaction)
 
     async def _do_delete_event(self, interaction: discord.Interaction):
         delete_session(self.existing_session_id)
@@ -981,7 +711,7 @@ class EventReviewView(discord.ui.View):
                 interaction, self.session.alliance_id)
 
     async def _save_edit(self, interaction: discord.Interaction):
-        """Refresh the embed, then persist immediately when editing a saved
+        """Refresh the screen, then persist immediately when editing a saved
         session (so edits stick without a Submit step). Used by the row/header
         edit modals, not by pagination/toggle."""
         await self.refresh(interaction)
@@ -1018,7 +748,7 @@ class EventReviewView(discord.ui.View):
         if not interaction.response.is_done():
             await interaction.response.defer()
         try:
-            session_id, absent_rows = self._persist()
+            session_id, _ = self._persist()
         except Exception as e:
             logger.exception("EventReview submit failed")
             await interaction.followup.send(
@@ -1026,10 +756,10 @@ class EventReviewView(discord.ui.View):
             )
             return
         if getattr(self.session, "power_only_snapshot", False):
-            embed = self._build_power_snapshot_embed()
+            post = self._power_snapshot_post()
         else:
-            embed = self._build_scoreboard_embed(session_id, absent_rows)
-        await interaction.edit_original_response(embed=embed, view=None)
+            post = self._result_post(session_id)
+        await post.display(interaction)
         self.session.cog.end_session(self.session.channel.id, self.session.uploader_id)
         self.stop()
 
@@ -1037,15 +767,11 @@ class EventReviewView(discord.ui.View):
         # A row-mutating edit happened before refresh — drop the cached merged
         # view so the rebuild below reflects the change.
         self._merged_cache = None
-        self._build_components()
-        if interaction.response.is_done():
-            await interaction.edit_original_response(embed=self.build_embed(), view=self)
-        else:
-            await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        self._build()
+        await self.display(interaction)
 
     async def _on_edit_stats(self, interaction: discord.Interaction):
-        view = _StatsMvpEditView(self)
-        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+        await _StatsMvpEditView(self).display(interaction)
 
     # ── persistence ───────────────────────────────────────────────────────
 
@@ -1296,7 +1022,7 @@ class EventReviewView(discord.ui.View):
                  str(fid) if fid else None),
             )
 
-    # ── scoreboard embed ──────────────────────────────────────────────────
+    # ── what stays after Submit ───────────────────────────────────────────
 
     def _previous_event_total(self, session_id: str) -> Optional[int]:
         with sqlite3.connect("db/attendance.sqlite", timeout=30.0) as conn:
@@ -1320,227 +1046,119 @@ class EventReviewView(discord.ui.View):
             ).fetchone()
             return int(row[0]) if row and row[0] is not None else None
 
-    def _build_power_snapshot_embed(self) -> discord.Embed:
+    def _power_snapshot_post(self) -> ui_v2.MenuLayout:
         cfg = EVENT_TYPES.get(self.session.event_type)
-        label = cfg.label if cfg else self.session.event_type
-        updated = getattr(self, "_power_updated_count", 0)
-        matched = [r for r in self.result_rows if r["fid"]]
-        unmatched = [r for r in self.result_rows if not r["fid"]]
-        desc = [
-            f"{theme.upperDivider}",
-            f"{theme.chartIcon} **Power updated for `{updated}` player"
-            f"{'s' if updated != 1 else ''}.**",
-        ]
+        matched = sorted((r for r in self.result_rows if r["fid"]), key=lambda r: -(r["value"] or 0))
+        unmatched = len(self.result_rows) - len(matched)
+        lead = f"{theme.chartIcon} Power updated for {count_text(self._power_updated_count, 'player')}."
         if unmatched:
-            desc.append(
-                f"{theme.warnIcon} `{len(unmatched)}` unmatched row"
-                f"{'s' if len(unmatched) != 1 else ''} skipped. Re-upload to assign them."
-            )
-        if matched:
-            last_ts = getattr(self, "_last_ts", None)
-            fids = [r["fid"] for r in matched]
-            deltas = alliance_power_changes.deltas_at(fids, "power", last_ts) if last_ts else {}
-            sorted_matched = sorted(matched, key=lambda r: -(r["value"] or 0))
-            desc.append(f"**{theme.listIcon} Updated Players**")
-            for r in sorted_matched:
-                player = r.get("nickname") or r["name"]
-                badge = alliance_power_changes.format_delta(deltas[r["fid"]]["pct"]) if r["fid"] in deltas else ""
-                line = f"• **{player}** — `{_format_compact(r['value'])}`"
-                if badge:
-                    line += f"  {badge}"
-                desc.append(line)
-        desc.append(f"{theme.lowerDivider}")
-        return discord.Embed(
-            title=f"{theme.verifiedIcon} {label} — Power Recorded",
-            description="\n".join(desc),
-            color=theme.emColor1,
-        )
+            lead += (f"\n{theme.warnIcon} {count_text(unmatched, 'unmatched row')} skipped. "
+                     "Upload again to assign them.")
+        deltas = alliance_power_changes.deltas_at([r["fid"] for r in matched], "power", self._last_ts)
+        lines = []
+        for r in matched:
+            line = f"**{_isolate_rtl(r.get('nickname') or r['name'])}** · `{_format_compact(r['value'])}`"
+            if r["fid"] in deltas:
+                line += f" {alliance_power_changes.format_delta(deltas[r['fid']]['pct'])}"
+            lines.append(_ltr_line(line))
+        return ui_v2.post(f"{theme.verifiedIcon} {cfg.label if cfg else self.session.event_type} · Power Saved",
+                          lead, *([ui_v2.listing(lines, "more players")] if lines else []), color=theme.emColor3)
 
-    def _build_scoreboard_embed(self, session_id: str, absent_rows: list[dict]) -> discord.Embed:
-        cfg = EVENT_TYPES.get(self.session.event_type)
-        label = cfg.label if cfg else self.session.event_type
-
-        title_bits = [f"{theme.verifiedIcon} {label}"]
-        if self.session.detected_legion:
-            title_bits.append(f"· {self.session.detected_legion}")
-        if self.session.detected_date:
-            date_part = self.session.detected_date.isoformat()
-            if self.session.detected_time:
-                date_part += f" {self.session.detected_time} UTC"
-            title_bits.append(f"· {date_part}")
-
-        desc = [f"{theme.upperDivider}"]
+    def _result_post(self, session_id: str) -> ui_v2.MenuLayout:
+        """The summary that stays in the channel after Submit."""
+        blocks = []
         if self.mode == "registration":
-            desc.append(f"{theme.warnIcon} Saved as **registration only**. "
-                        "Event will close when the result mail is uploaded.\n")
-        if self.session.alliance_rank is not None:
-            desc.append(f"**{theme.crownIcon} Alliance ranked No. {self.session.alliance_rank}**\n")
+            blocks.append(f"{theme.warnIcon} Registration saved. Upload the result mail to close the event.")
+        facts = self._facts(mark_own=True)
+        if facts:
+            blocks.append("\n\n".join(facts))
+        blocks.append("\n".join(self._result_summary(session_id)))
 
-        if self.session.alliance_scores:
-            desc.append(f"**{theme.shieldIcon} Alliance Scoreboard**")
-            medal = ["🥇", "🥈", "🥉"]
-            for i, sc in enumerate(self.session.alliance_scores):
-                m = medal[i] if i < len(medal) else "•"
-                own = " **(you)**" if self._is_own_scoreboard_entry(sc) else ""
-                desc.append(
-                    f"{m} #{sc['rank']} {_card_name(sc)}{own} — `{_format_int(sc.get('score'))}`"
-                )
-            desc.append("")
+        rows = self.result_rows if self.has_result else self.registered_rows
+        if rows:
+            name = (f"Top Scorers ({self.result_value_label})" if self.has_result
+                    else f"Registered by {self.registration_value_label}")
+            top = sorted(rows, key=lambda r: -r["value"])[:10]
+            lines = [_ltr_line(f"`#{i:>2}` **{_isolate_rtl(r['nickname'] or r['name'])}** · `{_format_int(r['value'])}`")
+                     for i, r in enumerate(top, start=1)]
+            if len(rows) > 10:
+                lines.append(f"-# …and {len(rows) - 10} more")
+            blocks.append("\n".join([f"{theme.listIcon} **{name}**", *lines]))
+        spaced = [part for block in blocks for part in (ui_v2.separator(), block)][1:]
+        return ui_v2.post(f"{theme.verifiedIcon} {self._title()}", *spaced, color=theme.emColor3)
 
-        if self.session.stats:
-            desc.append(f"**{theme.chartIcon} Battle Stats**")
-            stat_pairs = [
-                f"{_STAT_LABELS.get(k, k)}: `{_format_compact(v)}`"
-                for k, v in self.session.stats.items()
-            ]
-            for i in range(0, len(stat_pairs), 4):
-                desc.append(" · ".join(stat_pairs[i:i + 4]))
-            desc.append("")
-
-        if self.session.mvps:
-            desc.append(f"**{theme.crownIcon} MVPs**")
-            for mvp in self.session.mvps:
-                stat_label = _STAT_LABELS.get(mvp["stat_key"], mvp["stat_key"])
-                desc.append(
-                    f"• **{mvp['name']}** — {stat_label} `{_format_compact(mvp['value'])}`"
-                )
-            desc.append("")
-
-        # Counts come from the merged per-player view (same numbers the review
-        # showed at submit), so the post-submit summary matches what the user
-        # clicked Submit on.
-        is_registration_only = (self.mode == "registration")
-        merged = self._build_merged_view() if not is_registration_only else []
-        present_count = sum(1 for r in merged if r["attendance"] == "present")
-        absent_count = sum(1 for r in merged if r["attendance"] == "absent")
-        needs_review_count = sum(1 for r in merged if r["attendance"] == "needs_review")
-        matched_reg = [r for r in self.registered_rows if r["fid"]]
-        reg_unmatched = len(self.registered_rows) - len(matched_reg)
-
-        analytics_lines = [f"**{theme.membersIcon} Participation & Performance**"]
-        if is_registration_only:
-            line = f"`{len(self.registered_rows)}` combatants in the registration mail"
-            if reg_unmatched:
-                line += (f": `{len(matched_reg)}` matched to roster, "
-                         f"`{reg_unmatched}` unmatched")
-            analytics_lines.append(line)
-        elif absent_count:
-            registered_count = present_count + absent_count
-            analytics_lines.append(
-                f"`{present_count}/{registered_count}` registered players scored "
-                f"· `{absent_count}` marked Absent"
-            )
+    def _result_summary(self, session_id: str) -> list[str]:
+        # Counts come from the merged view, so they match what the review showed at Submit.
+        lines = [f"{theme.membersIcon} **Participation**"]
+        if self.mode == "registration":
+            unmatched = sum(1 for r in self.registered_rows if not r["fid"])
+            lines.append(f"{count_text(len(self.registered_rows), 'player')} registered"
+                         + (f", {unmatched} unmatched" if unmatched else ""))
         else:
-            analytics_lines.append(f"`{present_count}` players scored")
+            merged = self._build_merged_view()
+            present = sum(1 for r in merged if r["attendance"] == "present")
+            absent = sum(1 for r in merged if r["attendance"] == "absent")
+            to_check = sum(1 for r in merged if r["attendance"] == "needs_review")
+            lines.append(f"{present} of {present + absent} registered players scored, {absent} marked absent" if absent
+                         else f"{count_text(present, 'player')} scored")
+            if to_check:
+                lines.append(f"{theme.warnIcon} {to_check} played without a registration")
 
-        if needs_review_count and not is_registration_only:
-            analytics_lines.append(
-                f"{theme.warnIcon} `{needs_review_count}` row(s) need review: "
-                "present without a matching registration"
-            )
-
-        total_all = sum(r["value"] for r in self.result_rows)
-        if total_all > 0:
-            count_all = len(self.result_rows)
-            avg = total_all // max(count_all, 1)
-            analytics_lines.append(
-                f"Total: `{_format_compact(total_all)}` {self.result_value_label} · "
-                f"Average: `{_format_compact(avg)}`"
-            )
-            top = max(self.result_rows, key=lambda r: r["value"])
-            top_name = top["nickname"] or top["name"]
-            analytics_lines.append(
-                f"Top contributor: **{top_name}** — `{_format_int(top['value'])}`"
-            )
-            prev_total = self._previous_event_total(session_id)
-            if prev_total and prev_total > 0:
-                delta_pct = (total_all - prev_total) / prev_total * 100
-                arrow = "📈" if delta_pct >= 0 else "📉"
-                analytics_lines.append(
-                    f"{arrow} `{delta_pct:+.1f}%` vs previous event "
-                    f"(was `{_format_compact(prev_total)}`)"
-                )
-        elif is_registration_only and self.registered_rows:
-            total_reg = sum(r["value"] for r in self.registered_rows)
-            avg = total_reg // max(len(self.registered_rows), 1)
-            top = max(self.registered_rows, key=lambda r: r["value"])
-            top_name = top["nickname"] or top["name"]
-            analytics_lines.append(
-                f"Total: `{_format_compact(total_reg)}` {self.registration_value_label} · "
-                f"Average: `{_format_compact(avg)}`"
-            )
-            analytics_lines.append(
-                f"Highest: **{top_name}** — `{_format_int(top['value'])}`"
-            )
-
-        desc.append("\n".join(analytics_lines))
-        desc.append("")
-
-        # In registration-only mode the "by power" list is just the registration
-        # roster sorted by their stored combatant power — it's not a scoring
-        # contest. The real ranking happens after the result mail.
-        primary_rows = self.result_rows if self.has_result else self.registered_rows
-        if primary_rows:
-            if self.has_result:
-                section_title = f"Top Scorers ({self.result_value_label})"
-            else:
-                section_title = f"Registered Players by {self.registration_value_label}"
-            desc.append(f"**{theme.listIcon} {section_title}**")
-            top_n = sorted(primary_rows, key=lambda r: -r["value"])[:10]
-            for i, r in enumerate(top_n, start=1):
-                player = r["nickname"] or r["name"]
-                desc.append(f"`#{i:>2}` **{player}** — `{_format_int(r['value'])}`")
-            if len(primary_rows) > 10:
-                desc.append(f"_…and {len(primary_rows) - 10} more_")
-
-        desc.append(f"{theme.lowerDivider}")
-
-        return discord.Embed(
-            title=" ".join(title_bits),
-            description="\n".join(desc),
-            color=theme.emColor3,
-        )
+        rows, label = ((self.result_rows, self.result_value_label) if self.has_result
+                       else (self.registered_rows, self.registration_value_label))
+        total = sum(r["value"] for r in rows)
+        if total:
+            top = max(rows, key=lambda r: r["value"])
+            lines.append(f"**Total:** `{_format_compact(total)}` {label} · "
+                         f"**Average:** `{_format_compact(total // len(rows))}`")
+            lines.append(f"**Highest:** {_isolate_rtl(top['nickname'] or top['name'])} · `{_format_int(top['value'])}`")
+            previous = self._previous_event_total(session_id) if self.has_result else None
+            if previous:
+                change = (total - previous) / previous * 100
+                lines.append(f"{'📈' if change >= 0 else '📉'} `{change:+.1f}%` against the previous event "
+                             f"(`{_format_compact(previous)}`)")
+        return lines
 
 
-class _ConfirmDeleteEventView(discord.ui.View):
-    """Ephemeral-style inline confirm for deleting a saved event."""
+class _SubScreen(ui_v2.MenuLayout):
+    """A screen that takes the review's place until Back. Whoever may edit the review may use it."""
 
-    def __init__(self, parent: "EventReviewView"):
-        super().__init__(timeout=confirm_timeout())
+    def __init__(self, parent: "EventReviewView", *, timeout):
+        super().__init__(timeout=timeout)
         self.parent = parent
-        confirm = discord.ui.Button(
-            label="Delete", emoji=theme.trashIcon, style=discord.ButtonStyle.danger)
-        confirm.callback = self._confirm
-        self.add_item(confirm)
-        cancel = discord.ui.Button(
-            label="Cancel", emoji=theme.backIcon, style=discord.ButtonStyle.secondary)
-        cancel.callback = self._cancel
-        self.add_item(cancel)
+
+    def back_button(self) -> discord.ui.Button:
+        return ui_v2.button("Back", self._on_back, emoji=theme.backIcon)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await self.parent.interaction_check(interaction)
+
+    async def _on_back(self, interaction: discord.Interaction):
+        await self.parent.refresh(interaction)
+
+
+class _ConfirmDeleteEventView(_SubScreen):
+    def __init__(self, parent: "EventReviewView"):
+        super().__init__(parent, timeout=confirm_timeout())
+        self.show(
+            ui_v2.header(theme.warnIcon, "Delete Event"),
+            ui_v2.text(f"**{parent._title()}** and its attendance will be deleted for good. "
+                       "Player Power stays as it is."),
+            ui_v2.separator(),
+            ui_v2.row(self.back_button(), ui_v2.button("Delete", self._confirm, emoji=theme.trashIcon,
+                                                       style=discord.ButtonStyle.danger)),
+            color=theme.emColor2)
 
     async def _confirm(self, interaction: discord.Interaction):
-        self.stop()
         await self.parent._do_delete_event(interaction)
 
-    async def _cancel(self, interaction: discord.Interaction):
-        self.stop()
-        await interaction.response.edit_message(
-            embed=self.parent.build_embed(), view=self.parent)
 
-
-class _StatsMvpEditView(discord.ui.View):
-    """Sub-view for editing a result mail's Battle Stats + MVP panel, one stat at
-    a time. Pick a stat -> a modal edits its total + MVP together."""
+class _StatsMvpEditView(_SubScreen):
+    """A result mail's Battle Stats and MVPs, one stat at a time."""
 
     def __init__(self, parent: "EventReviewView"):
-        super().__init__(timeout=menu_timeout())
-        self.parent = parent
+        super().__init__(parent, timeout=menu_timeout())
         self._build()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await self.parent.interaction_check(interaction)
 
     def _stat_keys(self) -> list[str]:
         """Stats to offer, in canonical order: the full panel for a panel event
@@ -1555,49 +1173,27 @@ class _StatsMvpEditView(discord.ui.View):
         return next((m for m in self.parent.session.mvps
                      if m["stat_key"] == stat_key), None)
 
-    def build_embed(self) -> discord.Embed:
-        lines = []
-        for k in self._stat_keys():
-            agg = self.parent.session.stats.get(k)
-            mvp = self._mvp_for(k)
-            agg_txt = _format_compact(agg) if agg is not None else "—"
-            mvp_txt = (f"{mvp['name']} (`{_format_compact(mvp['value'])}`)"
-                       if mvp else "—")
-            lines.append(f"**{_STAT_LABELS.get(k, k)}** — total `{agg_txt}` · MVP {mvp_txt}")
-        return discord.Embed(
-            title=f"{theme.crownIcon} Stats & MVPs",
-            description="Pick a stat to correct its total and MVP.\n\n" + "\n".join(lines),
-            color=theme.emColor1)
-
     def _build(self):
-        self.clear_items()
-        options = [
-            discord.SelectOption(
-                label=_STAT_LABELS.get(k, k)[:100], value=k,
-                description=(f"MVP: {m['name']}" if (m := self._mvp_for(k)) else "no MVP set")[:100])
-            for k in self._stat_keys()
-        ]
-        if options:
-            select = discord.ui.Select(placeholder="Edit a stat…", options=options, row=0)
-            select.callback = self._on_pick
-            self.add_item(select)
-        back = discord.ui.Button(label="Back", emoji=theme.backIcon,
-                                 style=discord.ButtonStyle.secondary, row=1)
-        back.callback = self._on_back
-        self.add_item(back)
+        lines, options = [], []
+        for key in self._stat_keys():
+            label, total, mvp = _STAT_LABELS.get(key, key), self.parent.session.stats.get(key), self._mvp_for(key)
+            about = f"{mvp['name']} (`{_format_compact(mvp['value'])}`)" if mvp else "none"
+            lines.append(f"**{label}:** `{_format_compact(total)}` · MVP {about}")
+            options.append(discord.SelectOption(label=label[:100], value=key))
+        self.show(
+            ui_v2.header(theme.crownIcon, "Stats & MVPs"),
+            ui_v2.separator(),
+            ui_v2.listing(lines) if lines else ui_v2.text("No stats yet."),
+            ui_v2.select("Pick a stat to change", options, self._on_pick),
+            ui_v2.separator(),
+            ui_v2.row(self.back_button()))
 
     async def _on_pick(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(
-            _StatEditModal(self, interaction.data["values"][0]))
-
-    async def _on_back(self, interaction: discord.Interaction):
-        self.stop()
-        await interaction.response.edit_message(
-            embed=self.parent.build_embed(), view=self.parent)
+        await interaction.response.send_modal(_StatEditModal(self, interaction.data["values"][0]))
 
     async def rerender(self, interaction: discord.Interaction):
         self._build()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self)
+        await self.display(interaction)
 
 
 # ── modals ────────────────────────────────────────────────────────────────
@@ -1952,26 +1548,17 @@ class _AddRowModal(discord.ui.Modal):
             await interaction.followup.send("\n".join(messages), ephemeral=True)
 
 
-class _AddRowBucketView(discord.ui.View):
-    """Bucket picker shown only in complete mode."""
+class _AddRowBucketView(_SubScreen):
+    """Shown when the event has both lists, to pick the one the new row goes in."""
 
     def __init__(self, parent: EventReviewView):
-        super().__init__(timeout=menu_timeout())
-        self.parent = parent
-
-        reg_btn = discord.ui.Button(
-            label="Registered", style=discord.ButtonStyle.primary,
-            emoji=theme.userIcon,
-        )
-        reg_btn.callback = self._on_registered
-        self.add_item(reg_btn)
-
-        res_btn = discord.ui.Button(
-            label="Result", style=discord.ButtonStyle.primary,
-            emoji=theme.chartIcon,
-        )
-        res_btn.callback = self._on_result
-        self.add_item(res_btn)
+        super().__init__(parent, timeout=menu_timeout())
+        self.show(
+            ui_v2.header(theme.addIcon, "Add Row"),
+            ui_v2.open_row(theme.userIcon, "Registered", "The player signed up", self._on_registered),
+            ui_v2.open_row(theme.chartIcon, "Result", "The player scored", self._on_result),
+            ui_v2.separator(),
+            ui_v2.row(self.back_button()))
 
     async def _on_registered(self, interaction: discord.Interaction):
         await interaction.response.send_modal(_AddRowModal(self.parent, kind="registration"))
@@ -2078,46 +1665,22 @@ class _EditScoreboardModal(discord.ui.Modal):
         await self.view._save_edit(interaction)
 
 
-class _TimeSlotPickerView(discord.ui.View):
-    """Ephemeral UTC time-slot dropdown."""
-
+class _TimeSlotPickerView(_SubScreen):
     def __init__(self, parent: EventReviewView, slots: tuple[str, ...]):
-        super().__init__(timeout=menu_timeout())
-        self.parent = parent
+        super().__init__(parent, timeout=menu_timeout())
         current = parent.session.detected_time
-        options = [
-            discord.SelectOption(
-                label=slot, value=slot, description="UTC",
-                default=(slot == current),
-            )
-            for slot in slots
-        ]
-        options.append(discord.SelectOption(
-            label="Clear (no time set)", value="__clear__", description="Remove the time",
-        ))
-        select = discord.ui.Select(
-            placeholder="Pick a UTC slot…",
-            options=options, min_values=1, max_values=1,
-        )
-        select.callback = self._picked
-        self.add_item(select)
+        options = [discord.SelectOption(label=f"{slot} UTC", value=slot, default=slot == current) for slot in slots]
+        options.append(discord.SelectOption(label="Not set", value="__clear__", default=current is None))
+        self.show(
+            ui_v2.header(theme.timeIcon, "Event Time"),
+            ui_v2.select("Pick a time", options, self._on_time),
+            ui_v2.separator(),
+            ui_v2.row(self.back_button()))
 
-    async def _picked(self, interaction: discord.Interaction):
+    async def _on_time(self, interaction: discord.Interaction):
         value = interaction.data["values"][0]
         self.parent.session.detected_time = None if value == "__clear__" else value
-        await interaction.response.edit_message(
-            content=f"{theme.verifiedIcon} Event time "
-                    f"{'cleared' if value == '__clear__' else f'set to `{value}` UTC'}.",
-            view=None,
-        )
-        if self.parent.session.progress_message:
-            try:
-                self.parent._build_components()
-                await self.parent.session.progress_message.edit(
-                    embed=self.parent.build_embed(), view=self.parent,
-                )
-            except discord.NotFound:
-                pass
+        await self.parent._save_edit(interaction)
 
 
 def _allowed_time_slots(db_event_type: str) -> tuple[str, ...]:

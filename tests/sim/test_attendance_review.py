@@ -5,7 +5,7 @@ from datetime import date
 
 import pytest
 
-from sim_harness import ALLIANCE_ID, labels, modal_fields
+from sim_harness import ALLIANCE_ID, labels, limit_problems, modal_fields, text as text_of
 
 pytestmark = pytest.mark.asyncio
 
@@ -32,7 +32,7 @@ async def _canyon_review(sim, cards):
     session.alliance_scores = cards
     view = EventReviewView(session, registration_value_label=session.registration_value_label,
                            result_value_label=session.result_value_label)
-    message = await channel.send(embed=view.build_embed(), view=view)
+    message = await channel.send(view=view)
     await sim.env.settle()
     return sim.current(message)
 
@@ -53,7 +53,7 @@ def _field_for(shown, tag):
 
 async def test_missing_number_is_flagged_in_the_review(sim):
     review = await _canyon_review(sim, _cards(None))
-    text = review.embeds[0].description
+    text = text_of(review)
     assert "#None" not in text
     assert f"{NUMBER_WORD.lower()} number missing" in text.lower()
 

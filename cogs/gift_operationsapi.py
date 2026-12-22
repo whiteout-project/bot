@@ -9,10 +9,10 @@ import re
 import random
 import time
 from datetime import datetime
-import discord
 import ssl
 import logging
-from .pimp_my_bot import theme
+from . import ui_v2
+from .pimp_my_bot import count_text, theme
 from .browser_headers import get_headers
 
 logger = logging.getLogger('gift')
@@ -341,41 +341,26 @@ class GiftCodeAPI:
 
                                             self.settings_cursor.execute("SELECT id FROM admin WHERE is_initial = 1")
                                             admin_ids = self.settings_cursor.fetchall()
+                                            from . import gift_redemption
+                                            if is_valid is None:
+                                                auto_line = gift_redemption.PENDING_REVALIDATION_NOTICE
+                                            elif is_valid is False:
+                                                auto_line = None
+                                            else:
+                                                auto_line = (f"{theme.refreshIcon} **Automatic redemption:** "
+                                                             + (f"Queued for {count_text(len(auto_alliances), 'alliance')}" if auto_alliances else "Off"))
+                                            announcement = ui_v2.post(
+                                                f"{theme.giftIcon} New Gift Code",
+                                                f"{theme.giftIcon} **Gift code:** `{code}`\n**Status:** {validation_status}",
+                                                *([auto_line] if auto_line else []),
+                                                ui_v2.note("Found by the gift code distribution API"),
+                                                color=theme.emColor3 if is_valid else theme.emColor2 if is_valid is False else theme.emColor4)
                                             if notify and admin_ids:
-                                                embed_description = (
-                                                    f"**Gift Code Details**\n"
-                                                    f"{theme.upperDivider}\n"
-                                                    f"{theme.giftIcon} **Code:** `{code}`\n"
-                                                    f"{theme.calendarIcon} **Date:** `{formatted_date}`\n"
-                                                    f"{theme.listIcon} **Validation Status:** `{validation_status}`\n"
-                                                    f"{theme.linkIcon} **Source:** `Retrieved from Bot API`\n"
-                                                    f"{theme.alarmClockIcon} **Time:** <t:{int(datetime.now().timestamp())}:R>\n"
-                                                )
-
-                                                if is_valid:
-                                                    if auto_alliances:
-                                                        embed_description += f"{theme.refreshIcon} **Auto-redemption:** Queued for `{len(auto_alliances)}` Alliances\n"
-                                                    else:
-                                                        embed_description += f"{theme.refreshIcon} **Auto-redemption** is not enabled\n"
-                                                elif is_valid is None:
-                                                    from . import gift_redemption
-                                                    embed_description += f"{gift_redemption.PENDING_REVALIDATION_NOTICE}\n"
-
-                                                embed_description += f"{theme.lowerDivider}\n"
-
-                                                embed_color = discord.Color.green() if is_valid else (discord.Color.red() if is_valid is False else discord.Color.orange())
-
-                                                admin_embed = discord.Embed(
-                                                    title="🎁 New Gift Code Found!",
-                                                    description=embed_description,
-                                                    color=embed_color
-                                                )
-
                                                 for admin_id in admin_ids:
                                                     try:
                                                         admin_user = await self.bot.fetch_user(admin_id[0])
                                                         if admin_user:
-                                                            await admin_user.send(embed=admin_embed)
+                                                            await ui_v2.send(admin_user, announcement)
                                                     except Exception as e:
                                                         self.logger.exception(f"Error sending notification to admin {admin_id[0]}: {e}")
 
@@ -385,31 +370,11 @@ class GiftCodeAPI:
                                                 gift_channels = self.cursor.fetchall()
 
                                                 if notify and gift_channels:
-                                                    channel_desc = (
-                                                        f"**Code:** `{code}`\n"
-                                                        f"**Status:** {validation_status}\n"
-                                                    )
-                                                    if is_valid:
-                                                        if auto_alliances:
-                                                            channel_desc += f"**Auto-redemption:** Queued for {len(auto_alliances)} Alliances"
-                                                        else:
-                                                            channel_desc += "**Auto-redemption** is not enabled"
-                                                    elif is_valid is None:
-                                                        channel_desc += "**Auto-redemption:** Runs automatically as soon as the code validates"
-                                                    else:
-                                                        channel_desc += "**Auto-redemption:** Not redeemed (code is invalid)"
-                                                    channel_embed = discord.Embed(
-                                                        title="🎁 New Gift Code Retrieved",
-                                                        description=channel_desc,
-                                                        color=embed_color
-                                                    )
-                                                    channel_embed.set_footer(text="Retrieved via Gift Code Distribution API")
-
                                                     for (channel_id,) in gift_channels:
                                                         try:
                                                             channel = self.bot.get_channel(channel_id)
                                                             if channel:
-                                                                await channel.send(embed=channel_embed)
+                                                                await ui_v2.send(channel, announcement)
                                                         except Exception as e:
                                                             self.logger.warning(f"Failed to send API code notification to channel {channel_id}: {e}")
                                             except Exception as e:

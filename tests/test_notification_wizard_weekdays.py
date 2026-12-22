@@ -73,34 +73,31 @@ def test_update_away_from_weekday_mode_cleans_up():
     assert days == [], "stale day rows would be flipped back by the startup migration"
 
 
-def test_bear_trap_repeat_mapping():
-    f = wz.WizardPreviewView._bear_trap_repeat
-    assert f({"repeat_days": 2}) == (2 * 24 * 60, None)
-    assert f({"repeat_days": None, "repeat_weekdays": [0, 2, 5]}) == (-1, [0, 2, 5])
-    assert f({}) == (0, None)
-
-
-def test_create_passes_weekdays_through():
-    view = wz.WizardPreviewView.__new__(wz.WizardPreviewView)
-    view.session = SimpleNamespace(
-        original_instance_states={}, timezone="UTC", notification_type=1,
-        mention_type="none", wizard_batch_id="b1", channel_id=77,
-    )
+def _saved_with(repeat, weekdays=()):
     captured = {}
 
     async def save_notification(**kw):
         captured.update(kw)
         return 1
 
-    cog = SimpleNamespace(save_notification=save_notification)
-    inter = SimpleNamespace(guild_id=9, user=SimpleNamespace(id=42))
+    plan = wz.Plan(SimpleNamespace(save_notification=save_notification,
+                                   bot=SimpleNamespace(get_cog=lambda name: None)), 9)
+    plan.channel_id, plan.repeat, plan.weekdays = 77, repeat, set(weekdays)
+    one = plan.new("Bear Trap", "bt1", datetime(2026, 7, 20, 20, 0, tzinfo=pytz.UTC))
+    asyncio.run(plan._save_one(one, 42))
+    return captured
 
-    asyncio.run(view._create_or_update_notification(
-        cog, inter, "Bear Trap", "bt1", 20, 0,
-        datetime(2026, 7, 20, tzinfo=pytz.UTC), -1, "desc", {},
-        selected_weekdays=[0, 2],
-    ))
 
+def test_weekday_repeat_reaches_the_saved_notification():
+    captured = _saved_with(-1, [2, 0])
     assert captured["selected_weekdays"] == [0, 2]
     assert captured["repeat_minutes"] == -1
     assert captured["repeat_enabled"] is True, "weekday repeat (-1) counts as repeating"
+    assert captured["start_date"].weekday() in (0, 2)
+
+
+def test_every_two_days_and_no_repeat():
+    every_two = _saved_with(2880)
+    assert (every_two["repeat_minutes"], every_two["selected_weekdays"], every_two["repeat_enabled"]) == \
+        (2880, None, True)
+    assert _saved_with(0)["repeat_enabled"] is False

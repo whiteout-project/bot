@@ -14,7 +14,7 @@ from .attendance_ocr_parsers import _parse_compact_int
 from .bot_level_mapping import format_furnace_level, parse_furnace_level, parse_state
 from . import gift_state_resolver
 from .gift_state_resolver import set_user_kid
-from .pimp_my_bot import theme, check_interaction_user
+from .pimp_my_bot import theme
 
 logger = logging.getLogger('alliance')
 
@@ -81,7 +81,7 @@ async def unknown_fid_refusal(bot, alliance_id, fid, member):
         return f"{theme.deniedIcon} Gift Codes is unavailable, so I can't confirm ID `{fid}` right now."
     if alliance_kid is None:
         return (f"{theme.warnIcon} This alliance has no state set, so I can't confirm ID `{fid}`. "
-                f"Set it under Alliances → your alliance → Set State, or add them under {ADD_MEMBERS_PATH}.")
+                f"Set it under Alliances → your alliance → Home State, or add them under {ADD_MEMBERS_PATH}.")
     return (f"{theme.deniedIcon} Couldn't confirm ID `{fid}` in State #{alliance_kid}. They may be in "
             f"another state, or the ID is wrong. Add them under {ADD_MEMBERS_PATH} first, then match the row.")
 
@@ -241,28 +241,19 @@ def apply_edit_lines(text, alliance_id=None):
     return updated, skipped, errors, state_fids
 
 
-def edit_result_embed(title, updated, skipped, errors, *, added=None, caught=0):
-    """Shared outcome embed for the single, bulk and CSV edit paths."""
-    lines = [f"{theme.upperDivider}"]
-    if added is not None:
-        lines.append(f"{theme.addIcon} **Members added:** `{added}`")
-    lines.append(f"{theme.verifiedIcon} **Members updated:** `{updated}`")
-    if caught:
-        lines.append(f"{theme.giftIcon} **Catching up on codes:** `{caught}` member(s) with a new state")
+def edit_result(updated, skipped, errors, *, caught=0) -> tuple[str, bool]:
+    """(what an edit or import did, whether it lists errors and needs a page of its own)."""
+    lines = [f"{theme.verifiedIcon} Members updated: {updated}"]
     if skipped:
-        lines.append(f"{theme.infoIcon} **Unchanged:** `{skipped}` (already matched, or nothing to set)")
+        lines.append(f"{theme.infoIcon} Unchanged: {skipped}")
+    if caught:
+        lines.append(f"{theme.giftIcon} Redeeming missed codes for {caught} with a new state")
     if errors:
-        shown = errors[:10]
-        lines.append(f"{theme.deniedIcon} **Couldn't read {len(errors)} line(s):**")
-        lines.extend(f"└ {e}" for e in shown)
-        if len(errors) > len(shown):
-            lines.append(f"└ ...and {len(errors) - len(shown)} more")
-    lines.append(f"{theme.lowerDivider}")
-    return discord.Embed(
-        title=title,
-        description="\n".join(lines),
-        color=theme.emColor2 if errors and not updated else theme.emColor1,
-    )
+        lines.append(f"{theme.deniedIcon} Lines that couldn't be read: {len(errors)}")
+        lines += [f"- {error}" for error in errors[:15]]
+        if len(errors) > 15:
+            lines.append(f"- …and {len(errors) - 15} more")
+    return "\n".join(lines), bool(errors)
 
 
 def _optional_input(label, example, default, max_length):
@@ -320,8 +311,6 @@ class MemberEditModal(discord.ui.Modal):
         )
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.parent_view.author_id):
-            return
         values = {}
         for key, field, parser, error in self._parsed_fields():
             raw = field.value.strip()
@@ -335,10 +324,10 @@ class MemberEditModal(discord.ui.Modal):
             apply_member_edit, self.fid, nickname=self.name_input.value.strip() or None,
             alliance_id=self.alliance_id, **values)
         # The refreshed list shows what changed; only speak up when it can't.
-        note = None if changed else f"Nothing changed for `{self.fid}`."
+        note = "" if changed else f"{theme.infoIcon} Nothing changed for `{self.fid}`."
         if "state" in changed and enqueue_catchups(self.parent_view.cog.bot, [self.fid]):
-            note = f"Redeeming the codes `{self.fid}` missed while their state was wrong."
-        await self.parent_view.refresh_after_edit(interaction, note)
+            note = f"{theme.giftIcon} Redeeming the codes `{self.fid}` missed while their state was wrong."
+        await self.parent_view.refresh(interaction, note)
 
 
 class BulkMemberEditModal(discord.ui.Modal):
@@ -359,18 +348,12 @@ class BulkMemberEditModal(discord.ui.Modal):
         self.add_item(self.lines_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not await check_interaction_user(interaction, self.parent_view.author_id):
-            return
         updated, skipped, errors, state_fids = await asyncio.to_thread(
             apply_edit_lines, self.lines_input.value, self.alliance_id)
         caught = enqueue_catchups(self.parent_view.cog.bot, state_fids)
         logger.info(f"Bulk member edit on alliance {self.alliance_id}: "
                     f"{updated} updated, {skipped} unchanged, {len(errors)} rejected")
-        await interaction.response.send_message(
-            embed=edit_result_embed(f"{theme.editListIcon} Bulk Edit Complete",
-                                    updated, skipped, errors, caught=caught),
-            ephemeral=True)
-        await self.parent_view.refresh_after_edit(interaction, None, already_responded=True)
+        await self.parent_view.show_result(interaction, *edit_result(updated, skipped, errors, caught=caught))
 
 
 def build_prefill(members, limit=25):

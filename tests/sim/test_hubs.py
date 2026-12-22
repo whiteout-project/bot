@@ -1,7 +1,7 @@
 """Every /settings hub opens, answers its clicks and offers the right way out."""
 import pytest
 
-from sim_harness import SETTINGS_TITLE, labels, title, way_out
+from sim_harness import SETTINGS_TITLE, clickable, title, way_out
 
 pytestmark = pytest.mark.asyncio
 
@@ -10,9 +10,7 @@ SKIP_BUTTONS = {
     "Check for Updates": "downloads a release and restarts the bot",
 }
 # (scenario, hub, button or None for the hub itself): reason. A fixed bug fails until removed here.
-KNOWN_BUGS = {
-    ("empty", "Attendance", None): "'No Alliances Found' replaces the menu with no buttons",
-}
+KNOWN_BUGS = {}
 
 
 async def _hub_problems(sim, hub):
@@ -38,7 +36,7 @@ async def _hub_buttons(sim, hub):
     click = await sim.click(await sim.open_settings(), hub)
     if click.screen is None:
         return []
-    return [label for label in labels(click.screen[0], enabled_only=True)
+    return [label for label in clickable(click.screen[0])
             if label not in (*SKIP_BUTTONS, "Back", "Main Menu")]
 
 
@@ -51,14 +49,14 @@ def _assert_clean(scenario, found):
 
 
 async def _sweep_hubs(sim, scenario):
-    hubs = labels(await sim.open_settings(), enabled_only=True)
+    hubs = clickable(await sim.open_settings())
     assert hubs, "the Settings Menu has no enabled buttons"
     _assert_clean(scenario, {(scenario, hub, None): await _hub_problems(sim, hub) for hub in hubs})
 
 
 async def _sweep_buttons(sim, scenario):
     found = {}
-    for hub in labels(await sim.open_settings(), enabled_only=True):
+    for hub in clickable(await sim.open_settings()):
         for button in await _hub_buttons(sim, hub):
             found[(scenario, hub, button)] = await _button_problems(sim, hub, button)
     _assert_clean(scenario, found)
@@ -78,3 +76,9 @@ async def test_hub_buttons_populated(sim):
 
 async def test_hub_buttons_empty(empty_sim):
     await _sweep_buttons(empty_sim, "empty")
+
+
+async def test_hub_buttons_big_server(big_sim):
+    """Every screen must fit Discord's v2 limits with 30 alliances of 100 members."""
+    await _sweep_hubs(big_sim, "big")
+    await _sweep_buttons(big_sim, "big")

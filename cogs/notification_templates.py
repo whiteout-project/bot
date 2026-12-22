@@ -9,17 +9,19 @@ import os
 import logging
 from typing import Optional, Dict, List
 
-# Import event type configuration
-import sys
-sys.path.insert(0, os.path.dirname(__file__))
-from notification_event_types import (
-    EVENT_CONFIG, get_event_icon, get_event_config, get_instance_display_name,
-    get_instance_defaults, get_instance_labels
+from . import ui_v2
+from .alliance_menu import opens
+from .notification_editor import embed_blocks, embed_text_form, look_form
+from .notification_event_types import (
+    EVENT_CONFIG, get_event_icon, get_instance_defaults, get_instance_display_name, get_instance_labels
 )
-from .pimp_my_bot import theme, menu_timeout, confirm_timeout
+from .notification_fields import PLACEHOLDERS, join_words
 from .permission_handler import PermissionManager
+from .pimp_my_bot import count_text, menu_timeout, theme
 
 logger = logging.getLogger('notification')
+
+DEFAULT_COLOR = "3447003"  # Discord blue
 
 
 def build_instance_template_name(event_type: str, instance_id: str) -> str:
@@ -248,7 +250,7 @@ class NotificationTemplates(commands.Cog):
                 "notification_type": notification_type,
                 "embed_title": build_default_embed_title(config),
                 "embed_description": description,
-                "embed_color": "3447003",  # Discord blue
+                "embed_color": DEFAULT_COLOR,
                 "embed_image_url": image_url,
                 "embed_thumbnail_url": thumbnail_url,
                 "repeat_config": build_default_repeat_config(event_name, config),
@@ -358,16 +360,16 @@ class NotificationTemplates(commands.Cog):
 
     def update_template(self, template_id: int, embed_title: str, embed_description: str,
                        embed_image_url: str, embed_thumbnail_url: str, mention_message: str = None,
-                       footer: str = None, author: str = None, user_id: int = None):
+                       footer: str = None, author: str = None, user_id: int = None, embed_color: int = None):
         """Update a template's embed settings"""
         self.cursor.execute("""
             UPDATE notification_templates
             SET embed_title = ?, embed_description = ?, embed_image_url = ?, embed_thumbnail_url = ?,
-                mention_message = ?, footer = ?, author = ?,
+                mention_message = ?, footer = ?, author = ?, embed_color = COALESCE(?, embed_color),
                 is_global = 0, created_by = COALESCE(created_by, ?)
             WHERE template_id = ?
         """, (embed_title, embed_description, embed_image_url, embed_thumbnail_url,
-              mention_message, footer, author, user_id, template_id))
+              mention_message, footer, author, embed_color, user_id, template_id))
         self.conn.commit()
 
     def reset_template_to_default(self, template_id: int, event_type: str) -> bool:
@@ -400,11 +402,11 @@ class NotificationTemplates(commands.Cog):
         self.cursor.execute("""
             UPDATE notification_templates
             SET embed_image_url = ?, embed_thumbnail_url = ?, embed_description = ?,
-                embed_title = ?, mention_message = NULL, footer = NULL, author = NULL,
+                embed_title = ?, embed_color = ?, mention_message = NULL, footer = NULL, author = NULL,
                 is_global = 1, event_type = ?, template_name = ?
             WHERE template_id = ?
         """, (config.get("image_url", ""), config.get("thumbnail_url", ""), description,
-              build_default_embed_title(config), event_type, template_name, template_id))
+              build_default_embed_title(config), DEFAULT_COLOR, event_type, template_name, template_id))
         self.conn.commit()
         return True
 
@@ -443,513 +445,118 @@ class NotificationTemplates(commands.Cog):
         return results
 
     async def show_templates(self, interaction: discord.Interaction):
-        """Show templates browser directly"""
-        if not await self.check_admin(interaction):
-            return
-        templates = self.get_templates_by_event_type()
-        if not templates:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} No templates found.",
-                ephemeral=True
-            )
-            return
-        view = TemplateBrowseView(self, templates)
-        await view.show_page(interaction, 0, ephemeral=True)
+        if await self.check_admin(interaction):
+            await TemplatesView(self, interaction.user.id).display(interaction)
 
-class TemplateBrowseView(discord.ui.View):
-    def __init__(self, cog: NotificationTemplates, templates: List[Dict], event_filter: Optional[str] = None):
+
+class TemplatesView(ui_v2.MenuLayout):
+    """Pick an event to see its default message."""
+
+    def __init__(self, cog: NotificationTemplates, user_id: int, page: int = 0):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
-        self.templates = templates
-        self.event_filter = event_filter
-        self.current_page = 0
-        self.page_size = 10
-        self.total_pages = (len(templates) + self.page_size - 1) // self.page_size
+        self.original_user_id = user_id
+        self.page = page
+        self._build()
 
-    async def show_page(self, interaction: discord.Interaction, page: int, ephemeral: bool = False):
-        """Display a page of templates"""
-        self.current_page = page
-        start = page * self.page_size
-        end = min(start + self.page_size, len(self.templates))
-        page_templates = self.templates[start:end]
-        title = f"{theme.documentIcon} Available Templates"
-        if self.event_filter:
-            icon = get_event_icon(self.event_filter)
-            title = f"{icon} {self.event_filter} Templates"
-        embed = discord.Embed(
-            title=title,
-            description=f"Templates define the default notification settings used by the Setup Wizard. Edit them to customize how the event notifications appear when you create them using the wizard.\n\nShowing {start + 1}-{end} of {len(self.templates)} templates",
-            color=theme.emColor1
-        )
-        for template in page_templates:
-            icon = get_event_icon(template["event_type"])
-
-            # Check if template has been customized (is_global = 0 means customized)
-            is_customized = template["is_global"] == 0
-
-            # Simple display: just event name with customization status
-            value = "✏️ Customized" if is_customized else "*Default template*"
-
-            embed.add_field(
-                name=f"{icon} {template['template_name']}",
-                value=value,
-                inline=True
-            )
-        self.clear_items()
-        if page_templates:
-            self.add_item(TemplateSelectDropdown(self.cog, page_templates))
-        if self.total_pages > 1:
-            prev_button = discord.ui.Button(
-                label="Previous",
-                emoji=f"{theme.backIcon}",
-                style=discord.ButtonStyle.secondary,
-                disabled=(page == 0),
-                row=1
-            )
-            prev_button.callback = lambda i: self.show_page(i, page - 1, ephemeral)
-            self.add_item(prev_button)
-            page_indicator = discord.ui.Button(
-                label=f"Page {page + 1}/{self.total_pages}",
-                style=discord.ButtonStyle.secondary,
-                disabled=True,
-                row=1
-            )
-            self.add_item(page_indicator)
-            next_button = discord.ui.Button(
-                label="Next",
-                emoji=f"{theme.forwardIcon}",
-                style=discord.ButtonStyle.secondary,
-                disabled=(page >= self.total_pages - 1),
-                row=1
-            )
-            next_button.callback = lambda i: self.show_page(i, page + 1, ephemeral)
-            self.add_item(next_button)
-
-        # Send message based on ephemeral flag
-        if ephemeral:
-            await interaction.response.send_message(embed=embed, view=self, ephemeral=True)
-        else:
-            await interaction.response.edit_message(embed=embed, view=self)
-
-class TemplateSelectDropdown(discord.ui.Select):
-    def __init__(self, cog: NotificationTemplates, templates: List[Dict]):
-        self.cog = cog
-        self.templates = templates
-
-        options = []
-        for template in templates[:25]:  # Discord limit
-            icon = get_event_icon(template["event_type"])
-            options.append(discord.SelectOption(
-                label=template["template_name"],
-                value=str(template["template_id"]),
-                emoji=icon
-            ))
-
-        super().__init__(
-            placeholder="Select a template to preview...",
-            options=options,
-            row=0
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        template_id = int(self.values[0])
-        template = self.cog.get_template(template_id)
-
-        if not template:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Template not found.",
-                ephemeral=True
-            )
-            return
-
-        view = TemplatePreviewView(self.cog, template, self.templates)
-        await view.show_preview(interaction)
-
-class TemplateEditModal(discord.ui.Modal, title="Edit Template"):
-    def __init__(self, cog: NotificationTemplates, template: Dict):
-        super().__init__()
-        self.cog = cog
-        self.template = template
-
-        # Add input fields with current values
-        self.title_input = discord.ui.TextInput(
-            label="Embed Title",
-            placeholder="Enter notification title...",
-            default=template.get("embed_title", ""),
-            max_length=256,
-            required=True
-        )
-        self.add_item(self.title_input)
-
-        self.description_input = discord.ui.TextInput(
-            label="Embed Description",
-            placeholder="Enter notification description...",
-            default=template.get("embed_description", ""),
-            style=discord.TextStyle.paragraph,
-            max_length=4000,
-            required=False
-        )
-        self.add_item(self.description_input)
-
-        self.image_url_input = discord.ui.TextInput(
-            label="Image URL",
-            placeholder="https://example.com/image.png",
-            default=template.get("embed_image_url", ""),
-            max_length=512,
-            required=False
-        )
-        self.add_item(self.image_url_input)
-
-        self.thumbnail_url_input = discord.ui.TextInput(
-            label="Thumbnail URL",
-            placeholder="https://example.com/thumbnail.png",
-            default=template.get("embed_thumbnail_url", ""),
-            max_length=512,
-            required=False
-        )
-        self.add_item(self.thumbnail_url_input)
-
-        self.mention_message_input = discord.ui.TextInput(
-            label="Mention Message (Optional)",
-            placeholder="Use {tag} for mention, %t for time, %n for name, %e for event time",
-            default=template.get("mention_message", ""),
-            style=discord.TextStyle.paragraph,
-            max_length=2000,
-            required=False
-        )
-        self.add_item(self.mention_message_input)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        """Handle template update"""
-        try:
-            self.cog.update_template(
-                self.template["template_id"],
-                self.title_input.value,
-                self.description_input.value,
-                self.image_url_input.value or None,
-                self.thumbnail_url_input.value or None,
-                self.mention_message_input.value or None,
-                None,  # footer - not in UI yet, future use
-                None,  # author - not in UI yet, future use
-                interaction.user.id
-            )
-
-            # Refresh the template data
-            updated_template = self.cog.get_template(self.template["template_id"])
-            if not updated_template:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Failed to refresh template preview",
-                    ephemeral=True
-                )
-                return
-
-            # Show updated preview
-            view = TemplatePreviewView(self.cog, updated_template)
-            await view.show_preview(interaction)
-            await self._offer_apply_to_sub_events(interaction, updated_template)
-        except Exception as e:
-            logger.error(f"Error updating template: {e}")
-            print(f"Error updating template: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Failed to update template: {str(e)}",
-                ephemeral=True
-            )
-
-    async def _offer_apply_to_sub_events(self, interaction: discord.Interaction, template: Dict):
-        """Ask whether the saved description should replace every sub-event's own wording"""
-        if template.get("instance_identifier"):
-            return
-
-        labels = get_instance_labels(template["event_type"])
-        if not labels:
-            return
-
-        event_name = template["event_type"]
-        embed = discord.Embed(
-            title=f"{theme.warnIcon} Use this text for every part of the event?",
-            description=(
-                f"**{event_name}** sends a separate notification for each part of the event: "
-                f"{', '.join(labels)}. Each part has its own wording, so the description you just "
-                "saved does not reach them yet.\n\n"
-                f"{theme.verifiedIcon} **Use for all parts** gives all of them the description you "
-                "just saved.\n"
-                f"{theme.prevIcon} **Keep their own wording** changes nothing else, and you can still "
-                "edit each part on its own from the template list.\n\n"
-                "Only the description is copied. Titles, images and mentions stay as they are."
-            ),
-            color=theme.emColor1
-        )
-
-        try:
-            await interaction.followup.send(
-                embed=embed,
-                view=ApplyDescriptionView(self.cog, template, labels),
-                ephemeral=True
-            )
-        except Exception as e:
-            logger.error(f"Error offering sub-event apply for {event_name}: {e}")
-            print(f"Error offering sub-event apply for {event_name}: {e}")
-
-class ApplyDescriptionView(discord.ui.View):
-    """Confirmation for copying a template's description onto its sub-event templates"""
-
-    def __init__(self, cog: NotificationTemplates, template: Dict, labels: List[str]):
-        super().__init__(timeout=confirm_timeout())
-        self.cog = cog
-        self.template = template
-        self.labels = labels
-
-    @discord.ui.button(label="Use for all parts", emoji=f"{theme.verifiedIcon}",
-                       style=discord.ButtonStyle.primary)
-    async def confirm_apply(self, interaction: discord.Interaction, button: discord.ui.Button):
-        event_name = self.template["event_type"]
-        try:
-            updated = self.cog.apply_description_to_instances(
-                event_name,
-                self.template["embed_description"],
-                interaction.user.id
-            )
-        except Exception as e:
-            logger.error(f"Error applying description to sub-events of {event_name}: {e}")
-            print(f"Error applying description to sub-events of {event_name}: {e}")
-            await interaction.response.edit_message(
-                content=None,
-                embed=discord.Embed(
-                    title=f"{theme.deniedIcon} Could not update the other parts",
-                    description=f"Nothing was changed. The error was: {e}",
-                    color=theme.emColor3
-                ),
-                view=None
-            )
-            self.stop()
-            return
-
-        await interaction.response.edit_message(
-            content=None,
-            embed=discord.Embed(
-                title=f"{theme.verifiedIcon} All {updated} parts updated",
-                description=f"{', '.join(self.labels)} now use the same description as **{event_name}**.",
-                color=theme.emColor1
-            ),
-            view=None
-        )
-        self.stop()
-
-    @discord.ui.button(label="Keep their own wording", emoji=f"{theme.prevIcon}",
-                       style=discord.ButtonStyle.secondary)
-    async def cancel_apply(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer()
-        await interaction.delete_original_response()
-        self.stop()
-
-class TemplatePreviewView(discord.ui.View):
-    def __init__(self, cog: NotificationTemplates, template: Dict, all_templates: List[Dict] = None):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.template = template
-        self.all_templates = all_templates or []
-
-    async def show_preview(self, interaction: discord.Interaction):
-        """Show preview of template"""
-        template = self.template
-
-        # Create preview embed based on template
-        icon = get_event_icon(template["event_type"])
-
-        info_embed = discord.Embed(
-            title=f"{icon} Template Preview: {template['template_name']}",
-            description=template["description"],
-            color=theme.emColor3
-        )
-
-        info_embed.add_field(
-            name="Event Type",
-            value=template["event_type"],
-            inline=True
-        )
-
-        info_embed.add_field(
-            name="Notification Type",
-            value=f"Type {template['notification_type']}",
-            inline=True
-        )
-
-        if template["repeat_config"]:
-            try:
-                repeat_data = json.loads(template["repeat_config"])
-                repeat_type = repeat_data.get("type", "custom")
-                if repeat_type == "interval":
-                    minutes = repeat_data.get("minutes", 0)
-                    if minutes >= 1440:
-                        days = minutes // 1440
-                        info_embed.add_field(
-                            name="Repeat",
-                            value=f"Every {days} day(s)",
-                            inline=True
-                        )
-                    else:
-                        info_embed.add_field(
-                            name="Repeat",
-                            value=f"Every {minutes} minutes",
-                            inline=True
-                        )
-                elif repeat_type == "fixed_days":
-                    days = repeat_data.get("days", [])
-                    day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-                    day_str = ", ".join([day_names[d] for d in days])
-                    info_embed.add_field(
-                        name="Repeat",
-                        value=day_str,
-                        inline=True
-                    )
-                else:
-                    info_embed.add_field(
-                        name="Repeat",
-                        value="Custom",
-                        inline=True
-                    )
-            except Exception:
-                pass
-
-        info_embed.add_field(
-            name="How to Use",
-            value="This template will be automatically applied by the **Setup Wizard**.",
-            inline=False
-        )
-
-        # Create notification preview embed with sample placeholder values
-        event_config = get_event_config(template["event_type"])
-        sample_emoji = event_config.get("emoji", "📅") if event_config else "📅"
-        sample_time = "14:00"
-        sample_date = "Nov 29"
-        sample_countdown = "10 minutes"
-
-        def replace_placeholders(text):
-            if not text:
-                return text
-            return (text.replace("%i", sample_emoji)
-                       .replace("%n", template["event_type"])
-                       .replace("%e", sample_time)
-                       .replace("%d", sample_date)
-                       .replace("%t", sample_countdown)
-                       .replace("{tag}", "@Role")
-                       .replace("@tag", "@Role"))
-
-        preview_title = replace_placeholders(template["embed_title"] or "Notification")
-        preview_desc = replace_placeholders(template["embed_description"] or "No description")
-
-        notification_embed = discord.Embed(
-            title=preview_title,
-            description=preview_desc,
-            color=int(template["embed_color"]) if template["embed_color"] else discord.Color.blue().value
-        )
-
-        if template["embed_image_url"]:
-            notification_embed.set_image(url=template["embed_image_url"])
-
-        if template["embed_thumbnail_url"]:
-            notification_embed.set_thumbnail(url=template["embed_thumbnail_url"])
-
-        if template.get("footer"):
-            notification_embed.set_footer(text=replace_placeholders(template["footer"]))
-
-        if template.get("author"):
-            notification_embed.set_author(name=replace_placeholders(template["author"]))
-
-        if template.get("mention_message"):
-            info_embed.add_field(
-                name="Mention Message",
-                value=f"`{replace_placeholders(template['mention_message'])}`",
-                inline=False
-            )
-
-        # Add edit button
-        edit_button = discord.ui.Button(
-            label="Edit Template",
-            emoji=f"{theme.editListIcon}",
-            style=discord.ButtonStyle.primary
-        )
-        edit_button.callback = self.edit_template
-        self.add_item(edit_button)
-
-        # Add reset to default button (only show if template is customized)
-        if template.get("is_global") == 0:
-            reset_button = discord.ui.Button(
-                label="Reset to Default",
-                emoji=f"{theme.refreshIcon}",
-                style=discord.ButtonStyle.danger
-            )
-            reset_button.callback = self.reset_to_default
-            self.add_item(reset_button)
-
-        # Add back button
-        back_button = discord.ui.Button(
-            label="Back",
-            emoji=f"{theme.prevIcon}",
-            style=discord.ButtonStyle.secondary
-        )
-        back_button.callback = self.back_to_browse
-        self.add_item(back_button)
-
-        await interaction.response.edit_message(embeds=[info_embed, notification_embed], view=self)
-
-    async def edit_template(self, interaction: discord.Interaction):
-        """Show template edit modal"""
-        modal = TemplateEditModal(self.cog, self.template)
-        await interaction.response.send_modal(modal)
-
-    async def reset_to_default(self, interaction: discord.Interaction):
-        """Show reset confirmation"""
-        confirm_view = ResetConfirmView(self.cog, self.template, self.all_templates)
-        await interaction.response.send_message(
-            f"{theme.warnIcon} **Reset Template to Default?**\n\n"
-            "This will restore the original image, thumbnail, title, and description from the system defaults.\n\n"
-            "Any customizations you made will be lost.",
-            view=confirm_view,
-            ephemeral=True
-        )
-
-    async def back_to_browse(self, interaction: discord.Interaction):
-        """Return to template browser"""
-        # Always fetch fresh data from database
+    def _build(self):
         templates = self.cog.get_templates_by_event_type()
-        view = TemplateBrowseView(self.cog, templates)
-        await view.show_page(interaction, 0)
+        options = [discord.SelectOption(label=template["template_name"][:100], value=str(template["template_id"]),
+                                        emoji=get_event_icon(template["event_type"]),
+                                        description=None if template["is_global"] else "Changed by an admin")
+                   for template in templates]
+        changed = [template["template_name"] for template in templates if not template["is_global"]]
+        self.show(
+            ui_v2.header(theme.documentIcon, "Event Templates"),
+            ui_v2.text("New notifications start with the message of their event. Changing it here leaves the "
+                       "notifications you already have as they are."),
+            *([ui_v2.text(f"{theme.editListIcon} Changed: {join_words(changed)}")] if changed else []),
+            *ui_v2.paged_select("Pick an event", options, self._pick, self.page, self._turn, name="Events"),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", opens(self.cog.bot, "NotificationSystem", "show_notification_menu"),
+                                   emoji=theme.backIcon)))
 
-class ResetConfirmView(discord.ui.View):
-    """Confirmation view for resetting a template to default"""
+    async def _turn(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        self._build()
+        await self.display(interaction)
 
-    def __init__(self, cog: NotificationTemplates, template: Dict, all_templates: List[Dict] = None):
-        super().__init__(timeout=confirm_timeout())
-        self.cog = cog
-        self.template = template
-        self.all_templates = all_templates or []
+    async def _pick(self, interaction: discord.Interaction):
+        await TemplateView(self, int(interaction.data["values"][0])).display(interaction)
 
-    @discord.ui.button(label="Yes, Reset", style=discord.ButtonStyle.danger)
-    async def confirm_reset(self, interaction: discord.Interaction, button: discord.ui.Button):
-        success = self.cog.reset_template_to_default(
-            self.template["template_id"],
-            self.template["event_type"]
-        )
-        if success:
-            await interaction.response.edit_message(
-                content=f"{theme.verifiedIcon} Template has been reset to default values.",
-                view=None
-            )
-        else:
-            await interaction.response.edit_message(
-                content=f"{theme.deniedIcon} Could not find default values for this event type.",
-                view=None
-            )
-        self.stop()
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel_reset(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(
-            content="Reset cancelled.",
-            view=None
-        )
-        self.stop()
+class TemplateView(ui_v2.MenuLayout):
+    """The default message of one event, or of one part of an event."""
+
+    def __init__(self, parent: TemplatesView, template_id: int):
+        super().__init__(timeout=menu_timeout())
+        self.parent = parent
+        self.cog = parent.cog
+        self.original_user_id = parent.original_user_id
+        self.template_id = template_id
+        self._build()
+
+    def _build(self, notice: str = ""):
+        self.template = template = self.cog.get_template(self.template_id)
+        self.embed = {
+            "title": template["embed_title"], "description": template["embed_description"],
+            "color": int(template["embed_color"] or DEFAULT_COLOR), "image_url": template["embed_image_url"],
+            "thumbnail_url": template["embed_thumbnail_url"], "footer": template["footer"],
+            "author": template["author"], "mention_message": template["mention_message"]}
+        parts = [] if template["instance_identifier"] else get_instance_labels(template["event_type"])
+        primary = discord.ButtonStyle.primary
+        self.show(
+            ui_v2.header(get_event_icon(template["event_type"]), template["template_name"]),
+            *([ui_v2.text(notice)] if notice else []), ui_v2.separator(),
+            *embed_blocks(self.embed), ui_v2.separator(),
+            *([ui_v2.setting_row(theme.copyIcon, "Use This Text for Every Part",
+                                 f"{join_words(parts)} have a text of their own",
+                                 ui_v2.button("Copy", self._copy_to_parts, style=primary)), ui_v2.separator()]
+              if parts else []),
+            ui_v2.note(f"The bot fills these in: {PLACEHOLDERS}"),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
+                      ui_v2.button("Text", self._text, emoji=theme.editListIcon, style=primary),
+                      ui_v2.button("Color and Pictures", self._look, emoji=theme.paletteIcon, style=primary),
+                      *([] if template["is_global"] else
+                        [ui_v2.button("Reset", self._reset, emoji=theme.refreshIcon, style=discord.ButtonStyle.danger)])),
+            color=self.embed["color"])
+
+    async def _refresh_page(self, interaction: discord.Interaction, notice: str = ""):
+        self._build(notice)
+        await self.display(interaction)
+
+    async def _text(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(embed_text_form(self.embed, self._save))
+
+    async def _look(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(look_form(self.embed, self._save))
+
+    async def _save(self, interaction: discord.Interaction, changes: dict, warning: str = ""):
+        embed = self.embed | changes
+        self.cog.update_template(self.template_id, embed["title"], embed["description"], embed["image_url"],
+                                 embed["thumbnail_url"], embed["mention_message"], embed["footer"], embed["author"],
+                                 interaction.user.id, embed["color"])
+        await self._refresh_page(interaction)
+        if warning:
+            await ui_v2.tell(interaction, warning)
+
+    async def _copy_to_parts(self, interaction: discord.Interaction):
+        updated = self.cog.apply_description_to_instances(
+            self.template["event_type"], self.template["embed_description"], interaction.user.id)
+        await self._refresh_page(interaction, f"{theme.verifiedIcon} {count_text(updated, 'part')} now use this text.")
+
+    async def _reset(self, interaction: discord.Interaction):
+        async def confirmed(interaction):
+            self.cog.reset_template_to_default(self.template_id, self.template["event_type"])
+            await self._refresh_page(interaction, f"{theme.verifiedIcon} Back to the default message.")
+        await ui_v2.ConfirmPage("Reset Template?", f"**{self.template['template_name']}** gets its default message back.",
+                                "Reset", confirmed, self._refresh_page, user_id=self.original_user_id,
+                                icon=theme.refreshIcon).display(interaction)
+
+    async def _back(self, interaction: discord.Interaction):
+        self.parent._build()
+        await self.parent.display(interaction)
+
 
 async def setup(bot):
     await bot.add_cog(NotificationTemplates(bot))

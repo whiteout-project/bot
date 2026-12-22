@@ -11,9 +11,12 @@ import math
 import traceback
 import logging
 import asyncio
-from .notification_event_types import get_event_icon, get_instance_display_name, get_timezone, utc_offset_zone_name
+from . import ui_v2
+from .notification_boards import DEFAULT_SETTINGS, BoardPost, BoardsView
+from .notification_event_types import get_event_icon, get_instance_display_name, get_timezone
+from .notification_fields import zone_label
 from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout, use_guild_theme
+from .pimp_my_bot import theme, use_guild_theme
 
 class NotificationSchedule(commands.Cog):
     def __init__(self, bot):
@@ -295,13 +298,8 @@ class NotificationSchedule(commands.Cog):
             if existing:
                 return (None, "A board with this configuration already exists in this channel. Delete the existing board first or choose a different channel.")
 
-            # Generate initial embed
-            embed = await self.generate_schedule_embed_for_new_board(
-                guild_id, board_type, target_channel_id, settings
-            )
-
-            # Post message to Discord with placeholder
-            message = await channel.send(embed=embed)
+            post = await self._board_page(None, guild_id, board_type, target_channel_id, DEFAULT_SETTINGS | settings)
+            message = await ui_v2.send(channel, post)
 
             # Auto-pin if enabled
             if settings.get('auto_pin', True):
@@ -334,10 +332,8 @@ class NotificationSchedule(commands.Cog):
             self.conn.commit()
             board_id = self.cursor.lastrowid
 
-            # Attach pagination view with the board_id
-            total_pages = self._get_total_pages_from_footer(embed.footer.text if embed.footer else "")
-            view = ScheduleBoardPaginationView(self, board_id, current_page=0, total_pages=total_pages)
-            await message.edit(view=view)
+            # The page buttons need the id of the board
+            await ui_v2.change(message, await self.board_page(board_id))
 
             self.logger.info(f"[SCHEDULE] Board created - ID: {board_id}, Type: {board_type}, Guild: {guild_id}, "
                            f"Channel: {channel_id}, Creator: {creator_id}, Target: {target_channel_id}")
@@ -407,22 +403,10 @@ class NotificationSchedule(commands.Cog):
         Returns (success, error_message)
         """
         try:
-            # Fetch board info
-            self.cursor.execute("""
-                SELECT guild_id, channel_id, message_id, board_type, target_channel_id,
-                       max_events, show_disabled, auto_pin, timezone, filter_name, filter_time_range,
-                       show_repeating_events, use_user_timezone, hide_daily_reset
-                FROM notification_schedule_boards
-                WHERE id = ?
-            """, (board_id,))
-            result = self.cursor.fetchone()
-
-            if not result:
+            board = self.get_board(board_id)
+            if not board:
                 return (False, "Board not found!")
-
-            (guild_id, old_channel_id, old_message_id, board_type, target_channel_id,
-             max_events, show_disabled, auto_pin, timezone, filter_name, filter_time_range,
-             show_repeating_events, use_user_timezone, hide_daily_reset) = result
+            old_channel_id, old_message_id, auto_pin = board["channel_id"], board["message_id"], board["auto_pin"]
 
             # Get new channel
             new_channel = self.bot.get_channel(new_channel_id)
@@ -433,27 +417,7 @@ class NotificationSchedule(commands.Cog):
             if not new_channel.permissions_for(new_channel.guild.me).send_messages:
                 return (False, "Bot doesn't have permission to send messages in the new channel!")
 
-            # Generate embed
-            settings = {
-                'max_events': max_events,
-                'show_disabled': bool(show_disabled),
-                'auto_pin': bool(auto_pin),
-                'timezone': timezone,
-                'filter_name': filter_name,
-                'filter_time_range': filter_time_range,
-                'show_repeating_events': bool(show_repeating_events) if show_repeating_events is not None else True,
-                'use_user_timezone': use_user_timezone if use_user_timezone is not None else 0,
-                'hide_daily_reset': bool(hide_daily_reset) if hide_daily_reset is not None else True
-            }
-
-            embed = await self.generate_schedule_embed_for_new_board(
-                guild_id, board_type, target_channel_id, settings
-            )
-
-            # Post to new channel with pagination view
-            total_pages = self._get_total_pages_from_footer(embed.footer.text if embed.footer else "")
-            view = ScheduleBoardPaginationView(self, board_id, current_page=0, total_pages=total_pages)
-            new_message = await new_channel.send(embed=embed, view=view)
+            new_message = await ui_v2.send(new_channel, await self.board_page(board_id))
 
             # Auto-pin if enabled
             if auto_pin:
@@ -496,58 +460,35 @@ class NotificationSchedule(commands.Cog):
             traceback.print_exc()
             return (False, f"An error occurred: {str(e)}")
 
-    async def generate_schedule_embed_for_new_board(self, guild_id: int, board_type: str,
-                                                    target_channel_id: int, settings: dict) -> discord.Embed:
-        """Helper to generate embed for a board that doesn't exist in DB yet"""
-        return await self._generate_schedule_embed_internal(
-            guild_id, board_type, target_channel_id, settings, page=0
-        )
+    def get_board(self, board_id: int) -> dict | None:
+        """A saved board with its settings"""
+        self.cursor.execute("SELECT * FROM notification_schedule_boards WHERE id = ?", (board_id,))
+        row = self.cursor.fetchone()
+        if not row:
+            return None
+        board = dict(zip((column[0] for column in self.cursor.description), row))
+        return DEFAULT_SETTINGS | {name: value for name, value in board.items() if value is not None}
 
-    async def generate_schedule_embed(self, board_id: int, page: int = 0) -> discord.Embed:
-        """
-        Generates the schedule embed for an existing board.
-        """
+    async def board_page(self, board_id: int, page: int = 0) -> BoardPost:
+        """One page of a saved board, ready to post"""
+        board = self.get_board(board_id)
+        if not board:
+            return BoardPost(self, board_id, "This board was removed.")
+        return await self._board_page(board_id, board["guild_id"], board["board_type"], board.get("target_channel_id"),
+                                      board, page)
+
+    async def _board_page(self, board_id: int, guild_id: int, board_type: str, target_channel_id: int | None,
+                          settings: dict, page: int = 0) -> BoardPost:
         try:
-            # Fetch board settings
-            self.cursor.execute("""
-                SELECT guild_id, board_type, target_channel_id, max_events,
-                       show_disabled, timezone, filter_name, filter_time_range, show_repeating_events, use_user_timezone, hide_daily_reset
-                FROM notification_schedule_boards
-                WHERE id = ?
-            """, (board_id,))
-            result = self.cursor.fetchone()
+            only = f"Events of <#{target_channel_id}>. " if board_type == 'channel' else ""
+            local_times = settings.get('use_user_timezone', 0)
+            zone = "your own timezone" if local_times else zone_label(settings.get('timezone', 'UTC'))
+            intro = f"{only}Times are in {zone}.\n\n"
+            tz = self._get_timezone_object(settings.get('timezone', 'UTC'))
+            now = datetime.now(pytz.UTC)
+            updated = f"Last updated <t:{int(now.timestamp())}:f>" if local_times else \
+                f"Last updated {now.astimezone(tz).strftime('%b %d, %H:%M')} ({zone})"
 
-            if not result:
-                return self._create_error_embed("Board not found!")
-
-            (guild_id, board_type, target_channel_id, max_events,
-             show_disabled, timezone, filter_name, filter_time_range, show_repeating_events, use_user_timezone, hide_daily_reset) = result
-
-            settings = {
-                'max_events': max_events,
-                'show_disabled': bool(show_disabled),
-                'timezone': timezone,
-                'filter_name': filter_name,
-                'filter_time_range': filter_time_range,
-                'show_repeating_events': bool(show_repeating_events) if show_repeating_events is not None else True,
-                'use_user_timezone': use_user_timezone if use_user_timezone is not None else 0,
-                'hide_daily_reset': bool(hide_daily_reset) if hide_daily_reset is not None else True
-            }
-
-            return await self._generate_schedule_embed_internal(
-                guild_id, board_type, target_channel_id, settings, page
-            )
-
-        except Exception as e:
-            self.logger.error(f"[ERROR] Failed to generate schedule embed: {e}")
-            print(f"[ERROR] Failed to generate schedule embed: {e}")
-            traceback.print_exc()
-            return self._create_error_embed(f"Error generating schedule: {str(e)}")
-
-    async def _generate_schedule_embed_internal(self, guild_id: int, board_type: str,
-                                                target_channel_id: int, settings: dict, page: int) -> discord.Embed:
-        """Internal method to generate schedule embed"""
-        try:
             # Query notifications based on board type
             query = """
                 SELECT id, channel_id, hour, minute, timezone, description,
@@ -591,13 +532,14 @@ class NotificationSchedule(commands.Cog):
                 notifications = [n for n in notifications if n[11] != 'Daily Reset']  # n[11] is event_type
 
             # No notifications found
+            nothing = f"No events in the next {settings['filter_time_range']} hours." \
+                if settings.get('filter_time_range') else "No upcoming events."
             if not notifications:
-                return self._create_empty_schedule_embed(board_type, target_channel_id, settings)
+                return BoardPost(self, board_id, intro + nothing, updated, 0x808080)
 
             # Expand repeating events if enabled
             show_repeating = settings.get('show_repeating_events', True)
             expanded_events = []
-            now = datetime.now(pytz.UTC)
 
             # Determine time window for expanding repeating events (30 days)
             max_future_time = now + timedelta(days=30)
@@ -666,7 +608,7 @@ class NotificationSchedule(commands.Cog):
             future_events = [(time, notif) for time, notif in expanded_events if time > now]
 
             if not future_events:
-                return self._create_empty_schedule_embed(board_type, target_channel_id, settings)
+                return BoardPost(self, board_id, intro + nothing, updated, 0x808080)
 
             # Pagination (cap at 30 events per page)
             max_events = min(settings.get('max_events', 15), 30)
@@ -679,9 +621,6 @@ class NotificationSchedule(commands.Cog):
             page_events = future_events[start_idx:end_idx]
 
             # Format notifications by urgency
-            tz_string = settings.get('timezone', 'UTC')
-            tz = self._get_timezone_object(tz_string)
-
             sections = {
                 'imminent': [],   # < 1 hour
                 'soon': [],       # 1-6 hours
@@ -712,18 +651,7 @@ class NotificationSchedule(commands.Cog):
                 else:
                     sections['later'].append(event_data)
 
-            # Build embed
-            if board_type == 'channel':
-                channel_text = f"from <#{target_channel_id}> "
-            else:
-                channel_text = ""
-
-            if settings.get('use_user_timezone', 0):
-                tz_info = f"Showing all upcoming events {channel_text}in your local timezone."
-            else:
-                tz_display = self._format_timezone_display(settings.get('timezone', 'UTC'))
-                tz_info = f"Showing all upcoming events {channel_text}in {tz_display}."
-            description = f"{theme.calendarIcon} **Upcoming Event Schedule**\n{tz_info}\n\n"
+            description = intro
 
             # Helper function to format section with day grouping
             async def format_section_with_days(events, show_channel):
@@ -782,9 +710,7 @@ class NotificationSchedule(commands.Cog):
                 description += "🗓️ **FUTURE** (14+ days)\n"
                 description += await format_section_with_days(sections['later'], board_type == 'server') + "\n\n"
 
-            description += theme.lowerDivider
-
-            # Determine embed color based on nearest event
+            # Determine the color based on nearest event
             if sections['imminent']:
                 color = 0xFF0000  # Red
             elif sections['soon']:
@@ -794,29 +720,14 @@ class NotificationSchedule(commands.Cog):
             else:
                 color = 0x0080FF  # Blue
 
-            embed = discord.Embed(
-                description=description,
-                color=color
-            )
-
-            # Footer with pagination
-            if settings.get('use_user_timezone', 0):
-                tz_indicator = "(Local Time)"
-            else:
-                tz_indicator = f"({self._format_timezone_display(settings.get('timezone', 'UTC'))})"
-
-            footer_text = f"Last updated: {now.astimezone(tz).strftime('%b %d, %I:%M %p')} {tz_indicator}"
-            if total_pages > 1:
-                footer_text += f" | Page {page + 1} of {total_pages}"
-            embed.set_footer(text=footer_text)
-
-            return embed
+            return BoardPost(self, board_id, description.strip(), updated, color, page, total_pages)
 
         except Exception as e:
-            self.logger.error(f"[ERROR] Failed to generate schedule embed internally: {e}")
-            print(f"[ERROR] Failed to generate schedule embed internally: {e}")
+            self.logger.error(f"[ERROR] Failed to build schedule board {board_id}: {e}")
+            print(f"[ERROR] Failed to build schedule board {board_id}: {e}")
             traceback.print_exc()
-            return self._create_error_embed(f"Error: {str(e)}")
+            return BoardPost(self, board_id, f"{theme.deniedIcon} The events couldn't be read. "
+                                             "The error was written to the bot log.")
 
     async def _format_event_line(self, notification, timezone_obj, show_channel: bool, use_user_timezone: int = 0) -> str:
         """Formats a single notification as a line in the schedule
@@ -909,52 +820,6 @@ class NotificationSchedule(commands.Cog):
             print(f"[ERROR] Failed to format event line: {e}")
             return "• Error formatting event"
 
-    def _create_empty_schedule_embed(self, board_type: str, target_channel_id: int, settings: dict) -> discord.Embed:
-        """Creates an embed for when no events are scheduled"""
-        if board_type == 'channel':
-            channel_text = f"from <#{target_channel_id}> "
-        else:
-            channel_text = ""
-
-        if settings.get('use_user_timezone', 0):
-            tz_info = f"Showing all upcoming events {channel_text}in your local timezone."
-        else:
-            tz_display = self._format_timezone_display(settings.get('timezone', 'UTC'))
-            tz_info = f"Showing all upcoming events {channel_text}in {tz_display}."
-        description = f"{theme.calendarIcon} **Upcoming Event Schedule**\n{tz_info}\n\n"
-
-        if settings.get('filter_time_range'):
-            description += f"No events in the next {settings['filter_time_range']} hours.\n\n"
-        else:
-            description += "No upcoming events scheduled.\n\n"
-
-        description += theme.lowerDivider
-
-        tz = self._get_timezone_object(settings.get('timezone', 'UTC'))
-        now = datetime.now(pytz.UTC).astimezone(tz)
-
-        embed = discord.Embed(
-            description=description,
-            color=0x808080  # Gray
-        )
-
-        if settings.get('use_user_timezone', 0):
-            tz_indicator = "(Local Time)"
-        else:
-            tz_indicator = f"({self._format_timezone_display(settings.get('timezone', 'UTC'))})"
-
-        embed.set_footer(text=f"Last updated: {now.strftime('%b %d, %I:%M %p')} {tz_indicator}")
-
-        return embed
-
-    def _create_error_embed(self, error_message: str) -> discord.Embed:
-        """Creates an error embed"""
-        return discord.Embed(
-            title=f"{theme.deniedIcon} Error",
-            description=error_message,
-            color=0xFF0000
-        )
-
     def _get_timezone_object(self, tz_string: str):
         """Convert timezone string to a usable timezone object
 
@@ -967,62 +832,6 @@ class NotificationSchedule(commands.Cog):
             return get_timezone(tz_string)
         except Exception:
             return pytz.UTC
-
-    def _format_timezone_display(self, tz_zone: str) -> str:
-        """Convert timezone name to user-friendly format
-
-        Examples:
-            Etc/GMT-3 -> UTC+3
-            Etc/GMT+5 -> UTC-5
-            UTC+05:30 -> UTC+5:30
-            UTC -> UTC
-        """
-        if tz_zone == "UTC":
-            return "UTC"
-        elif tz_zone.startswith("UTC+") or tz_zone.startswith("UTC-"):
-            # Already in user-friendly format (fractional offsets like UTC+05:30)
-            # Convert to cleaner format: UTC+05:30 -> UTC+5:30
-            try:
-                sign = tz_zone[3]  # + or -
-                parts = tz_zone[4:].split(':')
-                if len(parts) == 2:
-                    hours = int(parts[0])
-                    minutes = int(parts[1])
-                    if minutes == 0:
-                        return f"UTC{sign}{hours}"
-                    else:
-                        return f"UTC{sign}{hours}:{minutes:02d}"
-                else:
-                    return tz_zone
-            except Exception:
-                return tz_zone
-        elif tz_zone.startswith("Etc/GMT"):
-            # Etc/GMT zones are inverted: Etc/GMT-3 is actually UTC+3
-            offset_str = tz_zone.replace("Etc/GMT", "")
-            try:
-                offset = int(offset_str)
-                # Invert the offset back
-                actual_offset = -offset
-                if actual_offset == 0:
-                    return "UTC"
-                return f"UTC{actual_offset:+d}"
-            except ValueError:
-                return tz_zone  # Fallback to original if parsing fails
-        else:
-            # For other timezones, just return as-is
-            return tz_zone
-
-    def _get_total_pages_from_footer(self, footer_text: str) -> int:
-        """Extract total pages from embed footer text"""
-        try:
-            if "Page" in footer_text:
-                import re
-                match = re.search(r'Page \d+ of (\d+)', footer_text)
-                if match:
-                    return int(match.group(1))
-        except Exception:
-            pass
-        return 1
 
     async def update_schedule_board(self, board_id: int) -> bool:
         """
@@ -1077,15 +886,7 @@ class NotificationSchedule(commands.Cog):
                     print(f"[ERROR] Failed to fetch message: {e}")
                     return False
 
-                # Generate new embed
-                embed = await self.generate_schedule_embed(board_id, page=0)
-
-                # Create pagination view
-                total_pages = self._get_total_pages_from_footer(embed.footer.text if embed.footer else "")
-                view = ScheduleBoardPaginationView(self, board_id, current_page=0, total_pages=total_pages)
-
-                # Edit message
-                await message.edit(embed=embed, view=view)
+                await ui_v2.change(message, await self.board_page(board_id))
 
                 # Update last_updated timestamp
                 self.cursor.execute("""
@@ -1104,6 +905,33 @@ class NotificationSchedule(commands.Cog):
                 print(f"[ERROR] Failed to update board {board_id}: {e}")
                 self.conn.rollback()
                 return False
+
+    async def change_board(self, board_id: int, **settings) -> bool:
+        """Saves settings of a board and shows them on its message. False when the same board exists already"""
+        try:
+            self.cursor.execute(f"UPDATE notification_schedule_boards SET {', '.join(f'{name} = ?' for name in settings)} "
+                                "WHERE id = ?", (*settings.values(), board_id))
+            self.conn.commit()
+        except sqlite3.IntegrityError:
+            self.conn.rollback()
+            return False
+        if "auto_pin" in settings:
+            await self._pin_board(board_id, bool(settings["auto_pin"]))
+        else:
+            await self.update_schedule_board(board_id)
+        return True
+
+    async def _pin_board(self, board_id: int, pin: bool):
+        board = self.get_board(board_id)
+        channel = self.bot.get_channel(board["channel_id"]) if board else None
+        if not channel:
+            return
+        try:
+            message = await channel.fetch_message(board["message_id"])
+            if message.pinned != pin:
+                await (message.pin() if pin else message.unpin())
+        except discord.HTTPException as e:
+            self.logger.warning(f"[SCHEDULE] Could not {'pin' if pin else 'unpin'} board {board_id}: {e}")
 
     async def update_boards_for_notification_channel(self, guild_id: int, notification_channel_id: int):
         """Updates boards that show notifications for a specific channel"""
@@ -1147,11 +975,6 @@ class NotificationSchedule(commands.Cog):
         self.logger.info(f"[SCHEDULE] Notification created event - Guild: {guild_id}, Channel: {channel_id}")
         await self.update_boards_for_notification_channel(guild_id, channel_id)
 
-    async def on_notification_updated(self, guild_id: int, channel_id: int):
-        """Called when a notification is updated"""
-        self.logger.info(f"[SCHEDULE] Notification updated event - Guild: {guild_id}, Channel: {channel_id}")
-        await self.update_boards_for_notification_channel(guild_id, channel_id)
-
     async def on_notification_deleted(self, guild_id: int, channel_id: int):
         """Called when a notification is deleted"""
         self.logger.info(f"[SCHEDULE] Notification deleted event - Guild: {guild_id}, Channel: {channel_id}")
@@ -1177,1487 +1000,10 @@ class NotificationSchedule(commands.Cog):
             )
         return is_admin
 
-    async def show_main_menu(self, interaction: discord.Interaction, force_new: bool = False):
-        """Shows the main schedule board management menu
+    async def show_main_menu(self, interaction: discord.Interaction):
+        if await self.check_admin(interaction):
+            await BoardsView(self, interaction.user.id, interaction.guild).display(interaction)
 
-        Args:
-            interaction: The Discord interaction
-            force_new: If True, always creates a new ephemeral message instead of editing
-        """
-        if not await self.check_admin(interaction):
-            return
-
-        try:
-            # Get boards for this guild
-            self.cursor.execute("""
-                SELECT id, board_type, target_channel_id, channel_id
-                FROM notification_schedule_boards
-                WHERE guild_id = ?
-                ORDER BY created_at DESC
-            """, (interaction.guild.id,))
-            boards = self.cursor.fetchall()
-
-            embed = discord.Embed(
-                title=f"{theme.calendarIcon} Schedule Board Management",
-                description=(
-                    f"Manage automated schedule boards that display upcoming notifications.\n\n"
-                    f"**Active Boards:** {len(boards)}\n\n"
-                    f"**Available Operations**\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.addIcon} **Create Board**\n"
-                    f"└ Post a new live schedule board to a channel of your choice\n"
-                    f"{theme.settingsIcon} **Manage Boards**\n"
-                    f"└ Edit settings, move, or delete an existing board\n"
-                    f"{theme.lowerDivider}"
-                ),
-                color=theme.emColor1
-            )
-
-            view = ScheduleBoardMainView(self, interaction.guild.id, boards)
-
-            # If force_new is True, always send a new ephemeral message
-            if force_new:
-                await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-            # Otherwise, try to edit the existing message
-            elif interaction.response.is_done():
-                await interaction.edit_original_response(embed=embed, view=view)
-            else:
-                await interaction.response.edit_message(embed=embed, view=view)
-
-        except Exception as e:
-            self.logger.error(f"[ERROR] Error showing main menu: {e}")
-            print(f"[ERROR] Error showing main menu: {e}")
-            traceback.print_exc()
-            await safe_edit_message(
-                interaction,
-                content=f"{theme.deniedIcon} An error occurred while loading the menu."
-            )
-
-class ScheduleBoardPaginationView(discord.ui.View):
-    """Persistent pagination view for schedule boards"""
-    def __init__(self, cog, board_id: int, current_page: int = 0, total_pages: int = 1):
-        super().__init__(timeout=None)
-        self.cog = cog
-        self.board_id = board_id
-        self.current_page = current_page
-        self.total_pages = total_pages
-
-        # Remove buttons if not needed
-        if current_page <= 0:
-            self.remove_item(self.previous_button)
-        if current_page >= total_pages - 1:
-            self.remove_item(self.next_button)
-
-    @discord.ui.button(label="Previous", emoji=f"{theme.prevIcon}", style=discord.ButtonStyle.secondary, custom_id="schedule_prev", row=0)
-    async def previous_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            # Go to previous page
-            new_page = max(0, self.current_page - 1)
-
-            # Generate new embed
-            embed = await self.cog.generate_schedule_embed(self.board_id, page=new_page)
-
-            # Get total pages from footer
-            total_pages = self._get_total_pages_from_embed(embed)
-
-            # Create new view with updated page
-            new_view = ScheduleBoardPaginationView(self.cog, self.board_id, new_page, total_pages)
-
-            # Update message
-            await interaction.response.edit_message(embed=embed, view=new_view)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Pagination error: {e}")
-            print(f"[ERROR] Pagination error: {e}")
-            traceback.print_exc()
-            await interaction.response.send_message(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    @discord.ui.button(label="Next", emoji=f"{theme.nextIcon}", style=discord.ButtonStyle.secondary, custom_id="schedule_next", row=0)
-    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            # Go to next page
-            new_page = self.current_page + 1
-
-            # Generate new embed
-            embed = await self.cog.generate_schedule_embed(self.board_id, page=new_page)
-
-            # Get total pages from footer
-            total_pages = self._get_total_pages_from_embed(embed)
-
-            # Create new view with updated page
-            new_view = ScheduleBoardPaginationView(self.cog, self.board_id, new_page, total_pages)
-
-            # Update message
-            await interaction.response.edit_message(embed=embed, view=new_view)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Pagination error: {e}")
-            print(f"[ERROR] Pagination error: {e}")
-            traceback.print_exc()
-            await interaction.response.send_message(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    def _get_total_pages_from_embed(self, embed) -> int:
-        """Extract total pages from embed footer"""
-        try:
-            footer = embed.footer.text
-            if "Page" in footer:
-                # Extract "Page X of Y"
-                import re
-                match = re.search(r'Page \d+ of (\d+)', footer)
-                if match:
-                    return int(match.group(1))
-        except Exception:
-            pass
-        return 1
-
-class ScheduleBoardMainView(discord.ui.View):
-    """Main menu for schedule board management"""
-    def __init__(self, cog, guild_id: int, boards: list):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.guild_id = guild_id
-        self.boards = boards
-
-        # Disable manage button if no boards
-        if not boards:
-            self.manage_board_button.disabled = True
-
-    @discord.ui.button(label="Create Board", emoji=f"{theme.addIcon}", style=discord.ButtonStyle.primary, row=0)
-    async def create_board_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            # Show board type selection view
-            view = CreateBoardTypeView(self.cog, self.guild_id)
-            embed = discord.Embed(
-                title=f"{theme.calendarIcon} Create Schedule Board - Step 1",
-                description=(
-                    f"Choose the type of schedule board you want to create:\n\n"
-                    f"**Board Types**\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.globeIcon} **Server-Wide Board**\n"
-                    f"└ Displays all notifications across all channels in the server\n"
-                    f"└ Perfect for a central overview of all upcoming events\n"
-                    f"{theme.announceIcon} **Per-Channel Board**\n"
-                    f"└ Displays notifications for a specific channel only\n"
-                    f"└ Keeps channel-specific events organized\n"
-                    f"└ Ideal for dedicated event channels (e.g., Bear Trap only)\n"
-                    f"{theme.lowerDivider}"
-                ),
-                color=theme.emColor1
-            )
-            await interaction.response.edit_message(embed=embed, view=view)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in create board button: {e}")
-            print(f"[ERROR] Error in create board button: {e}")
-            traceback.print_exc()
-            await interaction.followup.send(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    @discord.ui.button(label="Manage Boards", emoji=f"{theme.settingsIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def manage_board_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            view = BoardSelectionView(self.cog, self.guild_id, self.boards, interaction.guild)
-            embed = discord.Embed(
-                title=f"{theme.listIcon} Select Board to Manage",
-                description=f"Choose from {len(self.boards)} board(s):",
-                color=theme.emColor1
-            )
-            await interaction.response.edit_message(embed=embed, view=view)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in manage board button: {e}")
-            print(f"[ERROR] Error in manage board button: {e}")
-            traceback.print_exc()
-            await interaction.followup.send(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-class CreateBoardTypeView(discord.ui.View):
-    """Step 1: Select board type with buttons"""
-    def __init__(self, cog, guild_id: int):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.guild_id = guild_id
-
-    @discord.ui.button(label="Server-Wide Board", emoji=f"{theme.globeIcon}", style=discord.ButtonStyle.primary, row=0)
-    async def server_board_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await self.proceed_to_channel_selection(interaction, "server")
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in server board button: {e}")
-            print(f"[ERROR] Error in server board button: {e}")
-            traceback.print_exc()
-            await interaction.followup.send(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    @discord.ui.button(label="Per-Channel Board", emoji=f"{theme.announceIcon}", style=discord.ButtonStyle.primary, row=0)
-    async def channel_board_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await self.proceed_to_channel_selection(interaction, "channel")
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in channel board button: {e}")
-            print(f"[ERROR] Error in channel board button: {e}")
-            traceback.print_exc()
-            await interaction.followup.send(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    @discord.ui.button(label="Back", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary, row=1)
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            # Return to main schedule board menu
-            await self.cog.show_main_menu(interaction)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in back button: {e}")
-            print(f"[ERROR] Error in back button: {e}")
-            traceback.print_exc()
-
-    async def proceed_to_channel_selection(self, interaction: discord.Interaction, board_type: str):
-        """Proceed to Step 2: Channel selection"""
-        view = CreateBoardChannelSelectView(self.cog, self.guild_id, board_type)
-
-        # Build step description based on board type
-        if board_type == 'channel':
-            step_description = "**Step 2a:** Select which channel to track notifications for\n**Step 2b:** Select where to post the board"
-        else:
-            step_description = "**Step 2:** Select where to post the board"
-
-        embed = discord.Embed(
-            title=f"{theme.calendarIcon} Create Schedule Board - Step 2",
-            description=(
-                f"**Board Type:** {board_type.capitalize()}\n\n"
-                f"{step_description}"
-            ),
-            color=theme.emColor1
-        )
-        await interaction.response.edit_message(embed=embed, view=view)
-
-class CreateBoardChannelSelectView(discord.ui.View):
-    """Step 2: Select channels (target channel + display channel)"""
-    def __init__(self, cog, guild_id: int, board_type: str):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.guild_id = guild_id
-        self.board_type = board_type
-        self.target_channel_id = None
-        self.display_channel_id = None
-
-        # Add appropriate channel select based on board type
-        if board_type == "channel":
-            target_select = discord.ui.ChannelSelect(
-                placeholder="Select channel to track notifications for",
-                channel_types=[discord.ChannelType.text, discord.ChannelType.news],
-                min_values=1,
-                max_values=1,
-                row=0
-            )
-            target_select.callback = self.target_channel_callback
-            self.add_item(target_select)
-
-        display_select = discord.ui.ChannelSelect(
-            placeholder="Select where to post the board",
-            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
-            min_values=1,
-            max_values=1,
-            row=1
-        )
-        display_select.callback = self.display_channel_callback
-        self.add_item(display_select)
-
-    async def target_channel_callback(self, interaction: discord.Interaction):
-        try:
-            self.target_channel_id = int(interaction.data["values"][0])
-            await interaction.response.defer()
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in target channel select: {e}")
-            print(f"[ERROR] Error in target channel select: {e}")
-            traceback.print_exc()
-
-    async def display_channel_callback(self, interaction: discord.Interaction):
-        try:
-            self.display_channel_id = int(interaction.data["values"][0])
-
-            # For server boards, target_channel_id is None
-            if self.board_type == "server":
-                self.target_channel_id = None
-
-            # Check if we have required selections
-            if self.board_type == "channel" and not self.target_channel_id:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Please select the target channel first!",
-                    ephemeral=True
-                )
-                return
-
-            # Proceed to settings
-            await self.show_settings(interaction)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in display channel select: {e}")
-            print(f"[ERROR] Error in display channel select: {e}")
-            traceback.print_exc()
-            await interaction.followup.send(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    async def show_settings(self, interaction: discord.Interaction):
-        """Move to settings configuration"""
-        view = CreateBoardSettingsView(
-            self.cog,
-            self.guild_id,
-            self.board_type,
-            self.target_channel_id,
-            self.display_channel_id,
-            interaction.user.id
-        )
-
-        target_info = f"<#{self.target_channel_id}>" if self.board_type == "channel" else "all channels"
-        embed = discord.Embed(
-            title=f"{theme.calendarIcon} Create Schedule Board - Step 3",
-            description=(
-                f"**Board Type:** {self.board_type.capitalize()}\n"
-                f"**Tracking:** {target_info}\n"
-                f"**Posted in:** <#{self.display_channel_id}>\n\n"
-                "**Button Functions:**\n"
-                "• **🔢 Max Events** - Set maximum number of events displayed on the schedule\n"
-                f"• **{theme.globeIcon} Timezone** - Select timezone for displaying event times\n"
-                "• **🌐 User Timezone** - Show times in each user's local timezone\n"
-                "• **👁️ Show Disabled** - Include or exclude disabled notifications from the schedule\n"
-                "• **📌 Pin Message** - Automatically pin the schedule board message in the channel\n"
-                "• **🔄 Show Repeating** - Show or hide future repetitions of events on the schedule\n"
-                "• **🔄 Hide Daily Reset** - Exclude Daily Reset from the schedule to reduce clutter\n\n"
-                "**Current Settings:**\n"
-                f"• Max Events: {view.max_events}\n"
-                f"• Timezone: {view.timezone}\n"
-                f"• User Timezone: {'Yes' if view.use_user_timezone else 'No'}\n"
-                f"• Show Disabled: {'Yes' if view.show_disabled else 'No'}\n"
-                f"• Pin Message: {'Yes' if view.auto_pin else 'No'}\n"
-                f"• Show Repeating: {'Yes' if view.show_repeating_events else 'No'}\n"
-                f"• Hide Daily Reset: {'Yes' if view.hide_daily_reset else 'No'}\n\n"
-                "Use the buttons below to adjust settings, then click **Create Board**."
-            ),
-            color=theme.emColor1
-        )
-        await interaction.response.edit_message(embed=embed, view=view)
-
-class CreateBoardSettingsView(discord.ui.View):
-    """Step 3: Configure board settings with buttons"""
-    def __init__(self, cog, guild_id: int, board_type: str, target_channel_id: int,
-                 display_channel_id: int, creator_id: int):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.guild_id = guild_id
-        self.board_type = board_type
-        self.target_channel_id = target_channel_id
-        self.display_channel_id = display_channel_id
-        self.creator_id = creator_id
-
-        # Default settings
-        self.max_events = 15
-        self.timezone = "UTC"
-        self.show_disabled = False
-        self.auto_pin = True
-        self.show_repeating_events = True
-        self.use_user_timezone = False
-        self.hide_daily_reset = True
-
-    @discord.ui.button(label="Max Events (15)", emoji=f"{theme.chartIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def max_events_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            parent_view = self
-
-            class MaxEventsModal(discord.ui.Modal, title="Max Events to Show"):
-                def __init__(self, parent):
-                    super().__init__()
-                    self.parent = parent
-
-                    self.max_events_input = discord.ui.TextInput(
-                        label="Max Events (1-100)",
-                        placeholder="Enter a number between 1 and 100",
-                        default=str(parent.max_events),
-                        max_length=3,
-                        required=True
-                    )
-                    self.add_item(self.max_events_input)
-
-                async def on_submit(self, modal_interaction: discord.Interaction):
-                    try:
-                        value = int(self.max_events_input.value.strip())
-                        if value < 1 or value > 100:
-                            await modal_interaction.response.send_message(
-                                f"{theme.deniedIcon} Max events must be between 1 and 100!",
-                                ephemeral=True
-                            )
-                            return
-
-                        self.parent.max_events = value
-                        self.parent.max_events_button.label = f"Max Events ({value})"
-                        await self.parent.refresh_embed(modal_interaction)
-
-                    except ValueError:
-                        await modal_interaction.response.send_message(
-                            f"{theme.deniedIcon} Please enter a valid number!",
-                            ephemeral=True
-                        )
-
-            modal = MaxEventsModal(parent_view)
-            await interaction.response.send_modal(modal)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in max events button: {e}")
-            print(f"[ERROR] Error in max events button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Timezone (UTC)", emoji=f"{theme.globeIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def timezone_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            parent_view = self
-
-            class TimezoneModal(discord.ui.Modal, title="Set Timezone"):
-                def __init__(self, parent):
-                    super().__init__()
-                    self.parent = parent
-
-                    # Get display timezone or fallback to stored timezone
-                    current_tz = getattr(parent, 'timezone_display', parent.timezone)
-
-                    self.timezone_input = discord.ui.TextInput(
-                        label="Timezone (UTC±X or UTC±H:MM)",
-                        placeholder="e.g., UTC+3, UTC-5, UTC+5:30",
-                        default=current_tz,
-                        max_length=12,
-                        required=True
-                    )
-                    self.add_item(self.timezone_input)
-
-                async def on_submit(self, modal_interaction: discord.Interaction):
-                    try:
-                        tz_input = self.timezone_input.value.strip()
-
-                        # Convert UTC+X or UTC-X to appropriate timezone format (supports decimals like UTC+5.5)
-                        if tz_input.upper() == "UTC":
-                            tz_name = "UTC"
-                            display_name = "UTC"
-                        elif tz_input.upper().startswith("UTC+") or tz_input.upper().startswith("UTC-"):
-                            # Extract offset (supports both decimal like 5.5 and HH:MM like 5:30)
-                            offset_str = tz_input[3:]  # Remove "UTC"
-
-                            # Parse offset - support both formats
-                            if ':' in offset_str:
-                                # HH:MM format (e.g., "5:30", "-5:45")
-                                parts = offset_str.split(':')
-                                if len(parts) != 2:
-                                    await modal_interaction.response.send_message(
-                                        f"{theme.deniedIcon} Invalid time format! Use HH:MM (e.g., 5:30)",
-                                        ephemeral=True
-                                    )
-                                    return
-                                try:
-                                    hours = int(parts[0])
-                                    minutes = int(parts[1])
-                                    if minutes < 0 or minutes >= 60:
-                                        await modal_interaction.response.send_message(
-                                            f"{theme.deniedIcon} Minutes must be between 0 and 59!",
-                                            ephemeral=True
-                                        )
-                                        return
-                                    # Convert to decimal (preserve sign from hours)
-                                    offset = hours + (minutes / 60.0 if hours >= 0 else -minutes / 60.0)
-                                except ValueError:
-                                    await modal_interaction.response.send_message(
-                                        f"{theme.deniedIcon} Invalid time format! Use HH:MM (e.g., 5:30)",
-                                        ephemeral=True
-                                    )
-                                    return
-                            else:
-                                # Decimal format (e.g., "5.5", "-5.75")
-                                try:
-                                    offset = float(offset_str)
-                                except ValueError:
-                                    await modal_interaction.response.send_message(
-                                        f"{theme.deniedIcon} Invalid offset! Use decimal (5.5) or HH:MM (5:30) format",
-                                        ephemeral=True
-                                    )
-                                    return
-
-                            # Validate offset range
-                            if offset < -12 or offset > 14:
-                                await modal_interaction.response.send_message(
-                                    f"{theme.deniedIcon} Timezone offset must be between UTC-12 and UTC+14!",
-                                    ephemeral=True
-                                )
-                                return
-
-                            # Check if it's a whole hour or fractional
-                            if offset == int(offset):
-                                # Whole hour - use Etc/GMT zones (inverted)
-                                inverted_offset = -int(offset)
-                                if inverted_offset == 0:
-                                    tz_name = "UTC"
-                                else:
-                                    tz_name = f"Etc/GMT{inverted_offset:+d}"
-                            else:
-                                # Fractional offset (e.g., 5.5 for India, 9.5 for Australia)
-                                # Store in standard UTC+HH:MM format
-                                sign = "+" if offset >= 0 else "-"
-                                abs_offset = abs(offset)
-                                hours = int(abs_offset)
-                                minutes = int((abs_offset - hours) * 60)
-                                tz_name = f"UTC{sign}{hours:02d}:{minutes:02d}"
-
-                            display_name = tz_input.upper()
-                        else:
-                            await modal_interaction.response.send_message(
-                                f"{theme.deniedIcon} Invalid timezone format! Use UTC, UTC+3, UTC-5, UTC+5.5, etc.",
-                                ephemeral=True
-                            )
-                            return
-
-                        # Validate the timezone (for Etc/GMT zones)
-                        if tz_name.startswith("Etc/GMT"):
-                            try:
-                                _ = pytz.timezone(tz_name)
-                            except Exception:
-                                await modal_interaction.response.send_message(
-                                    f"{theme.deniedIcon} Invalid timezone!",
-                                    ephemeral=True
-                                )
-                                return
-
-                        self.parent.timezone = tz_name
-                        self.parent.timezone_display = display_name
-                        self.parent.timezone_button.label = f"Timezone ({display_name})"
-                        await self.parent.refresh_embed(modal_interaction)
-
-                    except Exception as e:
-                        await modal_interaction.response.send_message(
-                            f"{theme.deniedIcon} Invalid timezone: {str(e)}",
-                            ephemeral=True
-                        )
-
-            modal = TimezoneModal(parent_view)
-            await interaction.response.send_modal(modal)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in timezone button: {e}")
-            print(f"[ERROR] Error in timezone button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="User Timezone: No", emoji=f"{theme.globeIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def use_user_timezone_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            self.use_user_timezone = not self.use_user_timezone
-            button.label = f"User Timezone: {'Yes' if self.use_user_timezone else 'No'}"
-            button.style = discord.ButtonStyle.primary if self.use_user_timezone else discord.ButtonStyle.secondary
-            # Disable timezone button when user timezone is enabled
-            self.timezone_button.disabled = self.use_user_timezone
-            await self.refresh_embed(interaction)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in use user timezone button: {e}")
-            print(f"[ERROR] Error in use user timezone button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Show Disabled: No", emoji=f"{theme.eyesIcon}", style=discord.ButtonStyle.secondary, row=1)
-    async def show_disabled_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            self.show_disabled = not self.show_disabled
-            button.label = f"Show Disabled: {'Yes' if self.show_disabled else 'No'}"
-            button.style = discord.ButtonStyle.primary if self.show_disabled else discord.ButtonStyle.secondary
-            await self.refresh_embed(interaction)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in show disabled button: {e}")
-            print(f"[ERROR] Error in show disabled button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Pin Message: Yes", emoji=f"{theme.pinIcon}", style=discord.ButtonStyle.primary, row=0)
-    async def auto_pin_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            self.auto_pin = not self.auto_pin
-            button.label = f"Pin Message: {'Yes' if self.auto_pin else 'No'}"
-            button.style = discord.ButtonStyle.primary if self.auto_pin else discord.ButtonStyle.secondary
-            await self.refresh_embed(interaction)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in auto pin button: {e}")
-            print(f"[ERROR] Error in auto pin button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Show Repeating: Yes", emoji=f"{theme.refreshIcon}", style=discord.ButtonStyle.primary, row=1)
-    async def show_repeating_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            self.show_repeating_events = not self.show_repeating_events
-            button.label = f"Show Repeating: {'Yes' if self.show_repeating_events else 'No'}"
-            button.style = discord.ButtonStyle.primary if self.show_repeating_events else discord.ButtonStyle.secondary
-            await self.refresh_embed(interaction)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in show repeating button: {e}")
-            print(f"[ERROR] Error in show repeating button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Hide Daily Reset: Yes", emoji=f"{theme.refreshIcon}", style=discord.ButtonStyle.primary, row=1)
-    async def hide_daily_reset_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            self.hide_daily_reset = not self.hide_daily_reset
-            button.label = f"Hide Daily Reset: {'Yes' if self.hide_daily_reset else 'No'}"
-            button.style = discord.ButtonStyle.primary if self.hide_daily_reset else discord.ButtonStyle.secondary
-            await self.refresh_embed(interaction)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in hide daily reset button: {e}")
-            print(f"[ERROR] Error in hide daily reset button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Create Board", emoji=f"{theme.verifiedIcon}", style=discord.ButtonStyle.success, row=2)
-    async def create_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            # Create settings dict
-            settings = {
-                'max_events': self.max_events,
-                'timezone': self.timezone,
-                'show_disabled': self.show_disabled,
-                'auto_pin': self.auto_pin,
-                'show_repeating_events': self.show_repeating_events,
-                'use_user_timezone': self.use_user_timezone,
-                'hide_daily_reset': self.hide_daily_reset
-            }
-
-            # Defer while creating board
-            await interaction.response.defer()
-
-            # Create the board
-            board_id, error = await self.cog.create_schedule_board(
-                self.guild_id,
-                self.display_channel_id,
-                self.board_type,
-                self.target_channel_id,
-                self.creator_id,
-                settings
-            )
-
-            if error:
-                await interaction.followup.send(f"{theme.deniedIcon} Failed to create board: {error}", ephemeral=True)
-                return
-
-            # Edit the existing message
-            target_info = f"<#{self.target_channel_id}>" if self.board_type == "channel" else "all channels"
-            timezone_display = getattr(self, 'timezone_display', 'UTC')
-
-            success_embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Schedule Board Created!",
-                description=(
-                    f"**Type:** {self.board_type.capitalize()}\n"
-                    f"**Tracking:** {target_info}\n"
-                    f"**Posted in:** <#{self.display_channel_id}>\n"
-                    f"**Board ID:** {board_id}\n\n"
-                    f"**Settings:**\n"
-                    f"• Max Events: {self.max_events}\n"
-                    f"• Timezone: {timezone_display}\n"
-                    f"• Show Disabled: {'Yes' if self.show_disabled else 'No'}\n"
-                    f"• Pin Message: {'Yes' if self.auto_pin else 'No'}"
-                ),
-                color=theme.emColor3
-            )
-
-            # Create a view with back button
-            success_view = BoardCreatedSuccessView(self.cog, self.guild_id)
-            await interaction.edit_original_response(embed=success_embed, view=success_view)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error creating board: {e}")
-            print(f"[ERROR] Error creating board: {e}")
-            traceback.print_exc()
-            await interaction.followup.send(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    @discord.ui.button(label="Cancel", emoji=f"{theme.deniedIcon}", style=discord.ButtonStyle.danger, row=2)
-    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await self.cog.show_main_menu(interaction)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in cancel button: {e}")
-            print(f"[ERROR] Error in cancel button: {e}")
-            traceback.print_exc()
-
-    async def refresh_embed(self, interaction: discord.Interaction):
-        """Refresh the embed to show updated settings"""
-        try:
-            target_info = f"<#{self.target_channel_id}>" if self.board_type == "channel" else "all channels"
-            timezone_display = getattr(self, 'timezone_display', 'UTC')
-
-            embed = discord.Embed(
-                title=f"{theme.calendarIcon} Create Schedule Board - Step 3",
-                description=(
-                    f"**Board Type:** {self.board_type.capitalize()}\n"
-                    f"**Tracking:** {target_info}\n"
-                    f"**Posted in:** <#{self.display_channel_id}>\n\n"
-                    "**Button Functions:**\n"
-                    "• **🔢 Max Events** - Set maximum number of events displayed on the schedule\n"
-                    f"• **{theme.globeIcon} Timezone** - Select timezone for displaying event times\n"
-                    "• **🌐 User Timezone** - Show times in each user's local timezone\n"
-                    "• **👁️ Show Disabled** - Include or exclude disabled notifications from the schedule\n"
-                    "• **📌 Pin Message** - Automatically pin the schedule board message in the channel\n"
-                    "• **🔄 Show Repeating** - Show or hide future repetitions of events on the schedule\n"
-                    "• **🔄 Hide Daily Reset** - Exclude Daily Reset from the schedule to reduce clutter\n\n"
-                    "**Current Settings:**\n"
-                    f"• Max Events: {self.max_events}\n"
-                    f"• Timezone: {timezone_display}\n"
-                    f"• User Timezone: {'Yes' if self.use_user_timezone else 'No'}\n"
-                    f"• Show Disabled: {'Yes' if self.show_disabled else 'No'}\n"
-                    f"• Pin Message: {'Yes' if self.auto_pin else 'No'}\n"
-                    f"• Show Repeating: {'Yes' if self.show_repeating_events else 'No'}\n"
-                    f"• Hide Daily Reset: {'Yes' if self.hide_daily_reset else 'No'}\n\n"
-                    "Use the buttons below to adjust settings, then click **Create Board**."
-                ),
-                color=theme.emColor1
-            )
-            await interaction.response.edit_message(embed=embed, view=self)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error refreshing embed: {e}")
-            print(f"[ERROR] Error refreshing embed: {e}")
-            traceback.print_exc()
-
-class BoardCreatedSuccessView(discord.ui.View):
-    """View shown after successfully creating a board"""
-    def __init__(self, cog, guild_id: int):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.guild_id = guild_id
-
-    @discord.ui.button(label="Back to Menu", emoji=f"{theme.homeIcon}", style=discord.ButtonStyle.primary, row=0)
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await self.cog.show_main_menu(interaction)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error returning to menu: {e}")
-            print(f"[ERROR] Error returning to menu: {e}")
-            traceback.print_exc()
-
-class BoardSelectionView(discord.ui.View):
-    """View to select which board to manage"""
-    def __init__(self, cog, guild_id: int, boards: list, guild: discord.Guild = None):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.guild_id = guild_id
-        self.boards = boards
-        self.guild = guild
-
-        # Create select menu with boards
-        if boards:
-            options = []
-            for board in boards[:25]:  # Discord limit
-                board_id, board_type, target_channel_id, display_channel_id = board
-
-                # Get channel names instead of IDs
-                if guild:
-                    if board_type == "channel" and target_channel_id:
-                        target_channel = guild.get_channel(target_channel_id)
-                        target_name = f"#{target_channel.name}" if target_channel else f"#unknown-{target_channel_id}"
-                    else:
-                        target_name = "All Channels"
-
-                    display_channel = guild.get_channel(display_channel_id)
-                    display_name = f"#{display_channel.name}" if display_channel else f"#unknown-{display_channel_id}"
-                else:
-                    # Fallback if guild not provided
-                    target_name = f"#{target_channel_id}" if board_type == "channel" else "All Channels"
-                    display_name = f"#{display_channel_id}"
-
-                # Create label with channel name
-                label = f"{board_type.capitalize()} Board"
-                if board_type == "channel":
-                    label += f" ({target_name})"
-
-                description = f"Posted in {display_name} | ID: {board_id}"
-
-                options.append(
-                    discord.SelectOption(
-                        label=label[:100],  # Discord limit
-                        value=str(board_id),
-                        description=description[:100],
-                        emoji=f"{theme.listIcon}"
-                    )
-                )
-
-            select = discord.ui.Select(
-                placeholder="Select a board to manage...",
-                min_values=1,
-                max_values=1,
-                options=options,
-                row=0
-            )
-            select.callback = self.board_select_callback
-            self.add_item(select)
-
-        # Back button
-        back_btn = discord.ui.Button(label="Back", emoji=f"{theme.prevIcon}", style=discord.ButtonStyle.secondary, row=1)
-        back_btn.callback = self.back_callback
-        self.add_item(back_btn)
-
-    async def board_select_callback(self, interaction: discord.Interaction):
-        try:
-            board_id = int(interaction.data["values"][0])
-
-            # Show board management view
-            view = BoardManagementView(self.cog, self.guild_id, board_id)
-            embed = await view.create_embed()
-            await interaction.response.edit_message(embed=embed, view=view)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in board select: {e}")
-            print(f"[ERROR] Error in board select: {e}")
-            traceback.print_exc()
-            await interaction.followup.send(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    async def back_callback(self, interaction: discord.Interaction):
-        await self.cog.show_main_menu(interaction)
-
-class BoardManagementView(discord.ui.View):
-    """View to manage a specific board (edit/delete/move/preview)"""
-    def __init__(self, cog, guild_id: int, board_id: int):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.guild_id = guild_id
-        self.board_id = board_id
-
-        # Check if this is a per-channel board
-        cog.cursor.execute("SELECT board_type FROM notification_schedule_boards WHERE id = ?", (board_id,))
-        result = cog.cursor.fetchone()
-        self.board_type = result[0] if result else None
-
-        # Hide "Change Tracking" button for server-wide boards
-        if self.board_type != "channel":
-            for item in self.children:
-                if hasattr(item, 'label') and item.label == "Change Tracking":
-                    self.remove_item(item)
-                    break
-
-    async def create_embed(self) -> discord.Embed:
-        """Creates embed showing board info"""
-        try:
-            self.cog.cursor.execute("""
-                SELECT board_type, target_channel_id, channel_id, max_events,
-                       show_disabled, auto_pin, timezone, created_at, show_repeating_events
-                FROM notification_schedule_boards
-                WHERE id = ?
-            """, (self.board_id,))
-            result = self.cog.cursor.fetchone()
-
-            if not result:
-                return discord.Embed(
-                    title=f"{theme.deniedIcon} Error",
-                    description="Board not found!",
-                    color=theme.emColor2
-                )
-
-            (board_type, target_channel_id, display_channel_id, max_events,
-             show_disabled, auto_pin, timezone, created_at, show_repeating_events) = result
-
-            target_info = f"<#{target_channel_id}>" if board_type == "channel" else "All channels"
-
-            embed = discord.Embed(
-                title=f"{theme.listIcon} Managing Board #{self.board_id}",
-                description=(
-                    f"**Type:** {board_type.capitalize()}\n"
-                    f"**Tracking:** {target_info}\n"
-                    f"**Posted in:** <#{display_channel_id}>\n\n"
-                    f"**Settings:**\n"
-                    f"• Max Events: {max_events}\n"
-                    f"• Timezone: {self.cog._format_timezone_display(timezone)}\n"
-                    f"• Show Disabled: {'Yes' if show_disabled else 'No'}\n"
-                    f"• Pin Message: {'Yes' if auto_pin else 'No'}\n"
-                    f"• Show Repeating: {'Yes' if show_repeating_events else 'No'}\n\n"
-                    f"Created: {created_at}"
-                ),
-                color=theme.emColor1
-            )
-
-            return embed
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error creating board management embed: {e}")
-            print(f"[ERROR] Error creating board management embed: {e}")
-            traceback.print_exc()
-            return discord.Embed(
-                title=f"{theme.deniedIcon} Error",
-                description="Failed to load board info",
-                color=theme.emColor2
-            )
-
-    @discord.ui.button(label="Edit Settings", emoji=f"{theme.editListIcon}", style=discord.ButtonStyle.primary, row=0)
-    async def edit_settings_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            view = EditBoardSettingsView(self.cog, self.board_id, self.guild_id)
-            embed = await view._create_settings_embed()
-            await interaction.response.edit_message(embed=embed, view=view)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in edit settings: {e}")
-            print(f"[ERROR] Error in edit settings: {e}")
-            traceback.print_exc()
-
-    async def change_target_channel_callback(self, interaction: discord.Interaction):
-        """Callback for changing which channel to monitor (per-channel boards only)"""
-        try:
-            channel_select = discord.ui.ChannelSelect(
-                placeholder="Select channel to monitor events from",
-                channel_types=[discord.ChannelType.text, discord.ChannelType.news],
-                min_values=1,
-                max_values=1
-            )
-
-            async def channel_callback(select_interaction: discord.Interaction):
-                await select_interaction.response.defer()
-                new_target_channel_id = int(select_interaction.data["values"][0])
-
-                # Update target channel in database
-                self.cog.cursor.execute("""
-                    UPDATE notification_schedule_boards
-                    SET target_channel_id = ?
-                    WHERE id = ?
-                """, (new_target_channel_id, self.board_id))
-                self.cog.conn.commit()
-
-                # Update the board
-                await self.cog.update_schedule_board(self.board_id)
-
-                # Refresh the view
-                embed = await self.create_embed()
-                await select_interaction.edit_original_response(embed=embed, view=self)
-
-            channel_select.callback = channel_callback
-
-            view = discord.ui.View(timeout=confirm_timeout())
-            view.add_item(channel_select)
-
-            await interaction.response.edit_message(
-                embed=discord.Embed(
-                    title=f"{theme.refreshIcon} Change Tracking Channel",
-                    description="Select which channel's events this board should display:",
-                    color=theme.emColor1
-                ),
-                view=view
-            )
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in change tracking channel: {e}")
-            print(f"[ERROR] Error in change tracking channel: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Move Board", emoji=f"{theme.exportIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def move_board_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            channel_select = discord.ui.ChannelSelect(
-                placeholder="Select new channel to post the board",
-                channel_types=[discord.ChannelType.text, discord.ChannelType.news],
-                min_values=1,
-                max_values=1
-            )
-
-            async def channel_callback(select_interaction: discord.Interaction):
-                await select_interaction.response.defer()
-                new_channel_id = int(select_interaction.data["values"][0])
-
-                success, error = await self.cog.move_schedule_board(self.board_id, new_channel_id)
-
-                if error:
-                    await select_interaction.followup.send(f"{theme.deniedIcon} Failed to move: {error}", ephemeral=True)
-                    return
-
-                # Refresh the board management view (no confirmation message)
-                embed = await self.create_embed()
-                await select_interaction.edit_original_response(embed=embed, view=self)
-
-            channel_select.callback = channel_callback
-
-            view = discord.ui.View(timeout=confirm_timeout())
-            view.add_item(channel_select)
-
-            await interaction.response.edit_message(
-                embed=discord.Embed(
-                    title=f"{theme.exportIcon} Move Board",
-                    description="Select where to post this schedule board:",
-                    color=theme.emColor1
-                ),
-                view=view
-            )
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in move board: {e}")
-            print(f"[ERROR] Error in move board: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Change Tracking", emoji=f"{theme.refreshIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def change_tracking_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Change which channel to monitor (only for per-channel boards)"""
-        # This button is only visible for per-channel boards, hiding is done in __init__
-        await self.change_target_channel_callback(interaction)
-
-    @discord.ui.button(label="Preview", emoji=f"{theme.eyesIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def preview_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.defer(ephemeral=True)
-            embed = await self.cog.generate_schedule_embed(self.board_id, page=0)
-            await interaction.followup.send(embed=embed, ephemeral=True)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in preview: {e}")
-            print(f"[ERROR] Error in preview: {e}")
-            traceback.print_exc()
-            await interaction.followup.send(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    @discord.ui.button(label="Delete Board", emoji=f"{theme.trashIcon}", style=discord.ButtonStyle.danger, row=1)
-    async def delete_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            view = ConfirmDeleteView(self.cog, self.guild_id, self.board_id)
-            embed = discord.Embed(
-                title=f"{theme.warnIcon} Confirm Deletion",
-                description=f"Are you sure you want to delete board #{self.board_id}?\n\nThis will remove the board message and cannot be undone.",
-                color=theme.emColor2
-            )
-            await interaction.response.edit_message(embed=embed, view=view)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in delete button: {e}")
-            print(f"[ERROR] Error in delete button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Back", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary, row=1)
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.cog.show_main_menu(interaction)
-
-class EditBoardSettingsView(discord.ui.View):
-    """Interactive view to edit board settings with buttons"""
-    def __init__(self, cog, board_id: int, guild_id: int):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.board_id = board_id
-        self.guild_id = guild_id
-
-        # Load current settings
-        self._load_settings()
-        self._update_button_labels()
-        self._update_button_styles()
-
-    def _load_settings(self):
-        """Load current settings from database"""
-        self.cog.cursor.execute("""
-            SELECT max_events, timezone, show_disabled, auto_pin, show_repeating_events, use_user_timezone, hide_daily_reset
-            FROM notification_schedule_boards
-            WHERE id = ?
-        """, (self.board_id,))
-        result = self.cog.cursor.fetchone()
-
-        if result:
-            self.max_events, self.timezone, self.show_disabled, self.auto_pin, self.show_repeating_events, self.use_user_timezone, self.hide_daily_reset = result
-            # Handle NULL values
-            self.use_user_timezone = self.use_user_timezone if self.use_user_timezone is not None else 0
-            self.hide_daily_reset = self.hide_daily_reset if self.hide_daily_reset is not None else 1
-        else:
-            # Defaults if not found
-            self.max_events = 15
-            self.timezone = "UTC"
-            self.show_disabled = 0
-            self.auto_pin = 1
-            self.show_repeating_events = 1
-            self.use_user_timezone = 0
-            self.hide_daily_reset = 1
-
-    def _update_button_labels(self):
-        """Update button labels to show current values"""
-        # Update max events button
-        self.max_events_button.label = f"Max Events ({self.max_events})"
-
-        # Update timezone button
-        tz_display = self.cog._format_timezone_display(self.timezone)
-        self.timezone_button.label = f"Timezone ({tz_display})"
-
-    def _update_button_styles(self):
-        """Update toggle button styles based on current settings"""
-        # Update show_disabled button
-        self.show_disabled_button.label = f"Show Disabled: {'Yes' if self.show_disabled else 'No'}"
-        self.show_disabled_button.style = discord.ButtonStyle.primary if self.show_disabled else discord.ButtonStyle.secondary
-
-        # Update auto_pin button
-        self.auto_pin_button.label = f"Pin Message: {'Yes' if self.auto_pin else 'No'}"
-        self.auto_pin_button.style = discord.ButtonStyle.primary if self.auto_pin else discord.ButtonStyle.secondary
-
-        # Update show_repeating_events button
-        self.show_repeating_button.label = f"Show Repeating: {'Yes' if self.show_repeating_events else 'No'}"
-        self.show_repeating_button.style = discord.ButtonStyle.primary if self.show_repeating_events else discord.ButtonStyle.secondary
-
-        # Update use_user_timezone button
-        self.use_user_timezone_button.label = f"User Timezone: {'Yes' if self.use_user_timezone else 'No'}"
-        self.use_user_timezone_button.style = discord.ButtonStyle.primary if self.use_user_timezone else discord.ButtonStyle.secondary
-
-        # Update hide_daily_reset button
-        self.hide_daily_reset_button.label = f"Hide Daily Reset: {'Yes' if self.hide_daily_reset else 'No'}"
-        self.hide_daily_reset_button.style = discord.ButtonStyle.primary if self.hide_daily_reset else discord.ButtonStyle.secondary
-
-        # Update button visibility based on use_user_timezone
-        self.timezone_button.disabled = bool(self.use_user_timezone)
-
-    async def _create_settings_embed(self) -> discord.Embed:
-        """Create embed showing current settings"""
-        tz_display = self.cog._format_timezone_display(self.timezone)
-
-        # Build timezone description based on use_user_timezone
-        if self.use_user_timezone:
-            tz_line = f"{theme.globeIcon} **Timezone:** {tz_display} (not used for display)\n└ Event calculations use this timezone"
-        else:
-            tz_line = f"{theme.globeIcon} **Timezone:** {tz_display}\n└ Times displayed in this timezone"
-
-        embed = discord.Embed(
-            title=f"{theme.settingsIcon} Edit Board Settings - Board #{self.board_id}",
-            description=(
-                f"{theme.levelIcon} **Max Events:** {{max}}\n"
-                "└ Maximum number of events to display per page\n\n"
-                "{tz_line}\n\n"
-                f"{theme.globeIcon} **User Timezone:** {{user_tz}}\n"
-                "└ Show times in each user's local timezone\n\n"
-                f"{theme.eyesIcon} **Show Disabled:** {{disabled}}\n"
-                "└ Include disabled events in schedule\n\n"
-                f"{theme.pinIcon} **Pin Message:** {{pin}}\n"
-                "└ Keep this message pinned in channel\n\n"
-                f"{theme.retryIcon} **Show Repeating:** {{repeat}}\n"
-                "└ Display future occurrences of repeating events\n\n"
-                f"{theme.retryIcon} **Hide Daily Reset:** {{hide_reset}}\n"
-                "└ Exclude Daily Reset from the schedule to reduce clutter\n\n"
-                "Click the buttons below to adjust settings."
-            ).format(
-                max=self.max_events,
-                tz_line=tz_line,
-                user_tz='Yes' if self.use_user_timezone else 'No',
-                disabled='Yes' if self.show_disabled else 'No',
-                pin='Yes' if self.auto_pin else 'No',
-                repeat='Yes' if self.show_repeating_events else 'No',
-                hide_reset='Yes' if self.hide_daily_reset else 'No'
-            ),
-            color=theme.emColor1
-        )
-        return embed
-
-    @discord.ui.button(label="Max Events (15)", emoji=f"{theme.chartIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def max_events_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Edit max events through modal"""
-        try:
-            parent_view = self
-
-            class MaxEventsModal(discord.ui.Modal, title="Edit Max Events"):
-                def __init__(self):
-                    super().__init__()
-                    self.max_events_input = discord.ui.TextInput(
-                        label="Max Events to Show (1-100)",
-                        default=str(parent_view.max_events),
-                        max_length=3,
-                        required=True
-                    )
-                    self.add_item(self.max_events_input)
-
-                async def on_submit(self, modal_interaction: discord.Interaction):
-                    try:
-                        max_events = int(self.max_events_input.value.strip())
-                        if max_events < 1 or max_events > 100:
-                            raise ValueError()
-
-                        # Update database
-                        parent_view.cog.cursor.execute("""
-                            UPDATE notification_schedule_boards
-                            SET max_events = ?
-                            WHERE id = ?
-                        """, (max_events, parent_view.board_id))
-                        parent_view.cog.conn.commit()
-
-                        # Update view state
-                        parent_view.max_events = max_events
-                        parent_view.max_events_button.label = f"Max Events ({max_events})"
-
-                        # Refresh embed
-                        embed = await parent_view._create_settings_embed()
-                        await modal_interaction.response.edit_message(embed=embed, view=parent_view)
-
-                        # Update the board
-                        await parent_view.cog.update_schedule_board(parent_view.board_id)
-
-                    except ValueError:
-                        await modal_interaction.response.send_message(
-                            f"{theme.deniedIcon} Max events must be a number between 1 and 100!",
-                            ephemeral=True
-                        )
-
-            await interaction.response.send_modal(MaxEventsModal())
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in max events button: {e}")
-            print(f"[ERROR] Error in max events button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Timezone (UTC)", emoji=f"{theme.globeIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def timezone_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Edit timezone through modal"""
-        try:
-            parent_view = self
-
-            class TimezoneModal(discord.ui.Modal, title="Edit Timezone"):
-                def __init__(self):
-                    super().__init__()
-                    self.timezone_input = discord.ui.TextInput(
-                        label="Timezone (UTC±X or UTC±H:MM)",
-                        placeholder="e.g., UTC+3, UTC-5, UTC+5:30",
-                        default=parent_view.cog._format_timezone_display(parent_view.timezone),
-                        max_length=12,
-                        required=True
-                    )
-                    self.add_item(self.timezone_input)
-
-                async def on_submit(self, modal_interaction: discord.Interaction):
-                    try:
-                        tz_input = self.timezone_input.value.strip()
-
-                        tz_name = utc_offset_zone_name(tz_input)
-
-                        # Update database
-                        parent_view.cog.cursor.execute("""
-                            UPDATE notification_schedule_boards
-                            SET timezone = ?
-                            WHERE id = ?
-                        """, (tz_name, parent_view.board_id))
-                        parent_view.cog.conn.commit()
-
-                        # Update view state
-                        parent_view.timezone = tz_name
-                        tz_display = parent_view.cog._format_timezone_display(tz_name)
-                        parent_view.timezone_button.label = f"Timezone ({tz_display})"
-
-                        # Refresh embed
-                        embed = await parent_view._create_settings_embed()
-                        await modal_interaction.response.edit_message(embed=embed, view=parent_view)
-
-                        # Update the board
-                        await parent_view.cog.update_schedule_board(parent_view.board_id)
-
-                    except Exception as e:
-                        await modal_interaction.response.send_message(
-                            f"{theme.deniedIcon} Invalid timezone format! Use UTC±X format (e.g., UTC+3, UTC-5).",
-                            ephemeral=True
-                        )
-
-            await interaction.response.send_modal(TimezoneModal())
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in timezone button: {e}")
-            print(f"[ERROR] Error in timezone button: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="User Timezone: No", emoji=f"{theme.globeIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def use_user_timezone_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Toggle user timezone setting"""
-        try:
-            # Toggle value
-            self.use_user_timezone = 0 if self.use_user_timezone else 1
-
-            # Update database
-            self.cog.cursor.execute("""
-                UPDATE notification_schedule_boards
-                SET use_user_timezone = ?
-                WHERE id = ?
-            """, (self.use_user_timezone, self.board_id))
-            self.cog.conn.commit()
-
-            # Update button styles (this will also update timezone button visibility)
-            self._update_button_styles()
-
-            # Refresh embed
-            embed = await self._create_settings_embed()
-            await interaction.response.edit_message(embed=embed, view=self)
-
-            # Update the board
-            await self.cog.update_schedule_board(self.board_id)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error toggling user timezone: {e}")
-            print(f"[ERROR] Error toggling user timezone: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Show Disabled: No", emoji=f"{theme.eyesIcon}", style=discord.ButtonStyle.secondary, row=1)
-    async def show_disabled_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Toggle show disabled events"""
-        try:
-            # Toggle value
-            self.show_disabled = 0 if self.show_disabled else 1
-
-            # Update database
-            self.cog.cursor.execute("""
-                UPDATE notification_schedule_boards
-                SET show_disabled = ?
-                WHERE id = ?
-            """, (self.show_disabled, self.board_id))
-            self.cog.conn.commit()
-
-            # Update button style
-            self._update_button_styles()
-
-            # Refresh embed
-            embed = await self._create_settings_embed()
-            await interaction.response.edit_message(embed=embed, view=self)
-
-            # Update the board
-            await self.cog.update_schedule_board(self.board_id)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error toggling show disabled: {e}")
-            print(f"[ERROR] Error toggling show disabled: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Pin Message: Yes", emoji=f"{theme.pinIcon}", style=discord.ButtonStyle.primary, row=1)
-    async def auto_pin_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Toggle pin message"""
-        try:
-            # Toggle value
-            self.auto_pin = 0 if self.auto_pin else 1
-
-            # Update database
-            self.cog.cursor.execute("""
-                UPDATE notification_schedule_boards
-                SET auto_pin = ?
-                WHERE id = ?
-            """, (self.auto_pin, self.board_id))
-            self.cog.conn.commit()
-
-            # Get the board's message to pin/unpin it
-            self.cog.cursor.execute("""
-                SELECT channel_id, message_id FROM notification_schedule_boards
-                WHERE id = ?
-            """, (self.board_id,))
-            result = self.cog.cursor.fetchone()
-
-            if result:
-                channel_id, message_id = result
-                channel = self.cog.bot.get_channel(channel_id)
-
-                if channel:
-                    try:
-                        message = await channel.fetch_message(message_id)
-
-                        if self.auto_pin:
-                            # Pin the message
-                            if not message.pinned:
-                                await message.pin()
-                        else:
-                            # Unpin the message
-                            if message.pinned:
-                                await message.unpin()
-                    except discord.Forbidden:
-                        # Bot lacks pin/unpin permissions
-                        pass
-                    except discord.NotFound:
-                        # Message not found
-                        pass
-                    except Exception as e:
-                        self.cog.logger.error(f"[ERROR] Error pinning/unpinning message: {e}")
-                        print(f"[ERROR] Error pinning/unpinning message: {e}")
-
-            # Update button style
-            self._update_button_styles()
-
-            # Refresh embed
-            embed = await self._create_settings_embed()
-            await interaction.response.edit_message(embed=embed, view=self)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error toggling pin message: {e}")
-            print(f"[ERROR] Error toggling pin message: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Show Repeating: Yes", emoji=f"{theme.refreshIcon}", style=discord.ButtonStyle.primary, row=1)
-    async def show_repeating_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Toggle show repeating events"""
-        try:
-            # Toggle value
-            self.show_repeating_events = 0 if self.show_repeating_events else 1
-
-            # Update database
-            self.cog.cursor.execute("""
-                UPDATE notification_schedule_boards
-                SET show_repeating_events = ?
-                WHERE id = ?
-            """, (self.show_repeating_events, self.board_id))
-            self.cog.conn.commit()
-
-            # Update button style
-            self._update_button_styles()
-
-            # Refresh embed
-            embed = await self._create_settings_embed()
-            await interaction.response.edit_message(embed=embed, view=self)
-
-            # Update the board
-            await self.cog.update_schedule_board(self.board_id)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error toggling show repeating: {e}")
-            print(f"[ERROR] Error toggling show repeating: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Hide Daily Reset: Yes", emoji=f"{theme.refreshIcon}", style=discord.ButtonStyle.primary, row=2)
-    async def hide_daily_reset_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Toggle hide daily reset events"""
-        try:
-            # Toggle value
-            self.hide_daily_reset = 0 if self.hide_daily_reset else 1
-
-            # Update database
-            self.cog.cursor.execute("""
-                UPDATE notification_schedule_boards
-                SET hide_daily_reset = ?
-                WHERE id = ?
-            """, (self.hide_daily_reset, self.board_id))
-            self.cog.conn.commit()
-
-            # Update button style
-            self._update_button_styles()
-
-            # Refresh embed
-            embed = await self._create_settings_embed()
-            await interaction.response.edit_message(embed=embed, view=self)
-
-            # Update the board
-            await self.cog.update_schedule_board(self.board_id)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error toggling hide daily reset: {e}")
-            print(f"[ERROR] Error toggling hide daily reset: {e}")
-            traceback.print_exc()
-
-    @discord.ui.button(label="Done", emoji=f"{theme.verifiedIcon}", style=discord.ButtonStyle.success, row=2)
-    async def done_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Return to board management view"""
-        try:
-            view = BoardManagementView(self.cog, self.guild_id, self.board_id)
-            embed = await view.create_embed()
-            await interaction.response.edit_message(embed=embed, view=view)
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error in done button: {e}")
-            print(f"[ERROR] Error in done button: {e}")
-            traceback.print_exc()
-
-class ConfirmDeleteView(discord.ui.View):
-    """Confirmation view for deleting a board"""
-    def __init__(self, cog, guild_id: int, board_id: int):
-        super().__init__(timeout=confirm_timeout())
-        self.cog = cog
-        self.guild_id = guild_id
-        self.board_id = board_id
-
-    @discord.ui.button(label="Yes, Delete", emoji=f"{theme.verifiedIcon}", style=discord.ButtonStyle.danger, row=0)
-    async def confirm_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.defer(ephemeral=True)
-
-            success, error = await self.cog.delete_schedule_board(self.board_id)
-
-            if error:
-                await interaction.followup.send(f"{theme.deniedIcon} Failed to delete: {error}", ephemeral=True)
-            else:
-                await interaction.followup.send(f"{theme.verifiedIcon} Board deleted successfully!", ephemeral=True)
-                # Return to main menu
-                await self.cog.show_main_menu(interaction)
-
-        except Exception as e:
-            self.cog.logger.error(f"[ERROR] Error confirming delete: {e}")
-            print(f"[ERROR] Error confirming delete: {e}")
-            traceback.print_exc()
-            await interaction.followup.send(f"{theme.deniedIcon} An error occurred!", ephemeral=True)
-
-    @discord.ui.button(label="Cancel", emoji=f"{theme.deniedIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Return to board management
-        view = BoardManagementView(self.cog, self.guild_id, self.board_id)
-        embed = await view.create_embed()
-        await interaction.response.edit_message(embed=embed, view=view)
 
 async def setup(bot):
     await bot.add_cog(NotificationSchedule(bot))

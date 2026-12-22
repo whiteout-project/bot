@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 import cogs.alliance_member_operations as amo
+import cogs.alliance_members as am
 from cogs.permission_handler import PermissionManager
 
 
@@ -52,20 +53,6 @@ _SIGNUP = """CREATE TABLE minister_players (
     updated_at TEXT,
     added_by_leader TEXT
 )"""
-
-_BULLETS = (
-    "• Header row with an **`ID`** (or `FID`) column, or the bot's export file as-is.",
-    "• Add **`Name`**, **`FC Level`**, **`State`**, **`Power`**, **`Combat Power`** or **`Discord User ID`** "
-    "columns to set them. Members already in the alliance get updated, new ones "
-    "are added already named.",
-    "• Give several players the same **`Discord User ID`** to link them all to that person.",
-    "• Levels take either form: `82` or `FC 10 - 2`. Power takes `134512345` or `134.5M`.",
-    "• A plain list of IDs (one per line or comma-separated) works too.",
-)
-_CLOSING = (
-    "Export this alliance, fill in the names in a spreadsheet, "
-    "then import the file back to apply them all at once."
-)
 
 
 def _reset_admin_cache():
@@ -103,14 +90,6 @@ def _signup(fid):
 
 def _discord_error(fid, cell) -> str:
     return f"`{fid}` - `{cell}` isn't a Discord user ID (try `123456789012345678`)"
-
-
-class _Listed:
-    def __init__(self):
-        self.kwargs = None
-
-    async def edit(self, **kwargs):
-        self.kwargs = kwargs
 
 
 class _Queue:
@@ -200,17 +179,11 @@ def members(tmp_path, monkeypatch):
     cog.c_alliance = cog.conn_alliance.cursor()
     cog.conn_users = connect("db/users.sqlite", timeout=30.0, check_same_thread=False)
     cog.c_users = cog.conn_users.cursor()
-    cog.level_mapping = {}
     cog.log_directory = "log"
     cog.log_file = os.path.join("log", "alliance_memberlog.txt")
     cog.queue = queue
 
-    rows = keeper.execute(
-        "SELECT fid, nickname, furnace_lv, kid FROM users ORDER BY fid"
-    ).fetchall()
-    view = amo.ManageMembersView(rows, 5, "North", cog, 7)
-    view.message = _Listed()
-    yield view, keeper
+    yield cog, keeper
 
     _reset_admin_cache()
     cog.conn_users.close()
@@ -218,92 +191,22 @@ def members(tmp_path, monkeypatch):
     keeper.close()
 
 
-def _interaction():
-    state = {"edits": [], "followups": [], "messages": []}
-
-    async def send_message(*args, **kwargs):
-        state["messages"].append((args, kwargs))
-
-    async def edit_original_response(**kwargs):
-        state["edits"].append(kwargs)
-
-    async def followup_send(*args, **kwargs):
-        state["followups"].append((args, kwargs))
-
-    async def original_response():
-        async def edit(**kwargs):
-            state["edits"].append(kwargs)
-        return SimpleNamespace(edit=edit)
+def _import(cog, text) -> str:
+    """Imports the file as the admin and returns what the bot answers."""
+    async def reply(*args, **kwargs):
+        return SimpleNamespace(edit=reply)
 
     interaction = SimpleNamespace(
-        response=SimpleNamespace(send_message=send_message, is_done=lambda: True),
-        edit_original_response=edit_original_response,
-        followup=SimpleNamespace(send=followup_send),
-        original_response=original_response,
-        user=SimpleNamespace(id=7, name="admin"),
-        guild=SimpleNamespace(id=10),
-        guild_id=10,
-        channel_id=42,
-    )
-    return interaction, state
+        response=SimpleNamespace(send_message=reply, is_done=lambda: True), followup=SimpleNamespace(send=reply),
+        original_response=reply, user=SimpleNamespace(id=7, name="admin"), guild_id=10, channel_id=42)
+    return asyncio.run(amo.import_member_file(cog, interaction, 5, text))[0]
 
 
-def _result(state):
-    parts = []
-    for kwargs in state["edits"]:
-        embed = kwargs.get("embed")
-        if embed is not None:
-            parts.append(f"{embed.title}\n{embed.description}")
-    for args, kwargs in state["followups"]:
-        embed = kwargs.get("embed")
-        if embed is not None:
-            parts.append(f"{embed.title}\n{embed.description}")
-    return "\n".join(parts)
-
-
-def _instructions(state) -> str:
-    for args, kwargs in state["messages"]:
-        embed = kwargs.get("embed")
-        if embed is not None and "Import Members from CSV" in (embed.title or ""):
-            return embed.description or ""
-    return ""
-
-
-async def _upload(view, text, filename="members.csv"):
-    interaction, state = _interaction()
-
-    class _Attachment:
-        def __init__(self):
-            self.filename = filename
-
-        async def read(self):
-            return text.encode()
-
-    async def delete():
-        return None
-
-    message = SimpleNamespace(
-        author=SimpleNamespace(id=view.author_id),
-        channel=SimpleNamespace(id=42),
-        attachments=[_Attachment()],
-        delete=delete,
-    )
-
-    async def wait_for(event, check, timeout):
-        assert check(message)
-        return message
-
-    view.cog.bot.wait_for = wait_for
-    button = next(c for c in view.children if getattr(c, "label", None) == "Import")
-    await button.callback(interaction)
-    return state
-
-
-def _finish_add(view):
-    assert view.cog.queue.calls, "the new player was not queued"
-    asyncio.run(view.cog.handle_member_add_process({
+def _finish_add(cog):
+    assert cog.queue.calls, "the new player was not queued"
+    asyncio.run(cog.handle_member_add_process({
         "id": 7,
-        "details": view.cog.queue.calls[0]["details"],
+        "details": cog.queue.calls[0]["details"],
     }))
 
 
@@ -326,16 +229,13 @@ def test_discord_column_headers_match_in_any_capitalization(header):
 
 @pytest.mark.parametrize("header", ["Discord User ID", "Discord ID", "discord_id"])
 def test_two_rows_with_the_same_discord_user_id_link_both_players(members, header):
-    view, keeper = members
-    state = asyncio.run(_upload(
-        view,
-        f"ID,Name,FC Level,{header}\n1,Ann Linked,82,{SNOW_B}\n9,New Gov,30,{SNOW_B}\n",
-    ))
-    text = _result(state)
-    assert "**Members updated:** `1`" in text
+    cog, keeper = members
+    text = _import(cog,
+        f"ID,Name,FC Level,{header}\n1,Ann Linked,82,{SNOW_B}\n9,New Gov,30,{SNOW_B}\n")
+    assert "Members updated: 1" in text
     assert "Discord links set" not in text
     assert "Discord links skipped" not in text
-    _finish_add(view)
+    _finish_add(cog)
 
     ann = _link(keeper, 1)
     added = _link(keeper, 9)
@@ -348,97 +248,50 @@ def test_two_rows_with_the_same_discord_user_id_link_both_players(members, heade
 
 
 def test_export_includes_the_discord_user_id_column(members):
-    view, keeper = members
+    _, keeper = members
     _add_member(keeper, 2, "Bea")
-
-    async def _export():
-        column_view = amo.ExportColumnSelectView(5, "North", view.cog)
-        assert column_view.selected_columns["discord_id"] is True
-        captured = {}
-
-        class _Response:
-            async def edit_message(self, **kwargs):
-                captured["next"] = kwargs
-
-        await column_view.next_button(SimpleNamespace(response=_Response()))
-        columns = captured["next"]["view"].selected_columns
-        assert ("discord_id", "Discord User ID") in columns
-
-        sent = {}
-
-        class _ExportResponse:
-            def is_done(self):
-                return True
-
-            async def edit_message(self, **kwargs):
-                sent["processing"] = kwargs
-
-        async def edit_original(**kwargs):
-            sent["final"] = kwargs
-
-        async def user_send(**kwargs):
-            sent["dm"] = kwargs
-
-        interaction = SimpleNamespace(
-            response=_ExportResponse(),
-            edit_original_response=edit_original,
-            user=SimpleNamespace(send=user_send, id=7),
-        )
-        await view.cog.process_member_export(interaction, 5, "North", columns, "csv")
-        return sent
-
-    sent = asyncio.run(_export())
-    exported = sent["dm"]["file"]
-    exported.fp.seek(0)
-    text = exported.fp.read().decode()
-    rows = list(csv.reader(io.StringIO(text)))
+    exported = am.members_file("North", am.load_members(5), am.EXPORT_COLUMNS, "csv")
+    rows = list(csv.reader(io.StringIO(exported.fp.read().decode())))
     column = rows[0].index("Discord User ID")
     assert rows[0][-3:] == ["Infantry Tier", "Lancer Tier", "Marksman Tier"]
-    by_fid = {row[0]: row[column] for row in rows[1:]}
-    assert by_fid["1"] == SNOW_A
-    assert by_fid["2"] == ""
+    fid = rows[0].index("ID")
+    assert {row[fid]: row[column] for row in rows[1:]} == {"1": SNOW_A, "2": ""}
 
 
 def test_a_blank_discord_cell_alone_counts_as_unchanged(members):
-    view, keeper = members
+    cog, keeper = members
     before = _link(keeper, 1)
-    state = asyncio.run(_upload(view, "ID,Name,Discord User ID\n1,,\n"))
-    text = _result(state)
-    assert "**Unchanged:** `1`" in text
-    assert "**Members updated:** `0`" in text
+    text = _import(cog, "ID,Name,Discord User ID\n1,,\n")
+    assert "Unchanged: 1" in text
+    assert "Members updated: 0" in text
     assert "Discord links" not in text
     assert _link(keeper, 1) == before
 
 
 def test_a_blank_discord_cell_keeps_the_link_when_other_columns_change(members):
-    view, keeper = members
-    state = asyncio.run(_upload(
-        view,
-        "ID,Name,FC Level,Discord User ID\n1,Ann Renamed,82,\n",
-    ))
-    text = _result(state)
-    assert "**Members updated:** `1`" in text
+    cog, keeper = members
+    text = _import(cog,
+        "ID,Name,FC Level,Discord User ID\n1,Ann Renamed,82,\n")
+    assert "Members updated: 1" in text
     assert "Discord links" not in text
     assert _link(keeper, 1) == ("Ann Renamed", 82, int(SNOW_A), 10, "kept")
 
 
 def test_the_same_discord_user_already_stored_counts_as_unchanged(members):
-    view, keeper = members
+    cog, keeper = members
     before = _link(keeper, 1)
-    state = asyncio.run(_upload(view, f"ID,Name,Discord User ID\n1,Ann,{SNOW_A}\n"))
-    text = _result(state)
-    assert "**Unchanged:** `1`" in text
-    assert "**Members updated:** `0`" in text
+    text = _import(cog, f"ID,Name,Discord User ID\n1,Ann,{SNOW_A}\n")
+    assert "Unchanged: 1" in text
+    assert "Members updated: 0" in text
     assert "Discord links" not in text
     assert _link(keeper, 1) == before
 
 
 def test_setting_or_moving_a_discord_user_counts_as_one_member_update(members):
-    view, keeper = members
-    state = asyncio.run(_upload(view, f"ID,Discord User ID\n1,{SNOW_B}\n"))
-    text = _result(state)
-    assert "**Members updated:** `1`" in text
-    assert "**Unchanged:**" not in text
+    cog, keeper = members
+    text = _import(cog, f"ID,Discord User ID\n1,{SNOW_B}\n")
+    assert "Members updated: 1" in text
+    assert "Unchanged:" not in text
     assert "Discord links set" not in text
     assert "Discord links skipped" not in text
     ann = _link(keeper, 1)
@@ -448,25 +301,22 @@ def test_setting_or_moving_a_discord_user_counts_as_one_member_update(members):
 
 
 def test_a_bad_discord_cell_rejects_that_row_and_applies_the_valid_row(members):
-    view, keeper = members
+    cog, keeper = members
     keeper.execute("UPDATE users SET power = 111 WHERE fid = 1")
     keeper.commit()
     _add_member(keeper, 2, "Bea")
-    state = asyncio.run(_upload(
-        view,
+    text = _import(cog,
         "ID,Name,Power,Discord User ID\n"
         "1,Ann Updated,999,not-a-user\n"
         f"9,New Gov,100,{SNOW_B[:8]}\n"
-        f"2,Bea Updated,,{SNOW_B}\n",
-    ))
-    text = _result(state)
-    assert "**Couldn't read 2 line(s):**" in text
+        f"2,Bea Updated,,{SNOW_B}\n")
+    assert "Lines that couldn't be read: 2" in text
     assert _discord_error("1", "not-a-user") in text
     assert _discord_error("9", SNOW_B[:8]) in text
-    assert "**Members updated:** `1`" in text
+    assert "Members updated: 1" in text
     assert "Discord links set" not in text
     assert "Discord links skipped" not in text
-    assert view.cog.queue.calls == []
+    assert cog.queue.calls == []
     assert keeper.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 2
 
     assert keeper.execute(
@@ -479,11 +329,10 @@ def test_a_bad_discord_cell_rejects_that_row_and_applies_the_valid_row(members):
 
 
 def test_moving_one_player_leaves_the_previous_users_other_players(members):
-    view, keeper = members
+    cog, keeper = members
     _add_member(keeper, 2, "Bea", discord_id=int(SNOW_A), server_id=8, updated_at="t-bea")
-    state = asyncio.run(_upload(view, f"ID,Discord User ID\n1,{SNOW_B}\n"))
-    text = _result(state)
-    assert "**Members updated:** `1`" in text
+    text = _import(cog, f"ID,Discord User ID\n1,{SNOW_B}\n")
+    assert "Members updated: 1" in text
     assert "Discord links set" not in text
 
     ann = _link(keeper, 1)
@@ -493,11 +342,10 @@ def test_moving_one_player_leaves_the_previous_users_other_players(members):
 
 
 def test_a_discord_user_already_linked_to_another_governor_stays_linked(members):
-    view, keeper = members
+    cog, keeper = members
     _add_member(keeper, 2, "Bea", discord_id=int(SNOW_B), server_id=8, updated_at="t-bea")
-    state = asyncio.run(_upload(view, f"ID,Discord User ID\n1,{SNOW_B}\n"))
-    text = _result(state)
-    assert "**Members updated:** `1`" in text
+    text = _import(cog, f"ID,Discord User ID\n1,{SNOW_B}\n")
+    assert "Members updated: 1" in text
     assert "Discord links" not in text
     ann = _link(keeper, 1)
     assert ann[:4] == ("Ann", 30, int(SNOW_B), 10)
@@ -506,18 +354,13 @@ def test_a_discord_user_already_linked_to_another_governor_stays_linked(members)
 
 
 def test_a_member_csv_without_a_discord_column_leaves_links_alone(members):
-    view, keeper = members
+    cog, keeper = members
     before = keeper.execute(
         "SELECT discord_id, discord_server_id, discord_id_updated_at FROM users WHERE fid = 1"
     ).fetchone()
-    state = asyncio.run(_upload(view, "ID,Name,FC Level\n1,Ann Updated,82\n9,New Gov,30\n"))
-    instructions = _instructions(state)
-    assert "within 2 minutes" in instructions
-    for bullet in _BULLETS:
-        assert bullet in instructions
-    assert _CLOSING in instructions
+    _import(cog, "ID,Name,FC Level\n1,Ann Updated,82\n9,New Gov,30\n")
 
-    _finish_add(view)
+    _finish_add(cog)
     ann = keeper.execute(
         "SELECT nickname, furnace_lv, kid, stove_lv_content, alliance, "
         "discord_id, discord_server_id, discord_id_updated_at "
@@ -533,11 +376,11 @@ def test_a_member_csv_without_a_discord_column_leaves_links_alone(members):
 
 
 def test_import_moves_only_the_governor_who_already_has_a_signup_link(members):
-    view, keeper = members
+    cog, keeper = members
     _give_signup(1, SNOW_A)
     _add_member(keeper, 2, "Bea", discord_id=int(SNOW_A), server_id=8, updated_at="t-bea")
-    state = asyncio.run(_upload(view, f"ID,Discord User ID\n1,{SNOW_C}\n"))
-    assert "**Members updated:** `1`" in _result(state)
+    text = _import(cog, f"ID,Discord User ID\n1,{SNOW_C}\n")
+    assert "Members updated: 1" in text
 
     ann = _link(keeper, 1)
     assert ann[2] == int(SNOW_C)
@@ -547,11 +390,11 @@ def test_import_moves_only_the_governor_who_already_has_a_signup_link(members):
 
 
 def test_import_does_not_take_another_governors_signup_row(members):
-    view, keeper = members
+    cog, keeper = members
     _add_member(keeper, 2, "Bea", discord_id=int(SNOW_B), server_id=8, updated_at="t-bea")
     _give_signup(2, SNOW_B)
-    state = asyncio.run(_upload(view, f"ID,Discord User ID\n1,{SNOW_B}\n"))
-    assert "**Members updated:** `1`" in _result(state)
+    text = _import(cog, f"ID,Discord User ID\n1,{SNOW_B}\n")
+    assert "Members updated: 1" in text
 
     assert _link(keeper, 1)[2] == int(SNOW_B)
     assert _signup(1) is None
@@ -561,7 +404,7 @@ def test_import_does_not_take_another_governors_signup_row(members):
 
 @pytest.mark.parametrize("cell", ["1.23457E+17", "1,23457E+17", "123456789012345000"])
 def test_an_id_rounded_by_a_spreadsheet_keeps_the_link_and_saves_the_row(members, cell):
-    view, keeper = members
-    state = asyncio.run(_upload(view, f'ID,Name,Discord User ID\n1,Ann Renamed,"{cell}"\n'))
-    assert "**Members updated:** `1`" in _result(state)
+    cog, keeper = members
+    text = _import(cog, f'ID,Name,Discord User ID\n1,Ann Renamed,"{cell}"\n')
+    assert "Members updated: 1" in text
     assert _link(keeper, 1)[:3] == ("Ann Renamed", 30, int(SNOW_A))

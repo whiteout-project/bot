@@ -10,6 +10,7 @@ import discord
 import pytest
 
 import cogs.minister_post as mp
+from v2_text import v2_button, v2_labels, v2_text
 from cogs.minister_signup import (
     block_lines, ensure_signup_schema, is_day_closed, scope_minister_tables, set_day_number, set_setting, slot_blocks,
 )
@@ -134,21 +135,19 @@ def _stored_message_id(cog, day):
     return row and row[0]
 
 
-def _labels(view):
-    return [item.label for item in view.children]
+def _day_text(cog, day):
+    return v2_text(cog.day_post(GUILD, day))
 
 
-def _button(view, label):
-    return next(item for item in view.children if item.label == label)
+def _title(cog, day):
+    return _day_text(cog, day).splitlines()[0]
 
 
-def _field_text(embed):
-    return "\n".join(field.value for field in embed.fields)
-
-
-def _block_text(embed, title):
-    return "\n".join(field.value for field in embed.fields
-                     if field.name == title or field.name == f"{title} (continued)")
+def _blocks(cog, day):
+    """The slot lines of each part of the day, by its heading."""
+    parts = [item.content.split("\n", 1) for item in cog.day_post(GUILD, day).walk_children()
+             if isinstance(item, discord.ui.TextDisplay) and item.content.startswith("**")]
+    return {heading.strip("*"): lines for heading, lines in parts}
 
 
 def _appointment_rows(cog, day):
@@ -159,58 +158,43 @@ def _appointment_rows(cog, day):
     ).fetchall()
 
 
-def _embed_chars(embed):
-    def text_len(value):
-        return len(value) if isinstance(value, str) else 0
-
-    total = text_len(embed.title) + text_len(embed.description)
-    total += text_len(embed.footer.text) + text_len(embed.author.name)
-    return total + sum(text_len(field.name) + text_len(field.value) for field in embed.fields)
-
-
-def test_embed_has_four_blocks_and_counts(make_cog):
+def test_post_has_four_blocks_and_counts(make_cog):
     cog = make_cog()
     _book(cog, 1, "Troops Training Day", "00:15", 5)
     _book(cog, 2, "Troops Training Day", "14:45", 5)
-    embed = cog.build_day_embed(GUILD, "Troops Training Day")
-    assert [f.name for f in embed.fields] == BLOCK_TITLES
-    assert not any(f.inline for f in embed.fields)
-    assert "2 of 49 taken" in embed.description
+    assert list(_blocks(cog, "Troops Training Day")) == BLOCK_TITLES
+    assert "2 of 49 taken" in _day_text(cog, "Troops Training Day")
 
 
-def test_embed_title_shows_day_and_date(make_cog):
+def test_post_title_shows_day_and_date(make_cog):
     cog = make_cog()
     set_day_number(cog.svs_conn, GUILD, "Troops Training Day", 4)
-    embed = cog.build_day_embed(GUILD, "Troops Training Day")
-    assert embed.title.endswith("Troops Training Day · Thu 19 Nov")
+    assert _title(cog, "Troops Training Day").endswith("Troops Training Day · Thu 19 Nov")
 
 
-def test_embed_shows_no_date_until_a_day_is_chosen(make_cog):
+def test_post_shows_no_date_until_a_day_is_chosen(make_cog):
     cog = make_cog()
     set_setting(cog.svs_conn, GUILD, "mode", "fcfs")
-    embed = cog.build_day_embed(GUILD, "Research Day")
-    assert embed.title.endswith("Research Day")
-    assert "Sign-ups close" not in embed.description
+    assert _title(cog, "Research Day").endswith("Research Day")
+    assert "Sign-ups close" not in _day_text(cog, "Research Day")
 
 
-def test_embed_title_without_known_date(make_cog, monkeypatch):
+def test_post_title_without_known_date(make_cog, monkeypatch):
     monkeypatch.setattr(mp, "next_battle_saturday", lambda guild_id, now: None)
-    embed = make_cog().build_day_embed(GUILD, "Research Day")
-    assert embed.title.endswith("Research Day")
+    assert _title(make_cog(), "Research Day").endswith("Research Day")
 
 
 def test_first_block_holds_thirteen_lines_in_offset_mode(make_cog):
-    embed = make_cog().build_day_embed(GUILD, "Research Day")
-    assert len(embed.fields[0].value.splitlines()) == 13
+    assert len(_blocks(make_cog(), "Research Day")[BLOCK_TITLES[0]].splitlines()) == 13
 
 
 def test_how_to_line_only_when_signups_on(make_cog):
     cog = make_cog()
-    assert "Tap **Sign up**" not in cog.build_day_embed(GUILD, "Research Day").description
+    assert "Tap **Sign up**" not in _day_text(cog, "Research Day")
     set_setting(cog.svs_conn, GUILD, "mode", "fcfs")
-    assert "Tap **Sign up** below and pick a free time" in cog.build_day_embed(GUILD, "Research Day").description
+    assert "Tap **Sign up** below and pick a free time" in _day_text(cog, "Research Day")
     set_setting(cog.svs_conn, GUILD, "mode", "apply")
-    assert "Tap **Apply** below" in cog.build_day_embed(GUILD, "Research Day").description
+    assert "Tap **Apply** below" in _day_text(cog, "Research Day")
 
 
 def test_header_shows_closing_time(make_cog):
@@ -219,46 +203,46 @@ def test_header_shows_closing_time(make_cog):
     set_setting(cog.svs_conn, GUILD, "close_offset_hours", "2")
     set_day_number(cog.svs_conn, GUILD, "Research Day", 2)
     closes_at = int(datetime(2026, 11, 16, 22, 0, tzinfo=timezone.utc).timestamp())
-    assert f"<t:{closes_at}:f>" in cog.build_day_embed(GUILD, "Research Day").description
+    assert f"<t:{closes_at}:f>" in _day_text(cog, "Research Day")
 
 
 def test_closed_day_header_drops_how_to(make_cog):
     cog = make_cog()
     set_setting(cog.svs_conn, GUILD, "mode", "fcfs")
     set_setting(cog.svs_conn, GUILD, "closed_days", json.dumps(["Research Day"]))
-    description = cog.build_day_embed(GUILD, "Research Day").description
-    assert description.startswith("Sign-ups closed · 0 of 49 taken") and "Tap" not in description
-    assert _button(cog.day_view(GUILD, "Research Day"), "Sign-ups closed").disabled
+    text = _day_text(cog, "Research Day")
+    assert text.splitlines()[1] == "Sign-ups closed · 0 of 49 taken" and "Tap" not in text
+    assert v2_button(cog.day_post(GUILD, "Research Day"), "Sign-ups closed").disabled
 
 
 def test_no_buttons_when_off(make_cog):
-    assert _labels(mp.DayPostView(make_cog(), "Research Day", "off", False)) == []
+    assert v2_labels(mp.DayPost(make_cog(), "Research Day", "off", False)) == []
 
 
 def test_signup_button_label(make_cog):
-    assert _labels(mp.DayPostView(make_cog(), "Research Day", "fcfs", False)) == ["Sign up", "My Slot"]
+    assert v2_labels(mp.DayPost(make_cog(), "Research Day", "fcfs", False)) == ["Sign up", "My Slot"]
 
 
 def test_apply_button_label(make_cog):
-    assert "Apply" in _labels(mp.DayPostView(make_cog(), "Research Day", "apply", False))
+    assert "Apply" in v2_labels(mp.DayPost(make_cog(), "Research Day", "apply", False))
 
 
 def test_closed_button_disabled(make_cog):
-    button = _button(mp.DayPostView(make_cog(), "Research Day", "fcfs", True), "Sign-ups closed")
+    button = v2_button(mp.DayPost(make_cog(), "Research Day", "fcfs", True), "Sign-ups closed")
     assert button.disabled and button.style == discord.ButtonStyle.success
 
 
 def test_view_is_persistent_with_fixed_custom_ids(make_cog):
-    view = mp.DayPostView(make_cog(), "Troops Training Day", "fcfs", False)
+    view = mp.DayPost(make_cog(), "Troops Training Day", "fcfs", False)
     assert view.timeout is None and view.is_persistent()
-    assert [item.custom_id for item in view.children] == ["minister:signup:training", "minister:myslot:training"]
+    assert [item.custom_id for item in view.walk_children() if isinstance(item, discord.ui.Button)] == ["minister:signup:training", "minister:myslot:training"]
 
 
 def test_apply_and_my_slot_clicks_answer_privately(make_cog):
     cog = make_cog()
     set_setting(cog.svs_conn, GUILD, "mode", "apply")
     cog.users_conn.execute("ALTER TABLE users ADD COLUMN discord_id INTEGER")
-    view = mp.DayPostView(cog, "Research Day", "apply", False)
+    view = mp.DayPost(cog, "Research Day", "apply", False)
     sent, modals = [], []
 
     async def send_message(*args, **kwargs):
@@ -272,7 +256,7 @@ def test_apply_and_my_slot_clicks_answer_privately(make_cog):
     asyncio.run(view.myslot_clicked(interaction))
     assert len(modals) == 1 and isinstance(modals[0], mp.SignupModal)
     assert len(sent) == 1 and sent[0].get("ephemeral")
-    assert sent[0]["embed"].description == mp.NOT_LINKED.format(button="Apply")
+    assert mp.NOT_LINKED.format(button="Apply") in v2_text(sent[0]["view"])
 
 
 def test_refresh_edits_stored_message(make_cog):
@@ -282,7 +266,7 @@ def test_refresh_edits_stored_message(make_cog):
     asyncio.run(cog.refresh_day_post(GUILD, "Research Day"))
     message_id, kwargs = channel.edited[0]
     assert message_id == OLD_MESSAGE_ID and kwargs["content"] is None
-    assert isinstance(kwargs["embed"], discord.Embed) and isinstance(kwargs["view"], mp.DayPostView)
+    assert kwargs["embed"] is None and isinstance(kwargs["view"], mp.DayPost)
     assert not channel.sent
 
 
@@ -343,19 +327,19 @@ def test_refresh_forbidden_does_not_raise(make_cog, caplog):
 def test_member_without_tag_shows_alliance_name(make_cog):
     cog = make_cog()
     _book(cog, 1, "Research Day", "06:15", 5)
-    assert f"`06:15` [TestAlli] {_ltr('Alice')}" in _field_text(cog.build_day_embed(GUILD, "Research Day"))
+    assert f"`06:15` [TestAlli] {_ltr('Alice')}" in _day_text(cog, "Research Day")
 
 
 def test_alliance_name_is_cut(make_cog):
     cog = make_cog()
     _book(cog, 3, "Research Day", "06:15", 6)
-    assert f"[A Very Long Alli…] {_ltr('Carol')}" in _field_text(cog.build_day_embed(GUILD, "Research Day"))
+    assert f"[A Very Long Alli…] {_ltr('Carol')}" in _day_text(cog, "Research Day")
 
 
 def test_booking_tag_wins_over_alliance_name(make_cog):
     cog = make_cog()
     _book(cog, 1, "Research Day", "06:15", 5, tag="SiR")
-    assert f"`06:15` [SiR] {_ltr('Alice')}" in _field_text(cog.build_day_embed(GUILD, "Research Day"))
+    assert f"`06:15` [SiR] {_ltr('Alice')}" in _day_text(cog, "Research Day")
 
 
 def test_signup_only_player_uses_signup_nickname(make_cog):
@@ -363,7 +347,7 @@ def test_signup_only_player_uses_signup_nickname(make_cog):
     cog.svs_conn.execute("INSERT INTO minister_players (fid, nickname) VALUES (99, 'Outsider')")
     _book(cog, 99, "Research Day", "12:15", 0, tag="ABC")
     _book(cog, 98, "Research Day", "12:45", 0)
-    text = _field_text(cog.build_day_embed(GUILD, "Research Day"))
+    text = _day_text(cog, "Research Day")
     assert f"`12:15` [ABC] {_ltr('Outsider')}" in text
     assert f"`12:45` {_ltr('Unknown')}" in text and "98" not in text
 
@@ -418,21 +402,21 @@ def test_placeholder_member_name_falls_back_to_signup_name(make_cog):
     cog.users_conn.commit()
     cog.svs_conn.execute("INSERT INTO minister_players (fid, nickname) VALUES (4, 'Looked Up')")
     _book(cog, 4, "Research Day", "06:15", 5)
-    assert f"`06:15` [TestAlli] {_ltr('Looked Up')}" in _field_text(cog.build_day_embed(GUILD, "Research Day"))
+    assert f"`06:15` [TestAlli] {_ltr('Looked Up')}" in _day_text(cog, "Research Day")
 
 
 def test_player_tag_shows_when_booking_has_none(make_cog):
     cog = make_cog()
     cog.svs_conn.execute("INSERT INTO minister_players (fid, alliance_tag) VALUES (1, 'SiR')")
     _book(cog, 1, "Research Day", "06:15", 5)
-    assert f"`06:15` [SiR] {_ltr('Alice')}" in _field_text(cog.build_day_embed(GUILD, "Research Day"))
+    assert f"`06:15` [SiR] {_ltr('Alice')}" in _day_text(cog, "Research Day")
 
 
 def test_title_date_has_no_leading_zero(make_cog, monkeypatch):
     monkeypatch.setattr(mp, "next_battle_saturday", lambda guild_id, now: date(2026, 11, 14))
     cog = make_cog()
     set_day_number(cog.svs_conn, GUILD, "Construction Day", 1)
-    assert cog.build_day_embed(GUILD, "Construction Day").title.endswith("Construction Day · Mon 9 Nov")
+    assert _title(cog, "Construction Day").endswith("Construction Day · Mon 9 Nov")
 
 
 def test_tag_modal_title_names_both_inputs():
@@ -461,7 +445,7 @@ def test_placeholder_member_without_other_name_shows_unknown(make_cog):
     cog.users_conn.execute("INSERT INTO users VALUES (4, 'Player 4', '5')")
     cog.users_conn.commit()
     _book(cog, 4, "Research Day", "06:15", 5)
-    text = _field_text(cog.build_day_embed(GUILD, "Research Day"))
+    text = _day_text(cog, "Research Day")
     assert f"`06:15` [TestAlli] {_ltr('Unknown')}" in text and "Player 4" not in text
 
 
@@ -529,7 +513,7 @@ def test_refresh_days_reports_a_failed_day(make_cog):
     assert asyncio.run(cog.refresh_days(GUILD, ["Research Day", "Construction Day"])) is False
 
 
-def test_long_block_keeps_every_slot_on_whole_lines(make_cog):
+def test_long_alliance_names_leave_every_slot_on_whole_lines(make_cog):
     cog = make_cog()
     day = "Research Day"
     blocks = slot_blocks(cog.day_slots(GUILD))
@@ -537,39 +521,28 @@ def test_long_block_keeps_every_slot_on_whole_lines(make_cog):
         cog.users_conn.execute("INSERT INTO users VALUES (?, ?, ?)", (100 + index, "abcdefghijklmnop", "5"))
         _book(cog, 100 + index, day, slot, 5, tag="A" * 80)
     cog.users_conn.commit()
-    _book(cog, 1, day, "06:15", 5)
     before = _appointment_rows(cog, day)
-    embed = cog.build_day_embed(GUILD, day)
     booked = cog.booked_slots(GUILD, day)
-    names = [field.name for field in embed.fields]
-    assert _block_text(embed, BLOCK_TITLES[0]) == block_lines(blocks[0], booked)
-    assert names.count(BLOCK_TITLES[0]) == 1
-    assert names.count(f"{BLOCK_TITLES[0]} (continued)") >= 1
-    assert [name for name in names if name.startswith(BLOCK_TITLES[1])] == [BLOCK_TITLES[1]]
-    assert _block_text(embed, BLOCK_TITLES[1]) == block_lines(blocks[1], booked)
-    assert f"{BLOCK_TITLES[2]} (continued)" not in names and f"{BLOCK_TITLES[3]} (continued)" not in names
-    assert all(len(field.value) <= mp.FIELD_LIMIT for field in embed.fields)
+    shown = _blocks(cog, day)
+    assert shown == {title: block_lines(block, booked) for title, block in zip(BLOCK_TITLES, blocks)}
     assert _appointment_rows(cog, day) == before
 
 
-def test_full_offset_day_keeps_every_slot_in_one_embed(make_cog):
+@pytest.mark.parametrize("tag", [None, "A" * 80])
+def test_full_offset_day_keeps_every_slot_within_the_limit(make_cog, tag):
     cog = make_cog()
     day = "Research Day"
     slots = cog.day_slots(GUILD)
     for index, slot in enumerate(slots):
         cog.users_conn.execute(
             "INSERT INTO users VALUES (?, ?, ?)", (300 + index, "Name Longer Than Sixteen", "6"))
-        _book(cog, 300 + index, day, slot, 6)
+        _book(cog, 300 + index, day, slot, 6, tag=tag)
     cog.users_conn.commit()
     before = _appointment_rows(cog, day)
-    embed = cog.build_day_embed(GUILD, day)
-    booked = cog.booked_slots(GUILD, day)
-    text = _field_text(embed)
-    assert isinstance(embed, discord.Embed)
-    for title, block in zip(BLOCK_TITLES, slot_blocks(slots)):
-        assert _block_text(embed, title) == block_lines(block, booked)
+    set_setting(cog.svs_conn, GUILD, "mode", "apply")
+    post = cog.day_post(GUILD, day)
+    text = v2_text(post)
     assert all(f"`{slot}`" in text for slot in slots)
-    assert "Name Longer Than…" in text and "Sixteen" not in text
-    assert len(embed.fields) <= 25 and _embed_chars(embed) <= 6000
-    assert all(len(field.value) <= mp.FIELD_LIMIT for field in embed.fields)
+    assert "Sixteen" not in text and (tag or "Name Longer Than…" in text)
+    assert post.content_length() <= 4000 and post.total_children_count <= 40
     assert _appointment_rows(cog, day) == before

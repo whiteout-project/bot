@@ -1,17 +1,16 @@
 """/minister_list continues a full day on the next whole line.
 
-The full schedule uses the cleared-day log's split_message_content at 4000
-characters. The rest is titled Schedule for {day} (continued). A day that
+The full schedule uses the cleared-day log's split_message_content, so every
+message stays under 4000 characters. The rest is titled Schedule for {day} (continued). A day that
 fits stays one message. Appointments stay where they are.
 """
 import asyncio
 import sqlite3
 from types import SimpleNamespace
 
-import discord
-
 import cogs.minister_schedule as ms
 import cogs.minister_signup as signup
+from v2_text import Click, v2_text
 
 GUILD = 1
 DAY = "Construction Day"
@@ -77,41 +76,16 @@ def _booked(slots):
     return {slot: (index + 1, ALLIANCE_ID, None) for index, slot in enumerate(slots)}
 
 
-class _Capture:
-    def __init__(self):
-        self.calls = []
-        self.embeds = []
-
-    async def defer(self, *args, **kwargs):
-        self.calls.append("defer")
-
-    async def edit_original_response(self, *args, **kwargs):
-        self.calls.append("edit")
-        self.embeds.append(kwargs["embed"])
-
-    async def send(self, *args, **kwargs):
-        self.calls.append("followup")
-        payload = kwargs.get("embed")
-        if payload is None:
-            payload = args[0] if args else kwargs.get("content")
-        self.embeds.append(payload)
-
-
 def _run(cog):
-    capture = _Capture()
-    interaction = SimpleNamespace(
-        guild=SimpleNamespace(id=GUILD),
-        response=SimpleNamespace(defer=capture.defer),
-        edit_original_response=capture.edit_original_response,
-        followup=SimpleNamespace(send=capture.send),
-    )
-    asyncio.run(ms.MinisterSchedule.minister_list.callback(
-        cog,
-        interaction,
-        appointment_type=DAY,
-        all_or_available="all",
-    ))
-    return capture
+    """Runs the command. Returns every message as its title and its lines."""
+    click, messages = Click(guild_id=GUILD), []
+
+    async def keep(view, **_):
+        messages.append(v2_text(view).split("\n"))
+    click.edit_original_response = keep
+    click.followup = SimpleNamespace(send=keep)
+    asyncio.run(ms.MinisterSchedule.minister_list.callback(cog, click, appointment_type=DAY, all_or_available="all"))
+    return messages
 
 
 def _name_that_crosses_4000(cog, slots):
@@ -131,18 +105,9 @@ def _name_that_crosses_4000(cog, slots):
     raise AssertionError("no full day crossed 4000 characters mid-line")
 
 
-def _sent_lines(embeds):
-    lines = []
-    for embed in embeds:
-        assert isinstance(embed, discord.Embed), embed
-        assert len(embed.description) <= 4000
-        lines.extend(embed.description.split("\n"))
-    return lines
-
-
 def test_long_minister_list_sends_the_remainder_on_whole_lines():
     cog, svs, slots = _world("x")
-    nickname = _name_that_crosses_4000(cog, slots)
+    _name_that_crosses_4000(cog, slots)
     _book_all(svs, slots)
     before = _rows(svs)
     lines, _ = cog.generate_time_list(GUILD, _booked(slots))
@@ -154,31 +119,15 @@ def test_long_minister_list_sends_the_remainder_on_whole_lines():
     full = next(line for line in lines if line.startswith(tail) and line != tail)
     assert len(full) > len(tail)
 
-    capture = _run(cog)
+    messages = _run(cog)
 
     assert _rows(svs) == before
     assert len(before) == len(slots)
-    sent = _sent_lines(capture.embeds)
-    assert sent == lines
-    assert all(nickname in line and ALLIANCE in line for line in sent)
-    assert tail not in sent
-    homes = [
-        embed
-        for embed in capture.embeds
-        if full in embed.description.split("\n")
-    ]
-    assert len(homes) == 1
-    assert lines[0] in capture.embeds[0].description.split("\n")
-    assert lines[-1] in capture.embeds[-1].description.split("\n")
-    chunks = cog.split_message_content("", lines, max_length=4000)
-    assert [embed.description for embed in capture.embeds] == [
-        chunk.removeprefix("\n") for chunk in chunks
-    ]
-    assert capture.embeds[0].title == f"Schedule for {DAY}"
-    assert [embed.title for embed in capture.embeds[1:]] == [
-        f"Schedule for {DAY} (continued)"
-    ] * (len(capture.embeds) - 1)
-    assert capture.calls == ["defer", "edit", *["followup"] * (len(capture.embeds) - 1)]
+    assert [line for message in messages for line in message[1:]] == lines
+    assert all(len("\n".join(message)) <= 4000 for message in messages)
+    assert [message[0] for message in messages] == [f"## Schedule for {DAY}"] + [
+        f"## Schedule for {DAY} (continued)"] * (len(messages) - 1)
+    assert len(messages) > 1
 
 
 def test_minister_list_day_that_fits_stays_one_message():
@@ -186,19 +135,12 @@ def test_minister_list_day_that_fits_stays_one_message():
     _book_all(svs, slots)
     before = _rows(svs)
     lines, _ = cog.generate_time_list(GUILD, _booked(slots))
-    joined = "\n".join(lines)
     assert len(lines) == len(slots)
     assert len(cog.split_message_content("", lines)) > 1
-    assert len(cog.split_message_content("", lines, max_length=4000)) == 1
+    assert len(cog.split_message_content("", lines, max_length=ms.PART_LIMIT)) == 1
 
-    capture = _run(cog)
+    messages = _run(cog)
 
     assert _rows(svs) == before
     assert len(before) == len(slots)
-    assert capture.calls == ["defer", "edit"]
-    assert len(capture.embeds) == 1
-    embed = capture.embeds[0]
-    assert embed.title == f"Schedule for {DAY}"
-    assert "(continued)" not in embed.title
-    assert embed.description == joined
-    assert all("Alice" in line and ALLIANCE in line for line in embed.description.split("\n"))
+    assert messages == [[f"## Schedule for {DAY}", *lines]]

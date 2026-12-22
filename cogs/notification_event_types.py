@@ -271,31 +271,6 @@ def get_instance_labels(event_type: str) -> List[str]:
     return [get_instance_display_name(event_type, key) or key
             for key in get_instance_defaults(event_type)]
 
-def validate_time_slot(time_str: str, slot_type: str = "5min") -> bool:
-    """
-    Validate if a time string matches the required slot format
-
-    Args:
-        time_str: Time string in HH:MM format
-        slot_type: Type of slot validation ("5min", "any", "fixed")
-
-    Returns:
-        True if valid, False otherwise
-    """
-    try:
-        hours, minutes = map(int, time_str.split(":"))
-
-        if not (0 <= hours <= 23 and 0 <= minutes <= 59):
-            return False
-
-        if slot_type == "5min":
-            # Must be in 5-minute increments (0, 5, 10, 15, etc.)
-            return minutes % 5 == 0
-
-        return True
-    except (ValueError, AttributeError):
-        return False
-
 def cycle_repeat_minutes(event_type: str) -> Optional[int]:
     """Minutes between occurrences of a fixed-cycle event, or None if it has no cycle."""
     cycle_weeks = (get_event_config(event_type) or {}).get("cycle_weeks")
@@ -465,7 +440,7 @@ def calculate_crazy_joe_dates(from_date: Optional[datetime] = None,
 
 def first_future_occurrence(start: datetime, now: datetime, repeat_days: Optional[int] = None,
                             weekdays: Optional[List[int]] = None) -> datetime:
-    if start >= now:
+    if start >= now and (not weekdays or start.weekday() in weekdays):
         return start
     if repeat_days:
         periods = -(-(now - start) // timedelta(days=repeat_days))

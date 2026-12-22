@@ -7,7 +7,8 @@ import logging
 
 import discord
 
-from .pimp_my_bot import theme, safe_edit_message, check_interaction_user, menu_timeout
+from . import ui_v2
+from .pimp_my_bot import theme, menu_timeout, count_text
 from .permission_handler import PermissionManager
 
 logger = logging.getLogger('gift')
@@ -32,6 +33,13 @@ STATUS_LABELS = {
     "CONNECTION_ERROR": "Connection error",
     "CAPTCHA_INVALID": "Captcha failed",
     "ERROR": "Error",
+    "TIMEOUT_RETRY": "Rate limited",
+    "ROLE_NOT_EXIST": "Account no longer exists",
+    "TOO_POOR_SPEND_MORE": "VIP level too low",
+    "TOO_SMALL_SPEND_MORE": "Furnace level too low",
+    "STATE_MISMATCH": "Wrong state on file",
+    "NO_STATE": "No state on file",
+    "DB_UNAVAILABLE": "Bot couldn't read its database",
 }
 
 BUCKET_ORDER = ("success", "already", "failed")
@@ -94,41 +102,33 @@ async def show_redeem_results(cog, interaction: discord.Interaction):
             await interaction.response.send_message(msg, ephemeral=True)
         return
 
-    cog.cursor.execute("SELECT giftcode, date FROM gift_codes ORDER BY date DESC LIMIT 25")
+    cog.cursor.execute("SELECT giftcode, date FROM gift_codes ORDER BY date DESC")
     codes = cog.cursor.fetchall()
     alliances, is_global = PermissionManager.get_admin_alliances(
         interaction.user.id, interaction.guild_id or 0
     )
     allowed_ids = None if is_global else {str(aid) for aid, _ in alliances}
 
-    view = RedeemHistoryView(cog, interaction.user.id, codes, alliances, allowed_ids)
-    await safe_edit_message(interaction, embed=view.build_embed(), view=view, content=None)
-    view.message = await interaction.original_response()
+    await RedeemHistoryView(cog, interaction.user.id, codes, alliances, allowed_ids).display(interaction)
 
 
-class RedeemHistoryView(discord.ui.View):
-    """One-screen Redemption History: code dropdown + alliance filter + status
-    toggles + pagination. Everything but the code dropdown and Back is disabled
-    until a code is selected."""
+class RedeemHistoryView(ui_v2.MenuLayout):
+    """Who redeemed a gift code: a code and an alliance dropdown, a button per result, and pages."""
 
     def __init__(self, cog, user_id, codes, alliances, allowed_ids):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
-        self.user_id = user_id
+        self.original_user_id = user_id
         self.codes = codes                  # [(giftcode, date), ...]
         self.alliances = alliances          # [(alliance_id, name), ...]
         self.allowed_ids = allowed_ids      # None => global (all)
-        self.message = None
 
         self.selected_code = None
         self.all_rows = []                  # permission-scoped rows for selected code
         self.alliance_filter = None         # None => all accessible
         self.active_buckets = set(BUCKET_ORDER)
-        self.page = 0
-        self._build_components()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await check_interaction_user(interaction, self.user_id)
+        self.page = self.code_page = self.alliance_page = 0
+        self._build()
 
     # --- data helpers ---------------------------------------------------
     def _alliance_rows(self):
@@ -145,143 +145,58 @@ class RedeemHistoryView(discord.ui.View):
     def _visible_rows(self, rows):
         return [r for r in rows if r["bucket"] in self.active_buckets]
 
-    def _alliance_name(self, alliance_id):
-        for aid, name in self.alliances:
-            if str(aid) == str(alliance_id):
-                return name
-        return f"Alliance {alliance_id}"
-
     # --- rendering ------------------------------------------------------
-    def build_embed(self) -> discord.Embed:
-        if not self.codes:
-            return discord.Embed(
-                title=f"{theme.archiveIcon} Redemption History",
-                description="No gift codes have been added yet.",
-                color=theme.emColor1,
-            )
-        if self.selected_code is None:
-            return discord.Embed(
-                title=f"{theme.archiveIcon} Redemption History",
-                description=(
-                    "Pick a gift code above to see which accounts redeemed it, "
-                    "already had it, or failed."
-                ),
-                color=theme.emColor1,
-            )
+    def _build(self):
+        self.show(
+            ui_v2.header(theme.archiveIcon, "Redemption History"),
+            *ui_v2.paged_select(
+                "Pick a gift code…",
+                [discord.SelectOption(label=code[:100], value=code, emoji=theme.giftIcon,
+                                      description=f"Added {str(date)[:10]}" if date else None,
+                                      default=code == self.selected_code) for code, date in self.codes],
+                self._on_code, self.code_page, self._turn_codes, name="Codes", empty="No gift codes yet"),
+            *(self._result_blocks() if self.selected_code is not None
+              else [ui_v2.text("Pick a gift code to see who redeemed it, already had it, or failed.")]),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
 
-        arows = self._alliance_rows()
-        counts = self._counts(arows)
-        visible = self._visible_rows(arows)
+    def _result_blocks(self) -> list:
+        blocks = []
+        if len(self.alliances) > 1:
+            everyone = [discord.SelectOption(label="All alliances", value="__all__", emoji=theme.globeIcon,
+                                             default=self.alliance_filter is None)]
+            blocks += ui_v2.paged_select(
+                "Filter by alliance",
+                [discord.SelectOption(label=name[:100], value=str(aid), emoji=theme.allianceIcon,
+                                      default=str(aid) == self.alliance_filter) for aid, name in self.alliances],
+                self._on_alliance, self.alliance_page, self._turn_alliances, name="Alliances", extra=everyone)
 
-        total_pages = max(1, (len(visible) + PAGE_SIZE - 1) // PAGE_SIZE)
-        self.page = max(0, min(self.page, total_pages - 1))
-        page_rows = visible[self.page * PAGE_SIZE:(self.page + 1) * PAGE_SIZE]
+        rows = self._alliance_rows()
+        counts, visible = self._counts(rows), self._visible_rows(rows)
+        pages = max(1, -(-len(visible) // PAGE_SIZE))
+        self.page = max(0, min(self.page, pages - 1))
 
-        header = (
-            f"{theme.verifiedIcon} Redeemed: `{counts['success']}`  "
-            f"{theme.giftIcon} Already: `{counts['already']}`  "
-            f"{theme.deniedIcon} Failed: `{counts['failed']}`"
-        )
-
-        lines = []
+        blocks.append(ui_v2.row(*(
+            ui_v2.button(f"{BUCKET_META[bucket][0]} ({counts[bucket]})", self._make_toggle(bucket),
+                         emoji=getattr(theme, BUCKET_META[bucket][1]),
+                         style=discord.ButtonStyle.success if bucket in self.active_buckets
+                         else discord.ButtonStyle.secondary)
+            for bucket in BUCKET_ORDER)))
+        blocks.append(ui_v2.separator())
         if counts["code"]:
-            lines.append(
-                f"{theme.warnIcon} This code looks invalid or expired for "
-                f"`{counts['code']}` account(s) (bad/expired code)."
-            )
-            lines.append("")
+            blocks.append(ui_v2.text(f"{theme.warnIcon} The code was invalid or expired for "
+                                     f"{count_text(counts['code'], 'player')}."))
+        lines = [
+            _ltr_line(f"{getattr(theme, BUCKET_META[r['bucket']][1])} **{_isolate_rtl(r['nickname'])}** "
+                      f"(`{r['fid']}`)"
+                      + (f" · {STATUS_LABELS.get(r['status'], r['status'])}" if r["bucket"] == "failed" else ""))
+            for r in visible[self.page * PAGE_SIZE:(self.page + 1) * PAGE_SIZE]]
+        blocks.append(ui_v2.listing(lines or ["No players match these filters."]))
+        return blocks + ui_v2.pager(self.page, pages, self._prev, self._next)
 
-        if not page_rows:
-            lines.append("_No accounts match the current filters._")
-        else:
-            icons = {b: getattr(theme, BUCKET_META[b][1]) for b in BUCKET_ORDER}
-            for r in page_rows:
-                label = STATUS_LABELS.get(r["status"], r["status"])
-                name = _isolate_rtl(r["nickname"])
-                lines.append(_ltr_line(f"{icons[r['bucket']]} **{name}** (`{r['fid']}`) - {label}"))
-
-        scope = "All alliances" if self.alliance_filter is None else self._alliance_name(self.alliance_filter)
-        return discord.Embed(
-            title=f"{theme.archiveIcon} Redemption History - {self.selected_code}",
-            description=(
-                f"{header}\n"
-                f"{theme.upperDivider}\n"
-                + "\n".join(lines)
-                + f"\n{theme.lowerDivider}\n"
-                f"Scope: **{scope}**  ·  Page **{self.page + 1}/{total_pages}**"
-            ),
-            color=theme.emColor1,
-        )
-
-    def _build_components(self):
-        self.clear_items()
-        has_code = self.selected_code is not None
-
-        # Row 0: gift code picker (always active).
-        if self.codes:
-            options = [
-                discord.SelectOption(
-                    label=code[:100],
-                    description=(f"Added {date}" if date else None),
-                    value=code,
-                    default=code == self.selected_code,
-                )
-                for code, date in self.codes
-            ]
-            code_select = discord.ui.Select(
-                placeholder="Pick a gift code", options=options, row=0,
-            )
-            code_select.callback = self._on_code
-            self.add_item(code_select)
-
-        # Row 1: alliance filter (only when more than one is accessible).
-        if self.alliances and len(self.alliances) > 1:
-            opts = [discord.SelectOption(
-                label="All alliances", value="__all__",
-                default=self.alliance_filter is None,
-            )]
-            for aid, name in self.alliances[:24]:
-                opts.append(discord.SelectOption(
-                    label=name[:100], value=str(aid),
-                    default=str(aid) == str(self.alliance_filter),
-                ))
-            asel = discord.ui.Select(
-                placeholder="Filter by alliance", options=opts, row=1, disabled=not has_code,
-            )
-            asel.callback = self._on_alliance
-            self.add_item(asel)
-
-        # Row 2: status filter toggles with live counts (disabled until a code).
-        counts = self._counts(self._alliance_rows())
-        for bucket in BUCKET_ORDER:
-            title, icon_name = BUCKET_META[bucket]
-            on = bucket in self.active_buckets
-            btn = discord.ui.Button(
-                label=f"{title} ({counts[bucket]})",
-                emoji=getattr(theme, icon_name),
-                style=discord.ButtonStyle.success if on else discord.ButtonStyle.secondary,
-                row=2,
-                disabled=not has_code,
-            )
-            btn.callback = self._make_toggle(bucket)
-            self.add_item(btn)
-
-        # Row 3: pagination (disabled until a code).
-        prev_btn = discord.ui.Button(label="Prev", emoji=f"{theme.prevIcon}", style=discord.ButtonStyle.primary, row=3, disabled=not has_code)
-        prev_btn.callback = self._prev
-        self.add_item(prev_btn)
-        next_btn = discord.ui.Button(label="Next", emoji=f"{theme.nextIcon}", style=discord.ButtonStyle.primary, row=3, disabled=not has_code)
-        next_btn.callback = self._next
-        self.add_item(next_btn)
-
-        # Row 4: Back only (returns to the gift menu).
-        back_btn = discord.ui.Button(label="Back", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary, row=4)
-        back_btn.callback = self._back
-        self.add_item(back_btn)
-
-    async def _refresh(self, interaction: discord.Interaction):
-        self._build_components()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self, content=None)
+    async def refresh(self, interaction: discord.Interaction):
+        self._build()
+        await self.display(interaction)
 
     # --- callbacks ------------------------------------------------------
     async def _on_code(self, interaction: discord.Interaction):
@@ -300,32 +215,36 @@ class RedeemHistoryView(discord.ui.View):
         self.alliance_filter = None
         self.active_buckets = set(BUCKET_ORDER)
         self.page = 0
-        self._build_components()
-        await safe_edit_message(interaction, embed=self.build_embed(), view=self, content=None)
+        await self.refresh(interaction)
 
     async def _on_alliance(self, interaction: discord.Interaction):
         value = interaction.data["values"][0]
         self.alliance_filter = None if value == "__all__" else value
         self.page = 0
-        await self._refresh(interaction)
+        await self.refresh(interaction)
 
     def _make_toggle(self, bucket):
         async def _toggle(interaction: discord.Interaction):
-            if bucket in self.active_buckets:
-                self.active_buckets.discard(bucket)
-            else:
-                self.active_buckets.add(bucket)
+            self.active_buckets ^= {bucket}
             self.page = 0
-            await self._refresh(interaction)
+            await self.refresh(interaction)
         return _toggle
+
+    async def _turn_codes(self, interaction: discord.Interaction, page: int):
+        self.code_page = page
+        await self.refresh(interaction)
+
+    async def _turn_alliances(self, interaction: discord.Interaction, page: int):
+        self.alliance_page = page
+        await self.refresh(interaction)
 
     async def _prev(self, interaction: discord.Interaction):
         self.page -= 1
-        await self._refresh(interaction)
+        await self.refresh(interaction)
 
     async def _next(self, interaction: discord.Interaction):
         self.page += 1
-        await self._refresh(interaction)
+        await self.refresh(interaction)
 
     async def _back(self, interaction: discord.Interaction):
         await self.cog.show_gift_menu(interaction)

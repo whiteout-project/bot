@@ -40,18 +40,13 @@ def _mk_system_cog():
     return cog
 
 
-def _create(event_name, instance_id, hour, start_date, session_tz):
-    view = wz.WizardPreviewView.__new__(wz.WizardPreviewView)
-    view.session = SimpleNamespace(
-        original_instance_states={}, timezone=session_tz, notification_type=2,
-        mention_type="none", wizard_batch_id="b1", channel_id=77,
-    )
+def _create(event_name, instance_id, hour, day, session_tz):
     cog = _mk_system_cog()
-    inter = SimpleNamespace(guild_id=9, user=SimpleNamespace(id=42))
-    asyncio.run(view._create_or_update_notification(
-        cog, inter, event_name, instance_id, hour, 0, start_date,
-        14 * 24 * 60, "EMBED_MESSAGE:x", {},
-    ))
+    plan = wz.Plan(cog, 9)
+    plan.channel_id, plan.timezone = 77, session_tz
+    plan.day_of = lambda one: day
+    one = plan.new(event_name, instance_id, day.replace(hour=hour))
+    assert asyncio.run(plan._save_one(one, 42)) == "added"
     return cog.conn.execute("SELECT timezone, next_notification FROM bear_notifications").fetchone()
 
 
@@ -137,6 +132,10 @@ def test_past_start_rolls_to_next_selected_weekday():
     start = datetime(2026, 10, 1, 14, 0)
     # Mon=0, Wed=2 -> next is Monday 12 Oct.
     assert first_future_occurrence(start, NOW, weekdays=[0, 2]) == datetime(2026, 10, 12, 14, 0)
+
+
+def test_start_on_another_weekday_moves_to_a_selected_one():
+    assert first_future_occurrence(datetime(2026, 10, 10, 14, 0), NOW, weekdays=[0, 2]) == datetime(2026, 10, 12, 14, 0)
 
 
 def test_past_start_without_repeat_moves_to_next_year():

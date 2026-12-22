@@ -162,6 +162,9 @@ class _Response:
     async def send_message(self, *args, **kwargs):
         self.messages.append((args, kwargs))
 
+    def is_done(self):
+        return False
+
 
 def _typed_member(nickname):
     from cogs.alliance_api_sync import NewMember
@@ -189,7 +192,7 @@ def _confirm_setup(monkeypatch, nickname):
 
 def test_bear_confirm_card_adds_the_member_with_the_given_name(monkeypatch):
     view, conn, matched = _confirm_setup(monkeypatch, "XTz")
-    assert "XTz" in view.build_embed().description
+    assert "XTz" in view.details()
 
     interaction = SimpleNamespace(user=SimpleNamespace(id=1), response=_Response())
     _run(lambda: view._on_confirm(interaction))
@@ -241,7 +244,7 @@ def test_bear_unknown_id_is_confirmed_by_the_api(monkeypatch):
     sent, probed = _offer(monkeypatch)
     card = sent[0][1]["view"]
     assert probed == [] and (card.kid, card.nickname, card.member.furnace_lv) == (245, "Delta", 45)
-    assert "Delta" in sent[0][1]["embed"].description
+    assert "Delta" in card.details()
 
 
 def test_bear_unknown_id_in_another_state_is_refused(monkeypatch):
@@ -286,7 +289,7 @@ def test_bear_confirm_card_stores_the_api_values(tmp_path, monkeypatch):
     view = _run(lambda: bt.PlayerAddConfirmView(
         view=parent, parent_message=None, row_id=0, fid=557, kid=member.kid,
         damage=1000, rank=3, raw_name="XT2", member=member))
-    assert "45" in view.build_embed().description
+    assert "45" in view.details()
 
     _run(lambda: view._on_confirm(SimpleNamespace(user=SimpleNamespace(id=1), response=_Response())))
     conn.close()
@@ -296,7 +299,7 @@ def test_bear_confirm_card_stores_the_api_values(tmp_path, monkeypatch):
 
 def test_bear_confirm_card_placeholder_says_how_to_rename(monkeypatch):
     view, _, _ = _confirm_setup(monkeypatch, None)
-    text = view.build_embed().description
+    text = view.details()
     assert "No name yet. You can rename them from the member list." in text and " - " not in text
 
 

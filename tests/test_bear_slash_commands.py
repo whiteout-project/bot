@@ -66,7 +66,7 @@ def test_player_history_without_records_replies(monkeypatch):
         cog, inter, alliance="5", player="7", hunting_trap=None))
 
     assert followups, "the no-records embed must actually be delivered"
-    assert followups[0].get("embed") is not None
+    assert "No hunts recorded" in followups[0]["view"].children[0].children[1].content
 
 
 def test_damage_view_rejects_malformed_date(monkeypatch):
@@ -98,17 +98,19 @@ def test_damage_view_without_chart_replies(monkeypatch):
     inter, sent, followups = _interaction()
 
     class _StubView:
+        has_data = True
+
         def __init__(self, *a, **k):
             pass
 
-    async def fake_process_view(**kwargs):
-        return SimpleNamespace(title="damage"), None  # embed but no chart file
+        async def render(self):
+            return None  # numbers but no chart file
 
     monkeypatch.setattr(bt, "BearDamageView", _StubView)
-    cog.data_submit = SimpleNamespace(process_view=fake_process_view)
+    cog.data_submit = None
 
     asyncio.run(bt.BearTrack.bear_damage_view.callback(
         cog, inter, alliance="5", hunting_trap=None,
         from_date=None, to_date=None))
 
-    assert followups, "embed without a chart must still be delivered"
+    assert followups, "numbers without a chart must still be delivered"

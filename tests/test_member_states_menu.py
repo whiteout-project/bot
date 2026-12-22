@@ -6,14 +6,12 @@ import types
 
 import pytest
 
+from v2_text import v2_text
+
 import cogs.alliance_member_states as ams
 from cogs.permission_handler import PermissionManager
 
 SETTINGS_OFF = {"enabled": False, "min": 1, "max": 900, "custom": False}
-
-
-def _labels(view):
-    return [getattr(c, "label", None) for c in view.children]
 
 
 def _cog(status=None):
@@ -51,27 +49,27 @@ def _hub(monkeypatch):
                         lambda: {"wrong": 2, "missing": 3, "unbound": 0, "bindable": 0})
     monkeypatch.setattr(ams.gsr, "get_scan_settings", lambda: SETTINGS_OFF)
 
-    async def build():
-        view = ams.StateManagementView(_cog(), 1)
-        embed = await view.build_embed()
-        return view, embed.description
+    return _screen(ams.StateManagementView)
 
+
+def _screen(view_class, cog=None):
+    """(the screen, its text)"""
+    async def build():
+        view = view_class(cog or _cog(), 1)
+        await view.build()
+        return view, v2_text(view)
     return asyncio.run(build())
 
 
-def test_hub_has_three_submenus_the_transfer_cap_and_back(monkeypatch):
-    view, text = _hub(monkeypatch)
-    assert _labels(view) == ["Members to Fix (5)", "Alliance States", "State Scan: Off",
-                             "Transfer Cap: Off", "Back"]
-    assert [c.row for c in view.children] == [0, 0, 1, 1, 2]
-    assert "**Members to Fix**" in text and "**State Scan**" in text and "**Transfer Cap**" in text
-    assert text.index("**State Scan**") < text.index("**Transfer Cap**")
+def _button(view, label):
+    return next(item for item in view.walk_children() if getattr(item, "label", None) == label)
 
 
-def test_hub_shows_the_transfer_cap_when_set(monkeypatch, transfer_cap):
+def test_hub_counts_what_needs_fixing(monkeypatch, transfer_cap):
     transfer_cap.cap = 25
     view, text = _hub(monkeypatch)
-    assert "Transfer Cap: 25%" in _labels(view) and "25%" in text
+    assert "2 with a wrong state, 3 without one" in text and "Every alliance has its state" in text
+    assert _button(view, "25%")
 
 
 @pytest.mark.parametrize("text,expected", [("", None), ("  ", None), ("25", 25), (" 5 ", 5), ("99", 99)])
@@ -88,10 +86,10 @@ def test_transfer_cap_modal_saves_and_refreshes_the_hub(monkeypatch, transfer_ca
     monkeypatch.setattr(PermissionManager, "is_admin", staticmethod(lambda uid: (True, True)))
     refreshed = []
 
-    async def refresh(interaction):
-        refreshed.append(interaction)
+    async def refresh(interaction, notice):
+        refreshed.append(notice)
 
-    parent = types.SimpleNamespace(original_user_id=1, last_result=None, refresh=refresh)
+    parent = types.SimpleNamespace(original_user_id=1, refresh=refresh)
     inter = types.SimpleNamespace(user=types.SimpleNamespace(id=1))
 
     async def submit(value):
@@ -102,21 +100,14 @@ def test_transfer_cap_modal_saves_and_refreshes_the_hub(monkeypatch, transfer_ca
     asyncio.run(submit("30"))
     asyncio.run(submit(""))
     assert transfer_cap.saved == [30, None] and len(refreshed) == 2
-    assert "no cap" in parent.last_result.lower()
+    assert "No cap" in refreshed[-1]
 
 
 def test_members_to_fix_buttons_follow_what_is_listed(monkeypatch):
     monkeypatch.setattr(ams.gsr, "members_to_fix", lambda: [(1, "Ann", None, "missing")])
-
-    async def build():
-        view = ams.MembersToFixView(_cog(), 1)
-        embed = await view.build_embed()
-        return {c.label: c.disabled for c in view.children if getattr(c, "label", None)}, embed.description
-
-    buttons, text = asyncio.run(build())
-    assert buttons["Dismiss Warnings"] is True        # nothing flagged as wrong
-    assert buttons["Use Alliance State"] is False
-    assert "Back" in buttons
+    view, _ = _screen(ams.MembersToFixView)
+    assert _button(view, "Dismiss").disabled        # nothing flagged as wrong
+    assert not _button(view, "Fill In").disabled
     assert "no state on file" in ams.MembersToFixView.option_description(1, None, "missing")
     assert "259" in ams.MembersToFixView.option_description(1, 259, "wrong")
 
@@ -126,16 +117,10 @@ def test_kingdom_scan_view_shows_toggle_state_and_range(monkeypatch):
                         lambda: {"enabled": True, "min": 100, "max": 2000, "custom": True})
     monkeypatch.setattr(ams.gsr, "scan_counts", lambda: (2, 3))
 
-    async def build():
-        view = ams.KingdomScanView(_cog(), 1)
-        embed = await view.build_embed()
-        return view, embed.description
-
-    view, text = asyncio.run(build())
-    toggle = next(c for c in view.children if getattr(c, "label", "").startswith("Auto-scan"))
-    assert toggle.label == "Auto-scan: On"
+    view, text = _screen(ams.KingdomScanView)
+    assert _button(view, "On")
     assert "100-2000" in text and "set by you" in text
-    assert "`2`" in text and "`1`" in text           # waiting 2, not found 1
+    assert "**Waiting:** 2 members" in text and "**Not found:** 1 member," in text
 
 
 def test_scan_lines_report_paused_and_progress():
@@ -181,8 +166,8 @@ def test_set_all_only_covers_members_with_a_wrong_kingdom(monkeypatch):
 
     async def run():
         view = ams.MembersToFixView(_cog(), 1)
-        await view.build_embed()
-        await view._on_set_all(types.SimpleNamespace(response=types.SimpleNamespace(send_modal=send_modal)))
+        await view.build()
+        await view._set_all(types.SimpleNamespace(response=types.SimpleNamespace(send_modal=send_modal)))
         return view
 
     asyncio.run(run())
@@ -232,11 +217,11 @@ def test_member_modal_uses_id_when_name_missing(monkeypatch):
 
     async def run():
         view = ams.MembersToFixView(_cog(), 1)
-        await view.build_embed()
+        await view.build()
         inter = types.SimpleNamespace(user=types.SimpleNamespace(id=1), data={"values": ["7"]},
                                       response=types.SimpleNamespace(send_modal=send_modal))
         monkeypatch.setattr(ams, "check_interaction_user", _allow)
-        await view._on_select(inter)
+        await view._pick(inter)
 
     asyncio.run(run())
     assert sent["modal"].nickname == "7"
@@ -259,63 +244,37 @@ def test_range_modal_is_blank_while_on_the_default_range():
     assert asyncio.run(build(True)) == ("100", "2000")
 
 
-def test_page_flip_reuses_loaded_rows():
+def test_page_flip_reuses_loaded_rows(monkeypatch):
     loads = []
+    monkeypatch.setattr(ams.gsr, "members_to_fix",
+                        lambda: loads.append(1) or [(n, f"P{n}", None, "missing") for n in range(60)])
 
-    def load():
-        loads.append(1)
-        return list(range(60))
+    async def edit_message(**kwargs):
+        pass
 
-    view = ams._PagedView.__new__(ams._PagedView)
-    view.rows, view._keep_rows = [], False
-    asyncio.run(view._rows(load))
-    view._keep_rows = True                      # what Prev/Next set
-    asyncio.run(view._rows(load))
-    assert len(loads) == 1
-    asyncio.run(view._rows(load))               # any other render reloads
-    assert len(loads) == 2
+    async def run():
+        inter = types.SimpleNamespace(response=types.SimpleNamespace(edit_message=edit_message, is_done=lambda: False))
+        view = ams.MembersToFixView(_cog(), 1)
+        await view.refresh(inter)
+        await view._turn(inter, 1)
+        assert len(loads) == 1 and _button(view, "Members 2/3")
+        await view.refresh(inter)               # any other render reloads
+        assert len(loads) == 2
+    asyncio.run(run())
 
 
 # --- Player Sync's API: Members to Fix looks states up there first --------------------------
 
 
-def _fix_text(monkeypatch, api_on):
+@pytest.mark.parametrize("api_on", [True, False])
+def test_members_to_fix_says_where_it_looks(monkeypatch, api_on):
     monkeypatch.setattr(ams.gsr, "members_to_fix", lambda: [(1, "Ann", 259, "wrong")])
 
     async def api():
         return api_on
-
     monkeypatch.setattr(ams, "api_available_async", api)
-
-    async def build():
-        return (await ams.MembersToFixView(_cog(), 1).build_embed()).description
-    return asyncio.run(build())
-
-
-def test_members_to_fix_says_the_scan_is_quick_with_the_api(monkeypatch):
-    text = _fix_text(monkeypatch, True)
-    assert "through your API" in text and "take hours" in text      # unknown members still probe
-    assert "Try state numbers" not in text
-
-
-def test_members_to_fix_without_the_api_keeps_the_probe_text(monkeypatch):
-    text = _fix_text(monkeypatch, False)
-    assert "Try state numbers" in text and "API" not in text
-
-
-def test_hub_points_to_the_api_when_it_is_set_up(monkeypatch):
-    monkeypatch.setattr(ams, "_hub_counts",
-                        lambda: {"wrong": 0, "missing": 1, "unbound": 0, "bindable": 0})
-    monkeypatch.setattr(ams.gsr, "get_scan_settings", lambda: SETTINGS_OFF)
-
-    async def build(api_on):
-        async def api():
-            return api_on
-        monkeypatch.setattr(ams, "api_available_async", api)
-        return (await ams.StateManagementView(_cog(), 1).build_embed()).description
-
-    assert "your API" in asyncio.run(build(True))
-    assert "API" not in asyncio.run(build(False))
+    _, text = _screen(ams.MembersToFixView)
+    assert ("Ask your API" in text) is api_on and ("can take hours" in text) is not api_on
 
 
 def test_scan_these_now_with_the_api_queues_the_scan_and_says_so(monkeypatch):
@@ -327,15 +286,16 @@ def test_scan_these_now_with_the_api_queues_the_scan_and_says_so(monkeypatch):
     async def api():
         return True
 
-    async def edit(interaction, **kw):
-        pass
-
     monkeypatch.setattr(ams, "api_available_async", api)
-    monkeypatch.setattr(ams, "safe_edit_message", edit)
     view = ams.MembersToFixView(cog, 1)
-    asyncio.run(view._on_scan(types.SimpleNamespace()))
+    notices = []
+
+    async def refresh(interaction, notice):
+        notices.append(notice)
+    view.refresh = refresh
+    asyncio.run(view._scan(types.SimpleNamespace()))
     assert queued == ["now"]
-    assert "through your API" in view.last_result
+    assert "through your API" in notices[0]
 
 
 def test_scan_these_now_waits_for_tomorrow_when_the_api_limit_is_used_up(monkeypatch, api_limit):
@@ -345,13 +305,14 @@ def test_scan_these_now_waits_for_tomorrow_when_the_api_limit_is_used_up(monkeyp
     cog.queue_kingdom_scan = lambda mode: queued.append(mode) or 1
     api_limit.spent = True
 
-    async def edit(interaction, **kw):
-        pass
-
-    monkeypatch.setattr(ams, "safe_edit_message", edit)
     view = ams.MembersToFixView(cog, 1)
-    asyncio.run(view._on_scan(types.SimpleNamespace()))
-    assert queued == [] and "daily request limit" in view.last_result
+    notices = []
+
+    async def refresh(interaction, notice):
+        notices.append(notice)
+    view.refresh = refresh
+    asyncio.run(view._scan(types.SimpleNamespace()))
+    assert queued == [] and "daily request limit" in notices[0]
 
 
 def test_state_scan_screen_mentions_auto_sync_and_the_api_limit(monkeypatch, api_limit):
@@ -365,7 +326,9 @@ def test_state_scan_screen_mentions_auto_sync_and_the_api_limit(monkeypatch, api
         monkeypatch.setattr(ams, "api_available_async", api)
         cog = _cog()
         api_limit.spent = spent
-        return (await ams.KingdomScanView(cog, 1).build_embed()).description
+        view = ams.KingdomScanView(cog, 1)
+        await view.build()
+        return v2_text(view)
 
     assert "Auto Sync" in asyncio.run(build(False))
     assert "Auto Sync" not in asyncio.run(build(False, api_on=False))

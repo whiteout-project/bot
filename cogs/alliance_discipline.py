@@ -8,7 +8,9 @@ from datetime import datetime, timedelta, timezone
 import discord
 from discord.utils import escape_markdown
 
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout, count_text
+from . import ui_v2
+from .alliance_menu import may_manage
+from .pimp_my_bot import theme, menu_timeout, count_text
 
 logger = logging.getLogger('alliance')
 
@@ -99,25 +101,18 @@ def _summary(record) -> str:
     return f"{text} · {record['event']}" if record["event"] else text
 
 
-def _record_lines(number, record) -> list[str]:
+def _record_text(number, record) -> str:
     icon = theme.warnIcon if record["active"] else theme.hourglassIcon
-    expiry = (f"expires {record['expires_at'][:10]}" if record["active"] else f"expired {record['expires_at'][:10]}"
-              ) if record["expires_at"] else "no expiry"
-    lines = [f"**{number}.** {icon} {escape_markdown(_summary(record))}",
-             f"└ {record['created_at'][:10]} by <@{record['created_by']}> · {expiry}"]
-    if record["notes"]:
-        lines.append(f"└ _{escape_markdown(record['notes'])}_")
-    return lines
-
-
-def _may_manage(user_id, guild_id, alliance_id) -> bool:
-    from .bot_main_menu import _can_manage_alliance
-    return _can_manage_alliance(user_id, guild_id, alliance_id)
+    expiry = (f"{'expires' if record['active'] else 'expired'} {record['expires_at'][:10]}" if record["expires_at"]
+              else "no expiry")
+    text = (f"**{number}.** {icon} {escape_markdown(_summary(record))}\n"
+            f"-# {record['created_at'][:10]} by <@{record['created_by']}> · {expiry}")
+    return text + (f"\n-# {escape_markdown(' '.join(record['notes'].split()))}" if record["notes"] else "")
 
 
 class DisciplineFormModal(discord.ui.Modal):
     def __init__(self, log_view: "DisciplineLogView", prefill: dict):
-        super().__init__(title="Log Discipline", timeout=menu_timeout())
+        super().__init__(title="Add Note", timeout=menu_timeout())
         self.log_view = log_view
         self.reason = self._select(REASONS, prefill.get("reason", REASONS[0]))
         self.action = self._select(ACTIONS, ACTIONS[0])
@@ -152,12 +147,12 @@ class DisciplineFormModal(discord.ui.Modal):
         await view.refresh(interaction, f"{theme.verifiedIcon} Logged: {action} for {reason}.")
 
 
-class DisciplineLogView(discord.ui.View):
+class DisciplineLogView(ui_v2.MenuLayout):
     """One member's discipline notes for one alliance."""
 
     def __init__(self, user_id, alliance_id, fid, name, *, on_back=None, on_change=None, prefill=None):
         super().__init__(timeout=menu_timeout())
-        self.user_id = user_id
+        self.original_user_id = user_id
         self.alliance_id = alliance_id
         self.fid = int(fid)
         self.name = name
@@ -169,94 +164,51 @@ class DisciplineLogView(discord.ui.View):
         self.picked = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.user_id and await asyncio.to_thread(
-                _may_manage, interaction.user.id, interaction.guild_id, self.alliance_id):
-            return True
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} Only the alliance admin who opened this log can use it.", ephemeral=True)
-        return False
-
-    async def load(self):
-        self.records = await asyncio.to_thread(member_records, self.alliance_id, self.fid)
-        if self.picked not in {record["id"] for record in self._shown()}:
-            self.picked = None
-        self._build_components()
+        return await super().interaction_check(interaction) and await may_manage(interaction, self.alliance_id)
 
     def _shown(self) -> list[dict]:
         records = self.records if self.show_expired else [r for r in self.records if r["active"]]
         return records[:SHOWN_LIMIT]
 
-    def _expired_count(self) -> int:
-        return sum(not record["active"] for record in self.records)
-
-    def build_embed(self, notice: str | None = None) -> discord.Embed:
-        lines = [notice, ""] if notice else []
-        lines += [
-            f"Warnings and kicks noted for **{escape_markdown(self.name)}** (`{self.fid}`).",
-            "Only alliance admins see them.",
-            "",
-            "**Actions**",
-            theme.upperDivider,
-            f"{theme.addIcon} **Log**",
-            "└ Add a warning, kick or other note",
-            "",
-            f"{theme.archiveIcon} **Expired**",
-            "└ Also list notes past their expiry date",
-            "",
-            f"{theme.trashIcon} **Remove**",
-            "└ Delete the picked note",
-            theme.lowerDivider,
-            "",
-            "**Notes**",
-            theme.upperDivider,
-        ]
+    async def load(self, notice: str = ""):
+        self.records = await asyncio.to_thread(member_records, self.alliance_id, self.fid)
         shown = self._shown()
-        if not shown:
-            lines.append("No active notes.")
-        for number, record in enumerate(shown, start=1):
-            lines += _record_lines(number, record)
-        hidden_expired = 0 if self.show_expired else self._expired_count()
-        if hidden_expired:
-            lines.append(f"{theme.hourglassIcon} {count_text(hidden_expired, 'expired note')} hidden")
-        lines.append(theme.lowerDivider)
-        return discord.Embed(title=f"{theme.warnIcon} Discipline Log - {escape_markdown(self.name)}",
-                             description="\n".join(lines), color=theme.emColor1)
-
-    def _build_components(self):
-        self.clear_items()
-        shown = self._shown()
+        if self.picked not in {record["id"] for record in shown}:
+            self.picked = None
+        expired = sum(not record["active"] for record in self.records)
+        blocks = [ui_v2.listing([_record_text(n, record) for n, record in enumerate(shown, 1)]) if shown
+                  else ui_v2.text("No active notes.")]
         if shown:
-            options = [discord.SelectOption(label=f"{number}. {_summary(record)}"[:100], value=str(record["id"]),
-                                            description=f"Logged {record['created_at'][:10]}",
-                                            default=record["id"] == self.picked)
-                       for number, record in enumerate(shown, start=1)]
-            picker = discord.ui.Select(placeholder="Pick a note to remove...", options=options, row=0)
-            picker.callback = self._on_pick
-            self.add_item(picker)
-        buttons = [
-            ("Log", theme.addIcon, discord.ButtonStyle.success, False, self._on_log),
-            (f"Expired: {'On' if self.show_expired else 'Off'}", theme.archiveIcon,
-             discord.ButtonStyle.success if self.show_expired else discord.ButtonStyle.secondary,
-             not self._expired_count(), self._on_toggle_expired),
-            ("Remove", theme.trashIcon, discord.ButtonStyle.danger, self.picked is None, self._on_remove),
-        ]
-        if self.on_back:
-            buttons.append(("Back", theme.backIcon, discord.ButtonStyle.secondary, False, self._on_back))
-        for label, emoji, style, disabled, callback in buttons:
-            button = discord.ui.Button(label=label, emoji=emoji, style=style, disabled=disabled, row=1)
-            button.callback = callback
-            self.add_item(button)
+            blocks.append(ui_v2.select("Pick a note to remove…", [
+                discord.SelectOption(label=f"{n}. {_summary(record)}"[:100], value=str(record["id"]),
+                                     description=f"Logged {record['created_at'][:10]}",
+                                     default=record["id"] == self.picked)
+                for n, record in enumerate(shown, 1)], self._on_pick))
+        if expired:
+            blocks += [ui_v2.separator(), ui_v2.setting_row(
+                theme.hourglassIcon, "Expired Notes", f"{count_text(expired, 'note')} past the expiry date",
+                ui_v2.button("Hide" if self.show_expired else "Show", self._on_toggle_expired))]
+        self.show(
+            ui_v2.header(theme.warnIcon, f"Discipline Log · {escape_markdown(self.name)}"),
+            ui_v2.text(f"ID `{self.fid}` · Only alliance admins see these notes" + (f"\n{notice}" if notice else "")),
+            ui_v2.separator(), *blocks, ui_v2.separator(),
+            ui_v2.row(
+                *([ui_v2.button("Back", self._on_back, emoji=theme.backIcon)] if self.on_back else []),
+                ui_v2.button("Add Note", self._on_log, emoji=theme.addIcon, style=discord.ButtonStyle.success),
+                ui_v2.button("Remove", self._on_remove, emoji=theme.trashIcon, style=discord.ButtonStyle.danger,
+                             disabled=self.picked is None)))
 
-    async def show(self, interaction: discord.Interaction, *, ephemeral=False):
+    async def open(self, interaction: discord.Interaction, *, private=False):
+        """Shows the log on the clicked message, or in a private message of its own."""
         await self.load()
-        if ephemeral:
-            await interaction.response.send_message(embed=self.build_embed(), view=self, ephemeral=True)
+        if private:
+            await interaction.response.send_message(view=self, ephemeral=True, allowed_mentions=ui_v2.NO_PINGS)
         else:
-            await safe_edit_message(interaction, embed=self.build_embed(), view=self, content=None)
+            await self.display(interaction)
 
-    async def refresh(self, interaction: discord.Interaction, notice: str | None = None, changed=True):
-        await self.load()
-        await safe_edit_message(interaction, embed=self.build_embed(notice), view=self, content=None)
+    async def refresh(self, interaction: discord.Interaction, notice: str = "", changed=True):
+        await self.load(notice)
+        await self.display(interaction)
         if changed and self.on_change:
             await self.on_change()
 

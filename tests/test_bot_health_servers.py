@@ -3,6 +3,7 @@ import asyncio
 import types
 
 from cogs import bot_health
+from v2_text import v2_text
 
 
 class _Guild:
@@ -27,7 +28,7 @@ def _interaction(user_id):
         sent.append((text, ephemeral))
 
     return types.SimpleNamespace(user=types.SimpleNamespace(id=user_id),
-                                 response=types.SimpleNamespace(send_message=send_message)), sent
+                                 response=types.SimpleNamespace(send_message=send_message, is_done=lambda: False)), sent
 
 
 def test_lists_every_server_and_offers_all_but_the_current_one(monkeypatch):
@@ -36,12 +37,10 @@ def test_lists_every_server_and_offers_all_but_the_current_one(monkeypatch):
 
     async def run():
         view = bot_health.ServersView(_cog(guilds), current_guild_id=3)
-        embed = await view.build_embed()
-        select = next(c for c in view.children if hasattr(c, "options"))
-        return embed, select
+        await view.load()
+        return v2_text(view), next(item for item in view.walk_children() if hasattr(item, "options"))
 
-    embed, select = asyncio.run(run())
-    text = embed.description
+    text, select = asyncio.run(run())
     assert text.index("alpha") < text.index("Mike") < text.index("Zulu")
     assert "**Mike** (this server)" in text
     assert "1 member, 3 alliances" in text and "40 members, 0 alliances" in text

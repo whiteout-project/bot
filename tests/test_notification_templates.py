@@ -212,21 +212,6 @@ def test_resetting_a_phase_restores_that_phase_default(make_templates_cog):
     assert restored["template_name"].startswith(f"{PHASE_EVENT} - ")
 
 
-def test_browser_pages_stay_within_discord_limits(make_templates_cog):
-    cog = make_templates_cog()
-    rows = cog.get_templates_by_event_type()
-    view = templates.TemplateBrowseView.__new__(templates.TemplateBrowseView)
-    view.templates = rows
-    view.page_size = 10
-    view.total_pages = (len(rows) + view.page_size - 1) // view.page_size
-
-    assert view.total_pages == 2
-    assert view.page_size <= 25
-    for page in range(view.total_pages):
-        page_rows = rows[page * view.page_size:(page + 1) * view.page_size]
-        assert 0 < len(page_rows) <= 25
-
-
 def test_browser_lists_sub_events_under_their_parent(make_templates_cog):
     cog = make_templates_cog()
     names = [t["template_name"] for t in cog.get_templates_by_event_type()]

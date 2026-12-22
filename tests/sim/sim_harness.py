@@ -17,6 +17,7 @@ import simcord
 REPO = Path(__file__).resolve().parents[2]
 MAIN_SOURCE = (REPO / "main.py").read_text(encoding="utf-8")
 
+MAX_COMPONENTS, MAX_CHARACTERS = 40, 4000
 WAY_OUT_LABELS = ("Back", "Main Menu")
 SETTINGS_TITLE = "Settings Menu"
 ALLIANCE_ID = 1
@@ -62,6 +63,17 @@ def seed_alliance(guild_id: int) -> None:
                        [(fid, name, level, str(ALLIANCE_ID)) for fid, name, level in MEMBERS])
 
 
+def seed_big_server(guild_id: int) -> None:
+    """30 alliances of 100 members with names as long as the game allows, to test Discord's limits."""
+    names = [(100 + n, f"Alliance {n:02d} With A Long Name"[:32], guild_id) for n in range(30)]
+    members = [(20000 + a * 100 + n, f"Player{a:02d}{n:02d}LongName", 30, str(alliance))
+               for a, (alliance, _, _) in enumerate(names) for n in range(100)]
+    with closing(sqlite3.connect("db/alliance.sqlite")) as db, db:
+        db.executemany("INSERT INTO alliance_list (alliance_id, name, discord_server_id) VALUES (?, ?, ?)", names)
+    with closing(sqlite3.connect("db/users.sqlite")) as db, db:
+        db.executemany("INSERT INTO users (fid, nickname, furnace_lv, kid, alliance) VALUES (?, ?, ?, 1, ?)", members)
+
+
 @dataclass
 class Sim:
     env: simcord.Env
@@ -90,16 +102,24 @@ class Sim:
         return simcord.results.to_discord_message(self.env, stored)
 
     async def click(self, message: discord.Message, label: str, user: str = "owner") -> Click:
+        """Clicks a button by its label, or the button beside an entry by the entry's name."""
+        if label in entries(message):
+            return await self.click_setting(message, label, user)
         return await self._interact(self.users[user].click(message, label=label))
 
+    async def click_setting(self, message: discord.Message, name: str, user: str = "owner") -> Click:
+        """Clicks the button beside a setting on a v2 screen."""
+        custom_id = setting_button(message, name).custom_id
+        return await self._interact(self.users[user].click(message, custom_id=custom_id))
+
     async def select(self, message: discord.Message, placeholder: str, option: str, user: str = "owner") -> Click:
-        menu = next(item for row in message.components for item in row.children
+        menu = next(item for row in rows(message) for item in row.children
                     if getattr(item, "placeholder", None) == placeholder)
         value = next(o.value for o in menu.options if o.label == option)
         return await self._interact(self.users[user].select(message, [value], custom_id=menu.custom_id))
 
     async def walk(self, *steps: str, user: str = "owner") -> discord.Message:
-        """Clicks through menus from /settings; each step is a button label."""
+        """Clicks through menus from /settings; each step is a button label or an entry's name."""
         message = await self.open_settings(user)
         for label in steps:
             click = await self.click(message, label, user=user)
@@ -149,12 +169,14 @@ class Click:
 
 def screen_problems(message: discord.Message, ephemeral: bool) -> list[str]:
     found = []
+    if message.flags.components_v2:
+        found += limit_problems(message)
     if message.embeds and message.content:
         found.append(f"text above the embed: {message.content[:60]!r}")
-    if not ephemeral and not message.embeds:
+    if not ephemeral and not message.embeds and not message.flags.components_v2:
         found.append(f"public message without an embed: {message.content[:60]!r}")
-    if message.embeds and not title(message):
-        found.append("embed has no title")
+    if (message.embeds or message.flags.components_v2) and not title(message):
+        found.append("menu has no title")
     if ephemeral and way_out(message):
         found.append(f"ephemeral message has a {way_out(message)} button")
     if not ephemeral and not way_out(message) and not title(message).endswith(SETTINGS_TITLE):
@@ -175,9 +197,61 @@ def modal_fields(shown: Click) -> dict[str, str]:
     return fields
 
 
+def _walk(components):
+    for component in components:
+        yield component
+        yield from _walk(getattr(component, "children", []))
+        accessory = getattr(component, "accessory", None)
+        if accessory is not None:
+            yield accessory
+
+
+def limit_problems(message: discord.Message) -> list[str]:
+    """Discord refuses a v2 message over these limits."""
+    parts = list(_walk(message.components))
+    characters = sum(len(p.content) for p in parts if isinstance(p, discord.TextDisplay))
+    found = []
+    if len(parts) > MAX_COMPONENTS:
+        found.append(f"{len(parts)} components, the limit is {MAX_COMPONENTS}")
+    if characters > MAX_CHARACTERS:
+        found.append(f"{characters} characters, the limit is {MAX_CHARACTERS}")
+    return found
+
+
+def rows(message: discord.Message) -> list[discord.ActionRow]:
+    """The button and dropdown rows, whether the menu is v2 or an embed."""
+    return [part for part in _walk(message.components) if isinstance(part, discord.ActionRow)]
+
+
+def text(message: discord.Message) -> str:
+    """Everything a v2 menu says."""
+    return "\n".join(p.content for p in _walk(message.components) if isinstance(p, discord.TextDisplay))
+
+
+def setting_button(message: discord.Message, name: str) -> discord.Button:
+    """The button beside a setting on a v2 screen."""
+    return next(part.accessory for part in _walk(message.components)
+                if isinstance(part, discord.SectionComponent) and f"**{name}**" in part.children[0].content)
+
+
+def entries(message: discord.Message, *, enabled_only: bool = False) -> list[str]:
+    """The names of a v2 screen's rows that have a button beside them."""
+    return [re.search(r"\*\*(.+?)\*\*", part.children[0].content).group(1) for part in _walk(message.components)
+            if isinstance(part, discord.SectionComponent) and isinstance(part.accessory, discord.Button)
+            and not (enabled_only and part.accessory.disabled)]
+
+
+def clickable(message: discord.Message) -> list[str]:
+    """Everything a user can click, by the name Sim.click takes."""
+    beside = {id(part.accessory) for part in _walk(message.components) if isinstance(part, discord.SectionComponent)}
+    return entries(message, enabled_only=True) + [
+        part.label for part in _walk(message.components)
+        if getattr(part, "label", None) and not part.disabled and id(part) not in beside]
+
+
 def labels(message: discord.Message, *, enabled_only: bool = False) -> list[str]:
-    return [item.label for row in message.components for item in row.children
-            if getattr(item, "label", None) and not (enabled_only and item.disabled)]
+    return [part.label for part in _walk(message.components)
+            if getattr(part, "label", None) and not (enabled_only and part.disabled)]
 
 
 def way_out(message: discord.Message) -> str | None:
@@ -185,6 +259,8 @@ def way_out(message: discord.Message) -> str | None:
 
 
 def title(message: discord.Message) -> str:
+    if message.flags.components_v2:
+        return next((line[3:] for line in text(message).splitlines() if line.startswith("## ")), "")
     return message.embeds[0].title or "" if message.embeds else ""
 
 
@@ -207,6 +283,20 @@ def seed_admins(sim: Sim, scenario: str) -> None:
     sim.users["member"] = sim.guild.add_member(sim.env.create_user("plain-member"))
 
 
+def keep_private_messages_private(env: simcord.Env) -> None:
+    """Discord lets an edit change only the embed-suppression and v2 flags. SimCord replaces them all, which
+    turns a private menu public as soon as it becomes v2."""
+    backend, edit = env.backend, env.backend.edit_message
+
+    def edit_message(channel_id, message_id, fields, *args, **kwargs):
+        if fields.get("flags") is not None:
+            old = backend.get_message(channel_id, message_id).flags
+            fields = {**fields, "flags": int(fields["flags"]) | (old & discord.MessageFlags.ephemeral.flag)}
+        return edit(channel_id, message_id, fields, *args, **kwargs)
+
+    backend.edit_message = edit_message
+
+
 def _forget_cogs() -> None:
     for name in [m for m in sys.modules if m == "cogs" or m.startswith("cogs.")]:
         del sys.modules[name]
@@ -221,6 +311,7 @@ async def running(scenario: str = "populated", *, bot_admin: bool = True):
     bot = commands.Bot(command_prefix="/", intents=intents)
     try:
         async with simcord.run(bot) as env:
+            keep_private_messages_private(env)
             for cog in production_cogs():
                 await bot.load_extension(f"cogs.{cog}")
             await bot.tree.sync()
@@ -228,8 +319,10 @@ async def running(scenario: str = "populated", *, bot_admin: bool = True):
             sim = Sim(env, bot, guild, guild.create_text_channel("general"))
             if bot_admin:
                 grant_bot_administrator(env, guild, bot)
-            if scenario == "populated":
+            if scenario != "empty":
                 seed_alliance(guild.id)
+            if scenario == "big":
+                seed_big_server(guild.id)
             seed_admins(sim, scenario)
             await env.settle()
             yield sim

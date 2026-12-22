@@ -8,8 +8,8 @@ import asyncio
 import sqlite3
 import logging
 from datetime import datetime
-from .pimp_my_bot import theme, menu_timeout
-from . import minister_reminders
+from .pimp_my_bot import count_text, require_global_admin, theme
+from . import minister_reminders, ui_v2
 from .minister_signup import (
     DAY_CHANNEL_CONTEXTS, DAYS, alliance_name, apply_new_setup_defaults, book_slot, booking_text, ensure_signup_schema,
     free_day, free_slot, get_reference, list_booked_line, list_style, member_alliance, normalise_tag, player_name,
@@ -47,123 +47,9 @@ def day_slots(conn: sqlite3.Connection, guild_id: int) -> list[str]:
     return time_slots(get_reference(conn, guild_id, "slot_mode") or 0)
 
 
-class ChannelSelectView(discord.ui.View):
-    def __init__(self, bot, context: str):
-        super().__init__(timeout=menu_timeout())
-        self.add_item(ChannelSelect(bot, context))
-
-class ChannelSelect(discord.ui.ChannelSelect):
-    def __init__(self, bot, context: str):
-        self.bot = bot
-        self.context = context
-
-        super().__init__(
-            placeholder="Select a channel...",
-            channel_types=DAY_CHANNEL_TYPES if context in DAY_CHANNEL_CONTEXTS else LOG_CHANNEL_TYPES,
-            min_values=1,
-            max_values=1
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
-            return
-        selected_channel = self.values[0]
-        channel_id = selected_channel.id
-        guild = interaction.guild
-        guild_id = guild.id
-
-        svs_conn = sqlite3.connect("db/svs.sqlite")
-        try:
-            if self.context in DAY_CHANNEL_CONTEXTS:
-                # Get the activity name from the context (e.g., "Construction Day channel" -> "Construction Day")
-                activity_name = self.context.replace(" channel", "")
-                # Get the old channel ID if it exists
-                old_channel_id = get_reference(svs_conn, guild_id, self.context)
-                
-                if old_channel_id is not None:
-                    # Get the message ID for this activity
-                    message_id = get_reference(svs_conn, guild_id, activity_name)
-                    
-                    if message_id is not None and old_channel_id != channel_id:
-                        # Delete the old message if channel has changed
-                        old_channel = guild.get_channel(old_channel_id)
-                        if old_channel:
-                            try:
-                                old_message = await old_channel.fetch_message(message_id)
-                                await old_message.delete()
-                            except Exception:
-                                pass  # Message might already be deleted
-                        
-                        # Remove the message reference so it will be recreated in the new channel
-                        remove_reference(svs_conn, guild_id, activity_name)
-
-            set_reference(svs_conn, guild_id, self.context, channel_id)
-            if self.context in DAY_CHANNEL_CONTEXTS:
-                apply_new_setup_defaults(svs_conn, guild_id)
-
-            # Check if this is being called from the minister menu system
-            minister_menu_cog = self.bot.get_cog("MinisterMenu")
-            if minister_menu_cog and self.context.endswith("channel"):
-                # Return to channel configuration menu with confirmation
-                embed = discord.Embed(
-                    title=f"{theme.editListIcon} Channel Setup",
-                    description=(
-                        f"{theme.verifiedIcon} **{self.context}** set to <#{channel_id}>\n\n"
-                        f"Configure channels for minister scheduling:\n\n"
-                        f"**Channel Types**\n"
-                        f"{theme.upperDivider}\n"
-                        f"{theme.settingsIcon} **Construction Channel** - Shows available Construction Day slots\n"
-                        f"{theme.searchIcon} **Research Channel** - Shows available Research Day slots\n"
-                        f"{theme.allianceIcon} **Training Channel** - Shows available Training Day slots\n"
-                        f"{theme.documentIcon} **Log Channel** - Receives add/remove notifications\n"
-                        f"{theme.lowerDivider}\n\n"
-                        f"Select a channel type to configure:"
-                    ),
-                    color=theme.emColor3
-                )
-
-                # Get the ChannelConfigurationView from minister_menu
-                import sys
-                minister_menu_module = minister_menu_cog.__class__.__module__
-                ChannelConfigurationView = getattr(sys.modules[minister_menu_module], 'ChannelConfigurationView')
-                
-                view = ChannelConfigurationView(self.bot, minister_menu_cog)
-                
-                await interaction.response.edit_message(
-                    content=None,
-                    embed=embed,
-                    view=view
-                )
-            else:
-                # Fallback for other contexts
-                await interaction.response.edit_message(
-                    content=f"{theme.verifiedIcon} `{self.context}` set to <#{channel_id}>.\n\nChannel configured successfully!",
-                    view=None
-                )
-            await self.after_channel_saved(interaction)
-
-        except Exception as e:
-            try:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Failed to update:\n```{e}```",
-                    ephemeral=True
-                )
-            except discord.InteractionResponded:
-                await interaction.followup.send(
-                    f"{theme.deniedIcon} Failed to update:\n```{e}```",
-                    ephemeral=True
-                )
-        finally:
-            svs_conn.close()
-
-    async def after_channel_saved(self, interaction: discord.Interaction):
-        post = self.bot.get_cog("MinisterPost")
-        if self.context in DAY_CHANNEL_CONTEXTS and post and interaction.guild:
-            await post.refresh_days(interaction.guild.id, [self.context.removesuffix(" channel")])
-
 LEADER_SOURCE = "leader"
+LOG_CHANNEL = "minister log channel"
+PART_LIMIT = 3700  # a message holds 4000 characters
 TAG_REFUSED = "Please enter the alliance tag as shown in the game: exactly 3 letters or digits."
 
 
@@ -177,8 +63,21 @@ def booking_tag(conn: sqlite3.Connection, fid: int, typed: str | None) -> str | 
 
 
 
-async def send_text(interaction: discord.Interaction, text: str, **kwargs):
-    await interaction.followup.send(embed=discord.Embed(description=text, color=theme.emColor1), **kwargs)
+async def send_text(interaction: discord.Interaction, text: str):
+    await send_page(interaction, ui_v2.page(ui_v2.text(text)))
+
+
+async def send_page(interaction: discord.Interaction, layout: ui_v2.MenuLayout):
+    """The answer to a slash command that was deferred. The names in it don't ping anyone."""
+    await interaction.followup.send(view=layout, allowed_mentions=ui_v2.NO_PINGS)
+
+
+def clear_page(conn: sqlite3.Connection, interaction: discord.Interaction, day: str, on_confirm,
+               on_back) -> ui_v2.ConfirmPage:
+    booked = conn.execute("SELECT COUNT(*) FROM appointments WHERE guild_id = ? AND appointment_type = ?",
+                          (interaction.guild.id, day)).fetchone()[0]
+    return ui_v2.ConfirmPage(f"Clear {day}?", f"This removes {count_text(booked, 'booking')}. The minister log "
+                             "keeps a copy of the schedule.", "Clear", on_confirm, on_back, user_id=interaction.user.id)
 
 
 class MinisterSchedule(commands.Cog):
@@ -546,9 +445,40 @@ class MinisterSchedule(commands.Cog):
 
         return messages
 
-    # handler to get minister channel
-    async def get_channel_id(self, context: str, guild_id: int):
-        return get_reference(self.svs_conn, guild_id, context)
+    async def save_channel(self, guild: discord.Guild, context: str, channel_id: int | None):
+        """Moves a day's post or the log to another channel, or removes it. Bookings always stay."""
+        day = context.removesuffix(" channel") if context in DAY_CHANNEL_CONTEXTS else None
+        old_channel_id = get_reference(self.svs_conn, guild.id, context)
+        if day and old_channel_id and old_channel_id != channel_id:
+            await self.delete_day_post(guild, day, old_channel_id)
+        if channel_id is None:
+            remove_reference(self.svs_conn, guild.id, context)
+            self.svs_conn.commit()
+            return
+        set_reference(self.svs_conn, guild.id, context, channel_id)
+        if day:
+            apply_new_setup_defaults(self.svs_conn, guild.id)
+            if self.post():
+                await self.post().refresh_days(guild.id, [day])
+
+    async def delete_day_post(self, guild: discord.Guild, day: str, channel_id: int):
+        message_id, channel = get_reference(self.svs_conn, guild.id, day), guild.get_channel(channel_id)
+        if message_id and channel:
+            try:
+                await channel.get_partial_message(message_id).delete()
+            except discord.HTTPException as e:
+                logger.info(f"Minister schedule: the old {day} post could not be deleted: {e}")
+        remove_reference(self.svs_conn, guild.id, day)
+        self.svs_conn.commit()
+
+    async def has_channels(self, interaction: discord.Interaction, *contexts: str) -> bool:
+        """Opens Channel Setup when one of these channels isn't picked yet or was deleted."""
+        missing = [context for context in contexts if interaction.guild.get_channel(
+            get_reference(self.svs_conn, interaction.guild.id, context) or 0) is None]
+        if missing:
+            names = " and a ".join(context.replace("minister log", "log") for context in missing)
+            await self.bot.get_cog("MinisterMenu").show_channel_setup_menu(interaction, f"Pick a {names} first.")
+        return not missing
 
     async def log_and_clear_day(self, guild_id: int, appointment_type: str) -> int:
         booked = self.booked_times(guild_id, appointment_type)
@@ -556,10 +486,9 @@ class MinisterSchedule(commands.Cog):
         header = f"**Previous {appointment_type} schedule** (before clearing):"
         post = self.post()
         if post is not None:
-            # Embed descriptions hold 4096 characters, so a long schedule goes out in parts
-            for index, chunk in enumerate(self.split_message_content(header, time_list, max_length=4000)):
+            for index, chunk in enumerate(self.split_message_content(header, time_list, max_length=PART_LIMIT)):
                 title = f"Cleared {appointment_type}" if index == 0 else f"Cleared {appointment_type} (continued)"
-                await post.post_log(guild_id, discord.Embed(title=title, description=chunk, color=discord.Color.orange()))
+                await post.send_log(guild_id, title, chunk, color="emColor4")
         free_day(self.svs_conn, guild_id, appointment_type)
         return len(booked)
 
@@ -578,45 +507,11 @@ class MinisterSchedule(commands.Cog):
             return
 
         await interaction.response.defer(ephemeral=True)
-        guild = interaction.guild
-        guild_id = guild.id
+        guild_id = interaction.guild.id
 
         try:
-            # Check minister and log channels
-            channel_context = f"{appointment_type} channel"
-            log_context = "minister log channel"
-
-            channel_id = await self.get_channel_id(channel_context, guild_id)
-            log_channel_id = await self.get_channel_id(log_context, guild_id)
-
-            channel = guild.get_channel(channel_id) if channel_id else None
-            log_channel = guild.get_channel(log_channel_id) if log_channel_id else None
-
-            if not channel:
-                try:
-                    await send_text(interaction,
-                        f"Please select a channel to use for `{appointment_type}` notifications:",
-                        view=ChannelSelectView(self.bot, channel_context)
-                    )
-                    return
-                except Exception as e:
-                    logger.error(f"Failed to select channel: {e}")
-                    print(f"Failed to select channel: {e}")
-                    await send_text(interaction, f"Could not select the channel: {e}")
-                    return
-
-            if not log_channel:
-                try:
-                    await send_text(interaction,
-                        f"Please select a log channel to use:",
-                        view=ChannelSelectView(self.bot, log_context)
-                    )
-                    return
-                except Exception as e:
-                    logger.error(f"Failed to select channel: {e}")
-                    print(f"Failed to select channel: {e}")
-                    await send_text(interaction, f"Could not select the channel: {e}")
-                    return
+            if not await self.has_channels(interaction, f"{appointment_type} channel", LOG_CHANNEL):
+                return
 
             slot_mode = get_reference(self.svs_conn, guild_id, "slot_mode") or 0
 
@@ -717,45 +612,11 @@ class MinisterSchedule(commands.Cog):
             await interaction.response.send_message("You do not have permission to use this command.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
-        guild = interaction.guild
-        guild_id = guild.id
+        guild_id = interaction.guild.id
 
         try:
-            # Check minister and log channels
-            channel_context = f"{appointment_type} channel"
-            log_context = "minister log channel"
-
-            channel_id = await self.get_channel_id(channel_context, guild_id)
-            log_channel_id = await self.get_channel_id(log_context, guild_id)
-
-            channel = guild.get_channel(channel_id) if channel_id else None
-            log_channel = guild.get_channel(log_channel_id) if log_channel_id else None
-
-            if not channel:
-                try:
-                    await send_text(interaction,
-                        f"Please select a channel to use for `{appointment_type}` notifications:",
-                        view=ChannelSelectView(self.bot, channel_context)
-                    )
-                    return
-                except Exception as e:
-                    logger.error(f"Failed to select channel: {e}")
-                    print(f"Failed to select channel: {e}")
-                    await send_text(interaction, f"Could not select the channel: {e}")
-                    return
-
-            if not log_channel:
-                try:
-                    await send_text(interaction,
-                        f"Please select a log channel to use:",
-                        view=ChannelSelectView(self.bot, log_context)
-                    )
-                    return
-                except Exception as e:
-                    logger.error(f"Failed to select channel: {e}")
-                    print(f"Failed to select channel: {e}")
-                    await send_text(interaction, f"Could not select the channel: {e}")
-                    return
+            if not await self.has_channels(interaction, f"{appointment_type} channel", LOG_CHANNEL):
+                return
 
             booking = self.svs_conn.execute(
                 "SELECT time, alliance_tag FROM appointments WHERE guild_id=? AND fid=? AND appointment_type=?",
@@ -791,74 +652,31 @@ class MinisterSchedule(commands.Cog):
         if not await self.is_admin(interaction.user.id):
             await interaction.response.send_message("You do not have permission to use this command.", ephemeral=True)
             return
-        await interaction.response.defer()
-        guild = interaction.guild
-        guild_id = guild.id
-
-        # Check minister log channels
-        log_context = "minister log channel"
-        log_channel_id = await self.get_channel_id(log_context, guild_id)
-        log_channel = guild.get_channel(log_channel_id) if log_channel_id else None
-
-        if not log_channel:
-            await send_text(interaction,
-                f"[Warning] Could not find a log channel. Log channel is needed before clearing the appointment \n\nRun `/settings` → Minister Scheduling → Channel Setup and choose a log channel")
+        await interaction.response.defer(ephemeral=True)
+        if not await self.has_channels(interaction, LOG_CHANNEL):
             return
 
-        try:
-            # Send a confirmation prompt
-            embed = discord.Embed(
-                title=f"{theme.warnIcon} Confirm clearing {appointment_type} list.",
-                description=f"Are you sure you want to remove all minister appointment slots for: {appointment_type}?\n"
-                            f"**{theme.warnIcon} This action cannot be undone and all names will be removed {theme.warnIcon}**.\n"
-                            f"You have 10 seconds to reply with 'Yes' to confirm or 'No' to cancel.",
-                color=discord.Color.orange()
-            )
-            confirmation_message = await interaction.followup.send(embed=embed)
+        async def clear(inter: discord.Interaction):
+            await inter.response.defer()
+            cleared = await self.clear_day(inter.guild.id, appointment_type, inter.user)
+            await ui_v2.page(ui_v2.text(
+                f"{theme.verifiedIcon} Removed {count_text(cleared, 'booking')} from {appointment_type}.")).display(inter)
 
-            # Wait for user confirmation
-            def check(message):
-                return message.author == interaction.user and message.channel == interaction.channel
+        async def keep(inter: discord.Interaction):
+            await ui_v2.page(ui_v2.text(f"Nothing was removed from {appointment_type}.")).display(inter)
+        await send_page(interaction, clear_page(self.svs_conn, interaction, appointment_type, clear, keep))
 
-            try:
-                response = await self.bot.wait_for('message', check=check, timeout=10.0)
+    async def clear_day(self, guild_id: int, appointment_type: str, user) -> int:
+        """Removes every booking of a day. The log keeps the old schedule."""
+        cleared = await self.log_and_clear_day(guild_id, appointment_type)
+        await self.log_change(guild_id, "clear_all", user, appointment_type=appointment_type)
+        post = self.post()
+        if post is not None:
+            await post.send_log(guild_id, f"{appointment_type} cleared", f"{count_text(cleared, 'booking')} removed.",
+                                user, "Cleared by", "emColor2")
+            await post.refresh_days(guild_id, [appointment_type])
+        return cleared
 
-                if response.content.lower() == "yes":
-                    await self.log_and_clear_day(guild_id, appointment_type)
-                    post = self.post()
-                    if not (post and await post.refresh_days(guild_id, [appointment_type])):
-                        await confirmation_message.reply(f"[Warning] Could not find message or channel for {appointment_type}, skipping message update.\n\nNext time you run the `/minister_add` command that channel will be used")
-
-                    # Log the change
-                    await self.log_change(
-                        guild_id,
-                        action_type="clear_all",
-                        user=interaction.user,
-                        appointment_type=appointment_type,
-                        fid=None,
-                        nickname=None,
-                        old_time=None,
-                        new_time=None,
-                        alliance_name=None
-                    )
-
-                    if post is not None:
-                        await post.send_log(guild_id, f"Cleared {appointment_type} list",
-                                            f"All appointments for {appointment_type} have been successfully removed.",
-                                            interaction.user, "Cleared by", "emColor2")
-                    await send_text(interaction, f"{theme.verifiedIcon} Deleted all {appointment_type} appointments.")
-                else:
-                    await confirmation_message.reply(f"Cancelled the action. Nothing was removed from {appointment_type}.")
-
-            except asyncio.TimeoutError:
-                await send_text(interaction, "Time ran out. Run the command again if you want to clear the appointment", ephemeral=True)
-                await confirmation_message.reply(f"<@{interaction.user.id}> did not respond in time. The action has been cancelled.")
-
-        except Exception as e:
-            logger.error(f"minister_clear_all error: {e}")
-            print(f"An error occurred: {e}")
-            await send_text(interaction, f"An error occurred while clearing the appointments: {e}", ephemeral=True)
-        
     @discord.app_commands.command(name='minister_list', description='View the schedule for an appointment type.')
     @app_commands.autocomplete(appointment_type=appointment_autocomplete, all_or_available=choice_autocomplete)
     @app_commands.describe(
@@ -880,29 +698,14 @@ class MinisterSchedule(commands.Cog):
             if all_or_available == "all":
                 time_list, _ = self.generate_time_list(guild_id, booked_times)
 
-                if time_list:
-                    # Embed descriptions hold 4096 characters, so a long schedule goes out in parts.
-                    # The title is the schedule label, so the description is the slot lines.
-                    for index, chunk in enumerate(self.split_message_content("", time_list, max_length=4000)):
-                        title = f"Schedule for {appointment_type}" if index == 0 else f"Schedule for {appointment_type} (continued)"
-                        embed = discord.Embed(
-                            title=title,
-                            description=chunk.removeprefix("\n"),
-                            color=theme.emColor1
-                        )
-                        try:
-                            if index == 0:
-                                await interaction.edit_original_response(embed=embed)
-                            else:
-                                await interaction.followup.send(embed=embed)
-                        except discord.NotFound:
-                            pass  # Interaction expired; nothing to do
+                for index, chunk in enumerate(self.split_message_content("", time_list, max_length=PART_LIMIT)):
+                    title = f"Schedule for {appointment_type}" + (" (continued)" if index else "")
+                    await send_page(interaction, ui_v2.post(title, chunk.removeprefix("\n")))
 
             elif all_or_available == "available only":
                 available_slots = self.generate_available_time_list(guild_id, booked_times)
                 if available_slots:
-                    time_list = "\n".join(available_slots)
-                    await send_text(interaction, f"{appointment_type} available slots:\n{time_list}")
+                    await send_page(interaction, ui_v2.post(f"Free slots on {appointment_type}", "\n".join(available_slots)))
                 else:
                     await send_text(interaction, f"All appointment slots are filled for {appointment_type}")
 
@@ -918,29 +721,11 @@ class MinisterSchedule(commands.Cog):
             await interaction.response.send_message(
                 f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
             return
-        # Check if user is global admin
-        minister_menu_cog = self.bot.get_cog("MinisterMenu")
-        if not minister_menu_cog:
-            await interaction.response.send_message(f"{theme.deniedIcon} Minister Menu module not found.", ephemeral=True)
+        if not await require_global_admin(interaction, "Only Global Admins can save archives."):
             return
-
-        is_admin, is_global_admin, _ = await minister_menu_cog.get_admin_permissions(interaction.user.id)
-        if not is_global_admin:
-            await interaction.response.send_message(f"{theme.deniedIcon} Only global administrators can save archives.", ephemeral=True)
-            return
-
-        # Get archive cog
         archive_cog = self.bot.get_cog("MinisterArchive")
-        if not archive_cog:
-            await interaction.response.send_message(f"{theme.deniedIcon} Minister Archive module not found.", ephemeral=True)
-            return
-
-        # Generate name if not provided
-        if not name:
-            name = archive_cog.default_archive_name(interaction.guild.id)
-
-        # Save the current schedule
-        await archive_cog.save_current_schedule(interaction, name)
+        await interaction.response.defer(ephemeral=True)
+        await archive_cog.save_current_schedule(interaction, name or archive_cog.default_archive_name(interaction.guild.id))
 
     @discord.app_commands.command(name='minister_archive_list', description='View all saved minister archives (Global Admin only)')
     async def minister_archive_list(self, interaction: discord.Interaction):
@@ -948,25 +733,8 @@ class MinisterSchedule(commands.Cog):
             await interaction.response.send_message(
                 f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
             return
-        # Check if user is global admin
-        minister_menu_cog = self.bot.get_cog("MinisterMenu")
-        if not minister_menu_cog:
-            await interaction.response.send_message(f"{theme.deniedIcon} Minister Menu module not found.", ephemeral=True)
-            return
-
-        is_admin, is_global_admin, _ = await minister_menu_cog.get_admin_permissions(interaction.user.id)
-        if not is_global_admin:
-            await interaction.response.send_message(f"{theme.deniedIcon} Only global administrators can view archives.", ephemeral=True)
-            return
-
-        # Get archive cog
-        archive_cog = self.bot.get_cog("MinisterArchive")
-        if not archive_cog:
-            await interaction.response.send_message(f"{theme.deniedIcon} Minister Archive module not found.", ephemeral=True)
-            return
-
-        # Show archive list
-        await archive_cog.show_archive_list(interaction)
+        await interaction.response.defer(ephemeral=True)
+        await self.bot.get_cog("MinisterArchive").show_archive_menu(interaction)
 
     async def archive_id_autocomplete(self, interaction: discord.Interaction, current: str):
         """Autocomplete for archive IDs"""
@@ -1017,60 +785,12 @@ class MinisterSchedule(commands.Cog):
             await interaction.response.send_message(
                 f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
             return
-        # Check if user is global admin
-        minister_menu_cog = self.bot.get_cog("MinisterMenu")
-        if not minister_menu_cog:
-            await interaction.response.send_message(f"{theme.deniedIcon} Minister Menu module not found.", ephemeral=True)
+        if not await require_global_admin(interaction, "Only Global Admins can view the change history."):
             return
+        await interaction.response.defer(ephemeral=True)
+        await self.bot.get_cog("MinisterArchive").show_change_history(
+            interaction, archive_id, appointment_type, discord_user.id if discord_user else None)
 
-        is_admin, is_global_admin, _ = await minister_menu_cog.get_admin_permissions(interaction.user.id)
-        if not is_global_admin:
-            await interaction.response.send_message(f"{theme.deniedIcon} Only global administrators can view change history.", ephemeral=True)
-            return
-
-        # Get archive cog
-        archive_cog = self.bot.get_cog("MinisterArchive")
-        if not archive_cog:
-            await interaction.response.send_message(f"{theme.deniedIcon} Minister Archive module not found.", ephemeral=True)
-            return
-
-        # Build query based on filters
-        query = """
-            SELECT
-                timestamp, discord_username, action_type, appointment_type,
-                fid, nickname, old_time, new_time, alliance_name, additional_data
-            FROM minister_change_history
-            WHERE guild_id = ?
-        """
-        params = [interaction.guild.id]
-
-        if archive_id is not None:
-            query += " AND archive_id = ?"
-            params.append(archive_id)
-        else:
-            query += " AND archive_id IS NULL"
-
-        if appointment_type:
-            query += " AND appointment_type = ?"
-            params.append(appointment_type)
-
-        if discord_user:
-            query += " AND discord_user_id = ?"
-            params.append(discord_user.id)
-
-        query += " ORDER BY timestamp DESC"
-
-        self.svs_cursor.execute(query, params)
-        history_records = self.svs_cursor.fetchall()
-
-        if not history_records:
-            await interaction.response.send_message("No change history found with the specified filters.", ephemeral=True)
-            return
-
-        # Show history via archive cog
-        from .minister_archive import ChangeHistoryView
-        view = ChangeHistoryView(self.bot, archive_cog, history_records, page=0, archive_id=archive_id)
-        await archive_cog.update_history_embed(interaction, history_records, 0, archive_id, view)
 
 async def setup(bot):
     await bot.add_cog(MinisterSchedule(bot))

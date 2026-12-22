@@ -13,7 +13,8 @@ import discord
 
 from .alliance_member_edit import new_member_name
 from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, notify_view_expired, menu_timeout, confirm_timeout
+from . import ui_v2
+from .pimp_my_bot import count_text, theme, menu_timeout, confirm_timeout
 
 logger = logging.getLogger('bot')
 
@@ -298,7 +299,6 @@ def run_import(js_db_path, db_dir, game_type=GAME_TYPE, dry_run=False):
 
 # --------------------------------------------------------------- Discord UI
 
-UPLOAD_WINDOW_SECONDS = 300
 MAX_UPLOAD_MB = 200
 
 STAT_LABELS = [
@@ -317,21 +317,18 @@ STAT_LABELS = [
 
 
 async def _check_global_admin(interaction: discord.Interaction) -> bool:
-    _, is_global = PermissionManager.is_admin(interaction.user.id)
-    if not is_global:
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} Only global admins can use this menu.", ephemeral=True
-        )
-        return False
-    return True
+    if PermissionManager.is_admin(interaction.user.id)[1]:
+        return True
+    await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can use this menu.")
+    return False
 
 
 def _stats_lines(stats: dict) -> str:
     lines = []
     for key, label in STAT_LABELS:
         if stats.get(key, 0):
-            lines.append(f"{theme.circleIcon} **{label}:** {stats[key]}")
-    return "\n".join(lines) if lines else f"{theme.circleIcon} Nothing to import for this game."
+            lines.append(f"**{label}:** {stats[key]}")
+    return "\n".join(lines) if lines else "Nothing to import for this game."
 
 
 def _cleanup_dir(path):
@@ -339,337 +336,142 @@ def _cleanup_dir(path):
         shutil.rmtree(path, ignore_errors=True)
 
 
-async def show_import_menu(backup_cog, interaction: discord.Interaction):
-    """Entry point from the Backup System menu."""
-    view = ImportSourceView(backup_cog)
-    await interaction.response.edit_message(embed=view.build_embed(), view=view, content=None)
-    view.message = await interaction.original_response()
+class ImportSourceView(ui_v2.MenuLayout):
+    """Pick where the JS bot's Database.db comes from: a file in the bot's folder, or an upload."""
 
-
-class ImportSourceView(discord.ui.View):
-    """Pick where the JS bot's Database.db comes from: a file found on disk,
-    or an upload in the channel."""
-
-    def __init__(self, cog, note: str | None = None):
+    def __init__(self, cog, notice: str = ""):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
-        self.note = note
-        self.message = None
-        self.found = find_local_js_dbs()
-        self._build_components()
+        found = find_local_js_dbs()
+        options = [discord.SelectOption(label=str(path)[-100:], value=str(n)) for n, path in enumerate(found[:25])]
+        self.found = found
+        self.show(
+            ui_v2.header(theme.importIcon, "Import from JS Bot"),
+            *([ui_v2.text(f"{theme.warnIcon} {notice}")] if notice else []),
+            ui_v2.text("Adds the alliances, members, admins and gift code history of the JS bot. Only Whiteout Survival data is "
+                       "imported."),
+            ui_v2.note("Everything in this bot is kept. Alliances with the same name are treated as one."),
+            ui_v2.separator(),
+            ui_v2.select("Use a file from the bot's folder", options, self._use_file,
+                         empty="No Database.db in the bot's folder"),
+            ui_v2.setting_row(theme.importIcon, "Upload", "The Database.db from the JS bot's folder, or a zip with it",
+                              ui_v2.button("Upload", self._upload, style=discord.ButtonStyle.primary)),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _check_global_admin(interaction)
 
-    def build_embed(self) -> discord.Embed:
-        found_lines = "\n".join(f"{theme.documentIcon} `{p}`" for p in self.found[:3])
-        if not self.found:
-            found_lines = "No Database.db found in the bot folder or backups/."
-        description = (
-            f"Copy your alliances, members, admins, and gift code history over "
-            f"from the JS bot. Only Whiteout Survival data is imported.\n\n"
-            f"Anything already set up in this bot is kept - the import only adds "
-            f"what is missing. Alliances with the same name are treated as the "
-            f"same alliance.\n\n"
-            f"**Found on this server**\n"
-            f"{theme.upperDivider}\n"
-            f"{found_lines}\n"
-            f"{theme.lowerDivider}\n\n"
-            f"**Controls**\n"
-            f"{theme.upperDivider}\n"
-            f"{theme.documentIcon} **Use Found File**\n"
-            f"└ Import from a Database.db already on this server\n\n"
-            f"{theme.importIcon} **Upload File**\n"
-            f"└ Post your Database.db (or a zip of it) in this channel\n\n"
-            f"{theme.backIcon} **Back**\n"
-            f"└ Return to the Backup System menu\n"
-            f"{theme.lowerDivider}"
-        )
-        embed = discord.Embed(
-            title=f"{theme.importIcon} Import from JS Bot",
-            description=description,
-            color=theme.emColor1,
-        )
-        if self.note:
-            embed.add_field(name=f"{theme.infoIcon} Note", value=self.note, inline=False)
-        return embed
+    async def _use_file(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        await _check_file(self.cog, interaction, self.found[int(interaction.data["values"][0])], cleanup_dir=None)
 
-    def _build_components(self):
-        self.clear_items()
-        for path in self.found[:3]:
-            btn = discord.ui.Button(
-                label=f"Use {path}"[:80],
-                emoji=f"{theme.documentIcon}",
-                style=discord.ButtonStyle.success,
-                row=0,
-            )
-            btn.callback = self._make_use_file(path)
-            self.add_item(btn)
-
-        upload_btn = discord.ui.Button(
-            label="Upload File", emoji=f"{theme.importIcon}",
-            style=discord.ButtonStyle.primary, row=1,
-        )
-        upload_btn.callback = self._start_upload
-        self.add_item(upload_btn)
-
-        back_btn = discord.ui.Button(
-            label="Back", emoji=f"{theme.backIcon}",
-            style=discord.ButtonStyle.secondary, row=1,
-        )
-        back_btn.callback = self._back
-        self.add_item(back_btn)
-
-    def _make_use_file(self, path):
-        async def callback(interaction: discord.Interaction):
-            self.stop()
-            await _prepare_confirmation(self.cog, interaction, path, cleanup_dir=None)
-        return callback
+    async def _upload(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(UploadModal(self.cog))
 
     async def _back(self, interaction: discord.Interaction):
-        self.stop()
         await self.cog.show_backup_menu(interaction)
 
-    async def _start_upload(self, interaction: discord.Interaction):
-        self.stop()
-        wait_view = UploadWaitView(self.cog)
-        embed = discord.Embed(
-            title=f"{theme.importIcon} Upload Database.db",
-            description=(
-                f"Post the JS bot's **Database.db** (or a zip containing it) as an "
-                f"attachment **in this channel** within the next 5 minutes.\n\n"
-                f"You can find the file in the JS bot's folder on the server it "
-                f"runs on. The message is removed automatically after the file "
-                f"is received."
-            ),
-            color=theme.emColor1,
-        )
-        await interaction.response.edit_message(embed=embed, view=wait_view, content=None)
-        wait_view.message = await interaction.original_response()
-        await _wait_for_upload(self.cog, interaction, wait_view)
 
-
-class UploadWaitView(discord.ui.View):
-    """Shown while waiting for the admin to post the file."""
+class UploadModal(discord.ui.Modal, title="Upload Database.db"):
+    file = discord.ui.Label(text="Database file", description="Database.db, or a zip with it",
+                            component=discord.ui.FileUpload(max_values=1))
 
     def __init__(self, cog):
-        super().__init__(timeout=UPLOAD_WINDOW_SECONDS + 30)
+        super().__init__()
         self.cog = cog
-        self.message = None
-        self.cancelled = asyncio.Event()
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await _check_global_admin(interaction)
-
-    @discord.ui.button(label="Cancel", emoji=f"{theme.deniedIcon}", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.cancelled.set()
-        self.stop()
-        view = ImportSourceView(self.cog)
-        await interaction.response.edit_message(embed=view.build_embed(), view=view, content=None)
-        view.message = await interaction.original_response()
-
-
-async def _wait_for_upload(cog, interaction: discord.Interaction, wait_view: UploadWaitView):
-    user_id = interaction.user.id
-    channel_id = interaction.channel_id
-
-    def check(m):
-        return (m.author.id == user_id and m.channel.id == channel_id and m.attachments
-                and m.attachments[0].filename.lower().endswith((".db", ".sqlite", ".zip")))
-
-    wait_task = asyncio.create_task(cog.bot.wait_for("message", check=check))
-    cancel_task = asyncio.create_task(wait_view.cancelled.wait())
-    done, pending = await asyncio.wait(
-        {wait_task, cancel_task}, timeout=UPLOAD_WINDOW_SECONDS,
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-    for t in pending:
-        t.cancel()
-
-    if cancel_task in done:
-        return  # the Cancel button already swapped the view back
-    if wait_task not in done:  # window elapsed
-        wait_view.stop()
-        view = ImportSourceView(cog, note="Upload timed out - no file was posted within 5 minutes.")
-        await wait_view.message.edit(embed=view.build_embed(), view=view, content=None)
-        view.message = wait_view.message
-        return
-
-    wait_view.stop()
-    msg = wait_task.result()
-    attachment = msg.attachments[0]
-    tmpdir = tempfile.mkdtemp(prefix="js_import_")
-    try:
-        if attachment.size > MAX_UPLOAD_MB * 1024 * 1024:
-            raise ValueError(f"File is too large ({attachment.size / 1024 / 1024:.0f} MB).")
-        local_path = os.path.join(tmpdir, os.path.basename(attachment.filename))
-        await attachment.save(local_path)
-        try:
-            await msg.delete()
-        except (discord.Forbidden, discord.HTTPException):
-            pass
-        if attachment.filename.lower().endswith(".zip"):
-            extracted = extract_js_db_from_zip(local_path, os.path.join(tmpdir, "unzipped"))
-            if not extracted:
-                raise ValueError("The zip does not contain a Database.db file.")
-            local_path = extracted
-        await _prepare_confirmation(cog, None, local_path, cleanup_dir=tmpdir,
-                                    message=wait_view.message, user_id=user_id)
-    except ValueError as e:
-        _cleanup_dir(tmpdir)
-        view = ImportSourceView(cog, note=str(e))
-        await wait_view.message.edit(embed=view.build_embed(), view=view, content=None)
-        view.message = wait_view.message
-    except Exception as e:
-        _cleanup_dir(tmpdir)
-        logger.error(f"JS import upload failed: {e}")
-        print(f"[ERROR] JS import upload failed: {e}")
-        view = ImportSourceView(cog, note="Could not read the uploaded file. Please try again.")
-        await wait_view.message.edit(embed=view.build_embed(), view=view, content=None)
-        view.message = wait_view.message
-
-
-async def _prepare_confirmation(cog, interaction, js_db_path, cleanup_dir,
-                                message=None, user_id=None):
-    """Validate the file, dry-run the import, and show the confirmation screen.
-
-    Reached either from a button (interaction set) or after an upload
-    (message + user_id set, no live interaction)."""
-    if interaction is not None:
-        user_id = interaction.user.id
+    async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        message = await interaction.original_response()
+        attachment = self.file.component.values[0]
+        folder = tempfile.mkdtemp(prefix="js_import_")
+        try:
+            if attachment.size > MAX_UPLOAD_MB * 1024 * 1024:
+                raise ValueError(f"The file is too large ({attachment.size / 1024 / 1024:.0f} MB).")
+            path = os.path.join(folder, os.path.basename(attachment.filename))
+            await attachment.save(path)
+            if path.lower().endswith(".zip"):
+                path = extract_js_db_from_zip(path, os.path.join(folder, "unzipped"))
+                if not path:
+                    raise ValueError("The zip has no Database.db in it.")
+        except Exception as e:
+            _cleanup_dir(folder)
+            if not isinstance(e, ValueError):
+                logger.error(f"JS import upload failed: {e}")
+                print(f"[ERROR] JS import upload failed: {e}")
+            await ImportSourceView(self.cog, str(e) if isinstance(e, ValueError) else
+                                   "The file couldn't be read. Try again.").display(interaction)
+            return
+        await _check_file(self.cog, interaction, path, cleanup_dir=folder)
 
-    ok, reason = validate_js_db(js_db_path)
+
+async def _check_file(cog, interaction: discord.Interaction, js_db_path, cleanup_dir):
+    """Tries the import without writing anything, and shows what it would add. The click is already answered."""
+    ok, problem = validate_js_db(js_db_path)
+    if ok:
+        try:
+            stats = await asyncio.to_thread(run_import, js_db_path, "db", GAME_TYPE, True)
+            members, alliances = await asyncio.to_thread(target_summary, "db")
+        except Exception as e:
+            logger.error(f"JS import dry run failed: {e}")
+            print(f"[ERROR] JS import dry run failed: {e}")
+            ok, problem = False, "The database couldn't be read. The error was written to the bot log."
     if not ok:
         _cleanup_dir(cleanup_dir)
-        view = ImportSourceView(cog, note=reason)
-        await message.edit(embed=view.build_embed(), view=view, content=None)
-        view.message = message
+        await ImportSourceView(cog, problem).display(interaction)
         return
-
-    try:
-        stats = await asyncio.to_thread(run_import, js_db_path, "db", GAME_TYPE, True)
-        n_users, n_alliances = await asyncio.to_thread(target_summary, "db")
-    except Exception as e:
-        _cleanup_dir(cleanup_dir)
-        logger.error(f"JS import dry run failed: {e}")
-        print(f"[ERROR] JS import dry run failed: {e}")
-        view = ImportSourceView(cog, note="Could not analyze the database. Check the log for details.")
-        await message.edit(embed=view.build_embed(), view=view, content=None)
-        view.message = message
-        return
-
-    description = (
-        f"Here is what the import will add:\n\n"
-        f"{theme.upperDivider}\n"
-        f"{_stats_lines(stats)}\n"
-        f"{theme.lowerDivider}\n\n"
-        f"{theme.saveIcon} A backup of the current databases is created before "
-        f"anything is written."
-    )
-    embed = discord.Embed(
-        title=f"{theme.importIcon} Confirm Import",
-        description=description,
-        color=theme.emColor1,
-    )
-    if n_users or n_alliances:
-        embed.add_field(
-            name=f"{theme.warnIcon} This bot already has data",
-            value=(
-                f"{n_alliances} alliance(s) and {n_users} member(s) exist here. "
-                f"They are kept as they are - the import only adds entries that "
-                f"are missing."
-            ),
-            inline=False,
-        )
-    view = ConfirmImportView(cog, js_db_path, cleanup_dir, user_id)
-    await message.edit(embed=embed, view=view, content=None)
-    view.message = message
+    await ConfirmImportView(cog, js_db_path, cleanup_dir, stats, members, alliances).display(interaction)
 
 
-class ConfirmImportView(discord.ui.View):
-    def __init__(self, cog, js_db_path, cleanup_dir, user_id):
+class ConfirmImportView(ui_v2.MenuLayout):
+    def __init__(self, cog, js_db_path, cleanup_dir, stats: dict, members: int, alliances: int):
         super().__init__(timeout=confirm_timeout())
         self.cog = cog
         self.js_db_path = js_db_path
         self.cleanup_dir = cleanup_dir
-        self.user_id = user_id
-        self.message = None
+        kept = (f"The {count_text(alliances, 'alliance')} and {count_text(members, 'member')} already in this bot are "
+                f"kept.\n" if alliances or members else "")
+        self.show(
+            ui_v2.header(theme.importIcon, "Confirm Import"),
+            ui_v2.text(f"**This will be added**\n{_stats_lines(stats)}"),
+            ui_v2.separator(),
+            ui_v2.text(f"{kept}{theme.saveIcon} The bot saves a backup first."),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
+                      ui_v2.button("Start Import", self._start, emoji=theme.importIcon,
+                                   style=discord.ButtonStyle.success)))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _check_global_admin(interaction)
 
     async def on_timeout(self):
         _cleanup_dir(self.cleanup_dir)
-        await notify_view_expired(self, "import confirmation")
 
-    @discord.ui.button(label="Start Import", emoji=f"{theme.verifiedIcon}", style=discord.ButtonStyle.success)
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _start(self, interaction: discord.Interaction):
         self.stop()
-        embed = discord.Embed(
-            title=f"{theme.processingIcon} Importing...",
-            description="Creating a backup and copying the JS bot's data. This can take a moment.",
-            color=theme.emColor1,
-        )
-        await interaction.response.edit_message(embed=embed, view=None, content=None)
-        message = await interaction.original_response()
-
+        await ui_v2.notice("Saving a backup and copying the data. This can take a moment.",
+                           title=f"{theme.processingIcon} Importing", color=theme.emColor1).display(interaction)
         try:
-            backup_file = await self.cog.create_backup(str(self.user_id), "Preimport", save_locally=True)
+            backup_file = await self.cog.create_backup(str(interaction.user.id), "Preimport", save_locally=True)
             if not backup_file:
-                view = ImportSourceView(self.cog, note="Could not create the pre-import backup - nothing was imported. Check disk space.")
-                await message.edit(embed=view.build_embed(), view=view, content=None)
-                view.message = message
+                await ImportSourceView(self.cog, "Nothing was imported, because the backup before it couldn't be saved. "
+                                                 "Check the disk space.").display(interaction)
                 return
-
             stats = await asyncio.to_thread(run_import, self.js_db_path, "db", GAME_TYPE, False)
             logger.info(f"JS bot import finished: {stats}")
-
-            result = discord.Embed(
-                title=f"{theme.verifiedIcon} Import Complete",
-                description=(
-                    f"{theme.upperDivider}\n"
-                    f"{_stats_lines(stats)}\n"
-                    f"{theme.lowerDivider}\n\n"
-                    f"{theme.saveIcon} Pre-import backup: `{backup_file}`\n"
-                    f"The imported data is live without a restart. "
-                    f"Reopen any open menus to see it."
-                ),
-                color=theme.emColor3,
-            )
-            view = ImportResultView(self.cog)
-            await message.edit(embed=result, view=view, content=None)
-            view.message = message
+            await ui_v2.back_page(
+                f"{theme.verifiedIcon} Import Complete",
+                f"{_stats_lines(stats)}\n\nThe data is ready to use. Backup from before the import: `{backup_file}`",
+                self.cog.show_backup_menu, user_id=interaction.user.id, color=theme.emColor3).display(interaction)
         except Exception as e:
             logger.error(f"JS bot import failed: {e}")
             print(f"[ERROR] JS bot import failed: {e}")
-            view = ImportSourceView(self.cog, note="The import failed - check the log for details. The pre-import backup is untouched.")
-            await message.edit(embed=view.build_embed(), view=view, content=None)
-            view.message = message
+            await ImportSourceView(self.cog, "The import failed. The error was written to the bot log, and the backup "
+                                             "from before the import is in the backups folder.").display(interaction)
         finally:
             _cleanup_dir(self.cleanup_dir)
 
-    @discord.ui.button(label="Cancel", emoji=f"{theme.deniedIcon}", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _back(self, interaction: discord.Interaction):
         self.stop()
         _cleanup_dir(self.cleanup_dir)
-        view = ImportSourceView(self.cog)
-        await interaction.response.edit_message(embed=view.build_embed(), view=view, content=None)
-        view.message = await interaction.original_response()
-
-
-class ImportResultView(discord.ui.View):
-    def __init__(self, cog):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.message = None
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await _check_global_admin(interaction)
-
-    @discord.ui.button(label="Back", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary)
-    async def back(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.stop()
-        await self.cog.show_backup_menu(interaction)
+        await ImportSourceView(self.cog).display(interaction)

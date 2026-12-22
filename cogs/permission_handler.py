@@ -193,16 +193,6 @@ class PermissionManager:
         return bool(row and row[0])
 
     @staticmethod
-    def get_owner_id() -> Optional[int]:
-        """Return the Discord user id of the bot owner, or None when no
-        owner has been claimed yet."""
-        with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT id FROM admin WHERE is_owner = 1 LIMIT 1")
-            row = cur.fetchone()
-        return int(row[0]) if row else None
-
-    @staticmethod
     def count_globals() -> int:
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
             cur = db.cursor()

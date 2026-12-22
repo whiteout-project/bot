@@ -20,10 +20,11 @@ from importlib.metadata import version as get_package_version, PackageNotFoundEr
 from packaging.version import parse as parse_version
 import re
 from .permission_handler import PermissionManager
-from .pimp_my_bot import (theme, menu_timeout, MenuView, ConfirmView,
+from . import ui_v2
+from .pimp_my_bot import (theme, menu_timeout, count_text, report_failed_click,
                           get_menu_timeout_minutes, set_menu_timeout_minutes,
                           MENU_TIMEOUT_MAX_MINUTES, get_confirm_timeout_seconds,
-                          set_confirm_timeout_seconds, CONFIRM_TIMEOUT_MAX_SECONDS, confirm_timeout)
+                          set_confirm_timeout_seconds, CONFIRM_TIMEOUT_MAX_SECONDS)
 from .bot_restart import is_container, restart_process
 from .browser_headers import get_headers
 from . import process_queue
@@ -83,6 +84,12 @@ HELPER_FILES = [
     'permission_handler',      # Permission checking utilities
     'gift_operationsapi',      # Gift code API class
     'notification_event_types', # Notification constants/types
+    'ui_v2',                   # Building blocks of every menu
+    'alliance_menu',           # Alliances menu
+    'alliance_members',        # Member list, transfers, exports and rankings
+    'permissions_menu',        # Permissions menu
+    'maintenance_menu',        # Maintenance menu
+    'pimp_my_bot_menu',        # Themes menu
     'pimp_my_bot_editor',      # Theme editor utilities
     'pimp_my_bot_preview',     # Theme preview utilities
     'onnx_lifecycle',          # OCR model lazy-load + eviction (explicit safelist)
@@ -1471,19 +1478,10 @@ class BotHealth(commands.Cog):
         else:
             title = f"{theme.refreshIcon} Restarting..."
             description = "The bot is restarting. Please wait a moment."
-        self.logger.info(title.replace(chr(10), ' '))
-
-        # Send confirmation message before restart
+        self.logger.info(title)
         try:
-            embed = discord.Embed(
-                title=title, description=description, color=theme.emColor1,
-            )
-            await interaction.followup.edit_message(
-                message_id=interaction.message.id,
-                embed=embed,
-                view=None
-            )
-        except Exception:
+            await ui_v2.notice(description, title=title, color=theme.emColor1).display(interaction)
+        except discord.HTTPException:
             pass
 
         # Persist where to update the message once the new bot is ready
@@ -1555,194 +1553,84 @@ class BotHealth(commands.Cog):
             self.logger.error(f"Failed to fetch restart message: {e}")
             return
 
-        embed = discord.Embed(
-            title=f"{theme.verifiedIcon} Restart Complete",
-            description=(
-                f"The bot is back online. Took **{int(elapsed)}s**.\n\n"
-                f"_Run `/settings` to continue managing the bot._"
-            ),
-            color=theme.emColor3,
-        )
+        done = ui_v2.notice(f"The bot is back online. It took **{int(elapsed)}s**. Run `/settings` to continue.",
+                            title=f"{theme.verifiedIcon} Restart Complete", color=theme.emColor3)
         try:
-            await message.edit(embed=embed, view=None)
+            await ui_v2.change(message, done)
         except Exception as e:
             self.logger.error(f"Failed to update restart message: {e}")
 
-    async def show_health_menu(self, interaction: discord.Interaction):
+    async def show_health_menu(self, interaction: discord.Interaction, notice: str = ""):
         """Show the main health dashboard"""
         try:
-            is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
-
-            if not is_admin or not is_global:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Only Global Admins can access Bot Health.",
-                    ephemeral=True
-                )
+            if not await _global_admin_only(interaction):
                 return
-
-            # Show loading state
-            await interaction.response.defer()
-
-            # Gather health data (API checks are async)
-            wos_api = await self.check_wos_api_status()
-            gift_api = await self.check_gift_distribution_api()
-            db_health = self.get_database_health()
-            log_health = self.get_log_health()
-            system_health = self.get_system_health()
-            requirements = self.get_requirements_health()
-
-            overall = self.get_overall_status(db_health, log_health, system_health, wos_api, gift_api, requirements)
-
-            embed = await self._build_health_embed(overall, wos_api, gift_api, db_health, log_health, system_health, requirements)
-            view = HealthMenuView(self)
-
-            await interaction.followup.edit_message(
-                message_id=interaction.message.id,
-                embed=embed,
-                view=view
-            )
-
+            if not interaction.response.is_done():
+                await interaction.response.defer()  # the API checks can take a while
+            await HealthMenuView(self, *await self._health_report(), notice).display(interaction)
         except Exception as e:
-            self.logger.error(f"Error showing health menu: {e}")
-            print(f"Error showing health menu: {e}")
-            try:
-                await interaction.followup.send(
-                    f"{theme.deniedIcon} An error occurred loading health status.",
-                    ephemeral=True
-                )
-            except Exception:
-                pass
+            await report_failed_click(interaction, "show_health_menu", e, "Bot Health couldn't be loaded. The error was "
+                                                                          "written to the bot log.")
 
     async def show_servers(self, interaction: discord.Interaction):
-        if not await _bot_owner_only(interaction):
-            return
-        view = ServersView(self, interaction.guild_id)
-        await interaction.response.edit_message(embed=await view.build_embed(), view=view, content=None)
+        if await _bot_owner_only(interaction):
+            await ServersView(self, interaction.guild_id).refresh(interaction)
 
-    async def _build_health_embed(self, overall: str, wos_api: dict, gift_api: dict,
-                            db_health: dict, log_health: dict, system_health: dict,
-                            requirements: dict | None = None) -> discord.Embed:
-        """Build the health dashboard embed."""
+    async def _health_report(self) -> tuple[str, list[tuple[str, list[str]]]]:
+        """The overall status, and the facts of the dashboard as (section, lines)."""
         from . import onnx_lifecycle
 
-        overall_text = (
-            "Healthy" if overall == STATUS_HEALTHY
-            else "Attention Needed" if overall == STATUS_WARNING
-            else "Issues Detected"
-        )
+        wos_api = await self.check_wos_api_status()
+        gift_api = await self.check_gift_distribution_api()
+        db_health = self.get_database_health()
+        log_health = self.get_log_health()
+        system = self.get_system_health()
+        requirements = self.get_requirements_health()
+        disk = self.get_disk_health()
+        errors, errors_by_file = await asyncio.to_thread(count_recent_errors, self.log_path)
+        ocr_status, ocr_summary = self._build_ocr_summary(onnx_lifecycle.get_status_lines())
 
-        # When healthy, drop the redundant green check; only show warn/error
-        # icons so degraded items pop. Topic icons (clock, gear, etc) always show.
-        def status_prefix(status: str) -> str:
-            if status == STATUS_HEALTHY:
-                return ""
-            return f"{self._status_icon(status)} "
+        def fact(icon: str, name: str, value, status: str = STATUS_HEALTHY) -> str:
+            alarm = "" if status == STATUS_HEALTHY else f"{self._status_icon(status)} "
+            return f"{icon} {alarm}**{name}:** {value}"
 
-        deps_prefix = ""
-        deps_text = None
-        if requirements:
-            if requirements.get('error'):
-                deps_prefix = status_prefix(STATUS_ERROR)
-                deps_text = requirements['error']
-            else:
-                issues = len(requirements['missing']) + len(requirements['outdated'])
-                if issues == 0:
-                    deps_text = f"{requirements['total']}/{requirements['total']} OK"
-                else:
-                    parts = []
-                    if requirements['missing']:
-                        parts.append(f"{len(requirements['missing'])} missing")
-                    if requirements['outdated']:
-                        parts.append(f"{len(requirements['outdated'])} outdated")
-                    deps_prefix = status_prefix(requirements['status'])
-                    deps_text = (
-                        f"{requirements['ok_count']}/{requirements['total']} OK "
-                        f"({', '.join(parts)})"
-                    )
-
-        ocr_status, ocr_summary = self._build_ocr_summary(
-            onnx_lifecycle.get_status_lines()
-        )
-        disk_health = self.get_disk_health()
-        disk_msg = disk_health['message']
-        error_count, errors_by_file = await asyncio.to_thread(count_recent_errors, self.log_path)
-
-        uptime = system_health['uptime']
-        if uptime.startswith('0h '):
-            uptime = uptime[3:]
-
-        embed = discord.Embed(
-            title=f"{theme.heartIcon} Bot Health",
-            description="Status of services, system resources, and storage.",
-            color=self._status_color(overall),
-        )
-
-        embed.add_field(
-            name="Health",
-            value=(
-                f"{status_prefix(overall)}**Overall:** {overall_text}\n"
-                f"{theme.ticketIcon} {status_prefix(wos_api['status'])}**Redemption API:** {wos_api['message']}\n"
-                f"{theme.giftIcon} {status_prefix(gift_api['status'])}**Distribution API:** {gift_api['message']}\n"
-                f"{theme.globeIcon} {status_prefix(ocr_status)}**OCR Engines:** {ocr_summary}"
-            ),
-            inline=True,
-        )
-
-        system_lines = [
-            f"{theme.timeIcon} **Uptime:** {uptime}",
-            f"{theme.boltIcon} {status_prefix(system_health['latency_status'])}**Latency:** {system_health['latency_ms']}ms",
-            f"{theme.settingsIcon} **Cogs:** {system_health['loaded_cogs']}",
-            f"{theme.infoIcon} **Python:** {system_health['python_version']} on {system_health['platform']}",
+        services = [
+            fact(theme.ticketIcon, "Redemption API", wos_api['message'], wos_api['status']),
+            fact(theme.giftIcon, "Distribution API", gift_api['message'], gift_api['status']),
+            fact(theme.globeIcon, "OCR Engines", ocr_summary, ocr_status),
         ]
-        if system_health.get('memory_msg'):
-            system_lines.append(
-                f"{theme.chartIcon} {status_prefix(system_health['memory_status'])}**Memory:** {system_health['memory_msg']}"
-            )
-        pq = self.bot.get_cog("ProcessQueue")
-        if pq is not None:
-            qc = pq.queue_counts()
-            system_lines.append(
-                f"{theme.boltIcon} **Queue:** {qc['queued']} queued, "
-                f"{qc['active']} active, {qc['failed']} failed"
-            )
-        embed.add_field(name="System", value="\n".join(system_lines), inline=True)
-
-        storage_lines = [
-            f"{theme.saveIcon} {status_prefix(disk_health['status'])}**Disk:** {disk_msg}",
-            f"{theme.archiveIcon} {status_prefix(db_health['status'])}**Databases:** {db_health['message']}",
-            f"{theme.documentIcon} {status_prefix(log_health['status'])}**Logs:** {log_health['message']}",
+        machine = [
+            fact(theme.timeIcon, "Uptime", system['uptime'].removeprefix("0h ")),
+            fact(theme.boltIcon, "Latency", f"{system['latency_ms']}ms", system['latency_status']),
+            fact(theme.infoIcon, "Python", f"{system['python_version']} on {system['platform']}, "
+                                           f"{system['loaded_cogs']} cogs"),
         ]
-        embed.add_field(name="Storage", value="\n".join(storage_lines), inline=True)
-
-        # Full width: these messages are too long for a narrow column.
-        check_lines = [
-            f"{theme.documentIcon} {status_prefix(error_count_status(error_count))}**Logged Errors:** "
-            f"{error_count_message(error_count, errors_by_file)}",
+        if system.get('memory_msg'):
+            machine.append(fact(theme.chartIcon, "Memory", system['memory_msg'], system['memory_status']))
+        queue = self.bot.get_cog("ProcessQueue")
+        if queue is not None:
+            counts = queue.queue_counts()
+            machine.append(fact(theme.hourglassIcon, "Queue", f"{counts['queued']} queued, {counts['active']} active, "
+                                                              f"{counts['failed']} failed"))
+        storage = [
+            fact(theme.saveIcon, "Disk", disk['message'], disk['status']),
+            fact(theme.archiveIcon, "Databases", db_health['message'], db_health['status']),
+            fact(theme.documentIcon, "Logs", log_health['message'], log_health['status']),
         ]
-        if deps_text:
-            check_lines.append(f"{theme.packageIcon} {deps_prefix}**Dependencies:** {deps_text}")
-        embed.add_field(name="Errors and Dependencies", value="\n".join(check_lines), inline=False)
-
-        embed.add_field(
-            name="Actions",
-            value=(
-                f"{theme.upperDivider}\n"
-                f"{theme.cleanIcon} **Run Cleanup**\n"
-                f"└ Reclaim DB space, archive old logs, sweep stale legacy files\n"
-                f"{theme.refreshIcon} **Reload Cogs**\n"
-                f"└ Reload code from disk without restarting the whole bot\n"
-                f"{theme.refreshIcon} **Restart Bot**\n"
-                f"└ Full restart: stops the bot and relaunches it\n"
-                f"{theme.boltIcon} **Running Now**\n"
-                f"└ See long-running work like redemptions and scans, and stop it\n"
-                f"{theme.settingsIcon} **Settings**\n"
-                f"└ Cleanup schedule, issue alerts, and how long menus and confirmations stay open\n"
-                f"{theme.lowerDivider}"
-            ),
-            inline=False,
-        )
-
-        return embed
+        if requirements.get('error'):
+            packages, packages_status = requirements['error'], STATUS_ERROR
+        else:
+            problems = [f"{len(requirements[kind])} {kind}" for kind in ('missing', 'outdated') if requirements[kind]]
+            packages = f"{requirements['ok_count']}/{requirements['total']} OK" + (
+                f" ({', '.join(problems)})" if problems else "")
+            packages_status = requirements['status'] if problems else STATUS_HEALTHY
+        checks = [
+            fact(theme.documentIcon, "Logged Errors", error_count_message(errors, errors_by_file),
+                 error_count_status(errors)),
+            fact(theme.packageIcon, "Dependencies", packages, packages_status),
+        ]
+        overall = self.get_overall_status(db_health, log_health, system, wos_api, gift_api, requirements)
+        return overall, [("Services", services), ("System", machine), ("Storage", storage), ("Checks", checks)]
 
     def _build_ocr_summary(self, status_lines: list[dict]) -> tuple[str, str]:
         """Compact OCR engines summary for the Health section.
@@ -1762,305 +1650,115 @@ class BotHealth(commands.Cog):
             msg = f"{total} configured"
         return STATUS_HEALTHY, msg
 
-class HealthMenuView(discord.ui.View):
-    """Main Bot Health menu — flat layout with inline restart confirmation."""
+async def _global_admin_only(interaction: discord.Interaction) -> bool:
+    if PermissionManager.is_admin(interaction.user.id)[1]:
+        return True
+    await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can use the Bot Health menu.")
+    return False
 
-    def __init__(self, cog: BotHealth):
-        super().__init__(timeout=menu_timeout())
+
+async def _bot_owner_only(interaction: discord.Interaction) -> bool:
+    if PermissionManager.is_owner(interaction.user.id):
+        return True
+    await ui_v2.tell(interaction, f"{theme.deniedIcon} Only the bot owner can manage the servers the bot is in.")
+    return False
+
+
+class HealthScreen(ui_v2.MenuLayout):
+    """Every click is checked again, the person may have lost access since the menu was opened."""
+
+    def __init__(self, cog, *, timeout: float | None):
+        super().__init__(timeout=timeout)
         self.cog = cog
-        self._confirming_restart = False
-        self._force_restart = False
-        self._build_components()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        # Re-check per interaction: the menu-open gate doesn't cover button clicks.
-        is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
-        if not (is_admin and is_global):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Only global admins can use the Bot Health menu.",
-                ephemeral=True,
-            )
-            return False
-        return True
+        return await _global_admin_only(interaction)
 
-    def _build_components(self):
-        self.clear_items()
-        if self._confirming_restart:
-            confirm_btn = discord.ui.Button(
-                label="Restart Anyway" if self._force_restart else "Confirm Restart",
-                emoji=theme.warnIcon,
-                style=discord.ButtonStyle.danger,
-                row=0,
-            )
-            confirm_btn.callback = self._on_confirm_restart
-            self.add_item(confirm_btn)
+    async def _to_health(self, interaction: discord.Interaction):
+        await self.cog.show_health_menu(interaction)
 
-            cancel_btn = discord.ui.Button(
-                label="Cancel",
-                emoji=theme.deniedIcon,
-                style=discord.ButtonStyle.secondary,
-                row=0,
-            )
-            cancel_btn.callback = self._on_cancel_restart
-            self.add_item(cancel_btn)
-            return
 
-        cleanup_btn = discord.ui.Button(
-            label="Run Cleanup",
-            emoji=theme.cleanIcon,
-            style=discord.ButtonStyle.success,
-            row=0,
-        )
-        cleanup_btn.callback = self._on_cleanup
-        self.add_item(cleanup_btn)
+class HealthMenuView(HealthScreen):
+    """Main Bot Health menu: the dashboard and its actions."""
 
-        reload_btn = discord.ui.Button(
-            label="Reload Cogs",
-            emoji=theme.refreshIcon,
-            style=discord.ButtonStyle.success,
-            row=0,
-        )
-        reload_btn.callback = self._on_reload_cogs
-        self.add_item(reload_btn)
+    def __init__(self, cog: BotHealth, overall: str, sections: list, notice: str = ""):
+        super().__init__(cog, timeout=menu_timeout())
+        verdict = {STATUS_HEALTHY: "Everything works", STATUS_WARNING: "Needs attention"}.get(overall, "Has problems")
+        self.show(
+            ui_v2.header(theme.heartIcon, "Bot Health"),
+            ui_v2.text(f"{notice}\n" * bool(notice) + f"{cog._status_icon(overall)} **{verdict}**"),
+            ui_v2.separator(),
+            ui_v2.text("\n\n".join("\n".join([f"**{name}**", *lines]) for name, lines in sections)),
+            ui_v2.separator(),
+            ui_v2.setting_row(theme.cleanIcon, "Run Cleanup", "Shrink databases, archive old logs, remove leftovers",
+                              ui_v2.button("Run", self._cleanup, style=discord.ButtonStyle.success)),
+            ui_v2.open_row(theme.boltIcon, "Running Now", "Long jobs like redemptions and scans, and stop them",
+                           self._running_now),
+            ui_v2.open_row(theme.settingsIcon, "Settings", "Cleanup schedule, alerts and menu timeouts",
+                           self._settings),
+            ui_v2.open_row(theme.refreshIcon, "Reload Cogs", "Load changed code without a restart",
+                           self._reload_cogs),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
+                      ui_v2.button("Refresh", self._to_health, emoji=theme.refreshIcon),
+                      ui_v2.button("Restart Bot", self._ask_restart, emoji=theme.refreshIcon,
+                                   style=discord.ButtonStyle.danger)),
+            color=cog._status_color(overall))
 
-        restart_btn = discord.ui.Button(
-            label="Restart Bot",
-            emoji=theme.refreshIcon,
-            style=discord.ButtonStyle.danger,
-            row=0,
-        )
-        restart_btn.callback = self._on_restart_request
-        self.add_item(restart_btn)
-
-        running_btn = discord.ui.Button(
-            label="Running Now",
-            emoji=theme.boltIcon,
-            style=discord.ButtonStyle.primary,
-            row=1,
-        )
-        running_btn.callback = self._on_running_now
-        self.add_item(running_btn)
-
-        settings_btn = discord.ui.Button(
-            label="Settings",
-            emoji=theme.settingsIcon,
-            style=discord.ButtonStyle.secondary,
-            row=1,
-        )
-        settings_btn.callback = self._on_settings
-        self.add_item(settings_btn)
-
-        back_btn = discord.ui.Button(
-            label="Back",
-            emoji=theme.backIcon,
-            style=discord.ButtonStyle.secondary,
-            row=1,
-        )
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
-
-    def _build_restart_confirm_embed(self, busy: str | None = None) -> discord.Embed:
-        is_windows_host = sys.platform == 'win32' and not is_container()
-        if is_windows_host:
-            tail = (
-                f"\n{theme.warnIcon} **Windows host detected.** The bot will "
-                f"stop here. It does **not** auto-restart. Someone with "
-                f"access to the host needs to start it again with "
-                f"`python main.py`."
-            )
-        else:
-            tail = "The bot will reconnect automatically."
-        busy_note = (
-            f"\n\n{theme.warnIcon} **{busy}.** Restarting interrupts it; "
-            f"interrupted queue work is re-queued and resumes on next start "
-            f"(re-run it if it was stuck)."
-            if busy else ""
-        )
-        return discord.Embed(
-            title=f"{theme.warnIcon} Restart Bot",
-            description=(
-                f"Are you sure you want to restart the bot?\n\n"
-                f"**What will happen:**\n"
-                f"• Active sessions and menus will stop working\n"
-                f"• Running tasks will be cancelled\n"
-                f"• Bot will be offline briefly during restart\n"
-                f"• All data is saved — nothing will be lost\n\n"
-                f"{tail}{busy_note}"
-            ),
-            color=0xFF0000,
-        )
-
-    async def _on_cleanup(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-
-        progress_embed = discord.Embed(
-            title=f"{theme.refreshIcon} Running Cleanup…",
-            description=(
-                "Optimizing databases, archiving old logs, and "
-                "archiving any unused cog files. This may take a moment."
-            ),
-            color=theme.emColor1,
-        )
-        await interaction.followup.edit_message(
-            message_id=interaction.message.id, embed=progress_embed, view=None
-        )
-
+    async def _cleanup(self, interaction: discord.Interaction):
+        await ui_v2.notice("Shrinking databases, archiving old logs and looking for unused files.",
+                           title=f"{theme.cleanIcon} Running Cleanup", color=theme.emColor1).display(interaction)
         results = await self.cog.run_cleanup()
-
-        result_parts = []
-        if results['db_cleaned_mb'] > 0:
-            result_parts.append(f"Recovered {results['db_cleaned_mb']:.1f} MB from databases")
+        unused = self.cog.get_unused_cog_files()
+        if unused:
+            await UnusedFilesView(self.cog, unused, _cleanup_report(results)).display(interaction)
         else:
-            result_parts.append("Databases already optimized")
+            await self.cog.show_health_menu(interaction, _cleanup_report(results))
 
-        if results['logs_archived'] > 0:
-            result_parts.append(f"Archived {results['logs_archived']} old log files")
-        else:
-            result_parts.append("No old logs to archive")
+    async def _settings(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(HealthSettingsModal(self.cog, self.cog.get_config()))
 
-        legacy = results.get('legacy_artifacts_removed') or []
-        if legacy:
-            result_parts.append(f"Removed {len(legacy)} legacy item(s): {', '.join(legacy[:5])}")
+    async def _reload_cogs(self, interaction: discord.Interaction):
+        await ReloadCogsView(self.cog).display(interaction)
 
-        pkgs = results.get('legacy_packages_removed') or []
-        if pkgs:
-            result_parts.append(f"Uninstalled legacy package(s): {', '.join(pkgs)}")
+    async def _running_now(self, interaction: discord.Interaction):
+        await RunningNowView(self.cog).refresh(interaction)
 
-        reqs = results.get('requirements_cleaned') or []
-        if reqs:
-            result_parts.append(f"Removed obsolete requirements entries: {', '.join(reqs)}")
-
-        if results['errors']:
-            result_parts.append(f"\n{theme.warnIcon} Some issues: {', '.join(results['errors'][:2])}")
-
-        unused_cogs = self.cog.get_unused_cog_files()
-
-        if unused_cogs:
-            file_list = "\n".join(f"• `{f}`" for f in unused_cogs[:15])
-            if len(unused_cogs) > 15:
-                file_list += f"\n*…and {len(unused_cogs) - 15} more*"
-            embed = discord.Embed(
-                title=f"{theme.warnIcon} Review Unused Cog Files",
-                description=(
-                    f"**Database & log cleanup**\n"
-                    f"{theme.upperDivider}\n"
-                    + "\n".join(f"• {p}" for p in result_parts) + "\n"
-                    f"{theme.lowerDivider}\n\n"
-                    f"**{len(unused_cogs)}** file(s) in `cogs/` look unused. They're "
-                    f"not loaded as cogs and aren't imported anywhere we could detect.\n\n"
-                    f"{file_list}\n\n"
-                    f"{theme.warnIcon} Files would be moved to `cogs/old_cogs_archive/` "
-                    f"(recoverable, not deleted). Review carefully before confirming. "
-                    f"Any false positives can be added to **Manage Exceptions** first."
-                ),
-                color=theme.emColor2,
-            )
-            await interaction.followup.edit_message(
-                message_id=interaction.message.id, embed=embed,
-                view=CleanCogsConfirmView(self.cog, unused_cogs, self),
-            )
-            return
-
-        wos_api = await self.cog.check_wos_api_status()
-        gift_api = await self.cog.check_gift_distribution_api()
-        db_health = self.cog.get_database_health()
-        log_health = self.cog.get_log_health()
-        system_health = self.cog.get_system_health()
-        requirements = self.cog.get_requirements_health()
-        overall = self.cog.get_overall_status(
-            db_health, log_health, system_health, wos_api, gift_api, requirements
-        )
-        embed = await self.cog._build_health_embed(
-            overall, wos_api, gift_api, db_health, log_health, system_health, requirements
-        )
-        embed.add_field(
-            name=f"{theme.verifiedIcon} Cleanup Complete",
-            value="\n".join(result_parts) + "\nNo unused cog files detected.",
-            inline=False,
-        )
-        await interaction.followup.edit_message(
-            message_id=interaction.message.id, embed=embed, view=self
-        )
-
-    async def _on_settings(self, interaction: discord.Interaction):
-        config = self.cog.get_config()
-        await interaction.response.send_modal(HealthSettingsModal(self.cog, config))
-
-    async def _on_reload_cogs(self, interaction: discord.Interaction):
-        loaded = self.cog.get_loaded_cogs()
-        embed = discord.Embed(
-            title=f"{theme.refreshIcon} Reload Cogs",
-            description=(
-                f"Select cogs to reload from the dropdown below.\n\n"
-                f"**{len(loaded)}** cogs currently loaded.\n\n"
-                f"{theme.warnIcon} *Reloading a cog will reset any in-memory state "
-                f"(cached data, running tasks). Database data is preserved.*"
-            ),
-            color=theme.emColor1,
-        )
-        await interaction.response.edit_message(
-            embed=embed,
-            view=ReloadCogsView(self.cog, loaded, self),
-        )
-
-    async def _on_restart_request(self, interaction: discord.Interaction):
+    async def _ask_restart(self, interaction: discord.Interaction):
         busy = _active_work_summary(self.cog.bot)
-        self._confirming_restart = True
-        self._force_restart = bool(busy)
-        self._build_components()
-        await interaction.response.edit_message(
-            embed=self._build_restart_confirm_embed(busy), view=self
-        )
+        lines = ["Open menus stop working and the bot is offline for a moment. All data is saved."]
+        if sys.platform == 'win32' and not is_container():
+            lines.append(f"{theme.warnIcon} The bot runs on Windows, so it stops here. Someone has to start it again "
+                         f"with `python main.py`.")
+        if busy:
+            lines.append(f"{theme.warnIcon} **{busy}.** A restart interrupts it. Queued work continues after the "
+                         f"restart.")
+        await HealthConfirmPage("Restart Bot", "\n\n".join(lines), "Restart Anyway" if busy else "Restart",
+                                self.cog.perform_restart, self._to_health, icon=theme.refreshIcon).display(interaction)
 
-    async def _on_confirm_restart(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        await self.cog.perform_restart(interaction)
+    async def _back(self, interaction: discord.Interaction):
+        await self.cog.bot.get_cog("MainMenu").show_maintenance(interaction)
 
-    async def _on_cancel_restart(self, interaction: discord.Interaction):
-        self._confirming_restart = False
-        self._force_restart = False
-        self._build_components()
-        # Re-fetch and re-render the dashboard
-        wos_api = await self.cog.check_wos_api_status()
-        gift_api = await self.cog.check_gift_distribution_api()
-        db_health = self.cog.get_database_health()
-        log_health = self.cog.get_log_health()
-        system_health = self.cog.get_system_health()
-        requirements = self.cog.get_requirements_health()
-        overall = self.cog.get_overall_status(
-            db_health, log_health, system_health, wos_api, gift_api, requirements
-        )
-        embed = await self.cog._build_health_embed(
-            overall, wos_api, gift_api, db_health, log_health, system_health, requirements
-        )
-        await interaction.response.edit_message(embed=embed, view=self)
 
-    async def _dashboard_embed(self) -> discord.Embed:
-        wos_api = await self.cog.check_wos_api_status()
-        gift_api = await self.cog.check_gift_distribution_api()
-        db_health = self.cog.get_database_health()
-        log_health = self.cog.get_log_health()
-        system_health = self.cog.get_system_health()
-        requirements = self.cog.get_requirements_health()
-        overall = self.cog.get_overall_status(
-            db_health, log_health, system_health, wos_api, gift_api, requirements
-        )
-        return await self.cog._build_health_embed(
-            overall, wos_api, gift_api, db_health, log_health, system_health, requirements
-        )
+class HealthConfirmPage(ui_v2.ConfirmPage):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await _global_admin_only(interaction)
 
-    async def _on_running_now(self, interaction: discord.Interaction):
-        view = RunningNowView(self.cog)
-        await interaction.response.edit_message(embed=await view.build_embed(), view=view, content=None)
 
-    async def _on_back(self, interaction: discord.Interaction):
-        try:
-            main_menu_cog = self.cog.bot.get_cog("MainMenu")
-            if main_menu_cog:
-                await main_menu_cog.show_maintenance(interaction)
-        except Exception as e:
-            self.cog.logger.error(f"Error returning to maintenance menu: {e}")
-            print(f"Error returning to maintenance menu: {e}")
+def _cleanup_report(results: dict) -> str:
+    lines = [f"{theme.verifiedIcon} **Cleanup done**",
+             f"Freed {results['db_cleaned_mb']:.1f} MB in the databases" if results['db_cleaned_mb'] > 0
+             else "The databases had nothing to free",
+             f"Archived {count_text(results['logs_archived'], 'old log file')}" if results['logs_archived'] > 0
+             else "No old logs to archive"]
+    for key, label in (('legacy_artifacts_removed', "Removed leftovers"),
+                       ('legacy_packages_removed', "Uninstalled old packages"),
+                       ('requirements_cleaned', "Removed old requirements")):
+        if results.get(key):
+            lines.append(f"{label}: {', '.join(results[key][:5])}")
+    if results['errors']:
+        lines.append(f"{theme.warnIcon} Problems: {', '.join(results['errors'][:2])}")
+    return "\n".join(lines)
 
 
 def describe_job(process: dict, alliance_names: dict) -> str:
@@ -2096,138 +1794,106 @@ def _alliance_names() -> dict:
         return {}
 
 
-async def _global_admin_only(interaction: discord.Interaction) -> bool:
-    # Re-check per interaction: the menu-open gate doesn't cover button clicks.
-    is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
-    if not (is_admin and is_global):
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} Only global admins can use the Bot Health menu.", ephemeral=True)
-        return False
-    return True
-
-
-class RunningNowView(MenuView):
+class RunningNowView(HealthScreen):
     """Bot Health -> Running Now: long-running work, with Stop and Clear Queue."""
 
     MAX_LISTED = 10
 
     def __init__(self, cog):
-        super().__init__()
-        self.cog = cog
+        super().__init__(cog, timeout=menu_timeout())
         self.last_result = None
         self.jobs = {}
         self.names = {}
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await _global_admin_only(interaction)
+        self.page = 0
 
     def _queue(self):
         return self.cog.bot.get_cog("ProcessQueue")
 
-    def _button(self, label, emoji, style, row, callback):
-        button = discord.ui.Button(label=label, emoji=emoji, style=style, row=row)
-        button.callback = callback
-        self.add_item(button)
-
-    async def build_embed(self) -> discord.Embed:
+    async def load(self):
         pq = self._queue()
         self.names = names = await asyncio.to_thread(_alliance_names)
         running = pq.running_info() if pq else None
         queued = pq.queued_processes() if pq else []
         self.jobs = {p['id']: p for p in ([running] if running else []) + queued}
-        self.clear_items()
 
-        lines = [
-            "Work that takes a while, like gift code redemptions, member adds and state scans. "
-            "You can stop anything that's stuck or no longer needed.\n",
-            f"{theme.upperDivider}",
-        ]
+        lines = []
         if running:
             minutes = int((datetime.now() - running['started']).total_seconds() // 60) if running.get('started') else 0
             lines.append(f"{theme.boltIcon} **Running:** {describe_job(running, names)}")
             if running.get('stopping'):
-                lines.append("└ Stopping at its next safe point...")
+                lines.append("-# Stopping at its next safe point")
             elif running['action'] in process_queue.STOPPABLE_ACTIONS:
-                lines.append(f"└ Running for {minutes} min.")
+                lines.append(f"-# For {minutes} min")
             else:
-                lines.append(f"└ Running for {minutes} min. This one can't be stopped and finishes on its own.")
+                lines.append(f"-# For {minutes} min. This one can't be stopped and finishes on its own.")
         else:
-            lines.append(f"{theme.boltIcon} **Running:** nothing.")
-        lines.append(f"{theme.hourglassIcon} **Waiting in the queue:** `{len(queued)}`")
-        lines += [f"└ {describe_job(p, names)}" for p in queued[:self.MAX_LISTED]]
+            lines.append(f"{theme.boltIcon} **Running:** nothing")
+        lines.append(f"{theme.hourglassIcon} **Waiting:** {len(queued) or 'nothing'}")
+        lines += [f"-# {describe_job(p, names)}" for p in queued[:self.MAX_LISTED]]
         if len(queued) > self.MAX_LISTED:
-            lines.append(f"└ ...and {len(queued) - self.MAX_LISTED} more")
+            lines.append(f"-# …and {len(queued) - self.MAX_LISTED} more")
         from . import gift_redemption, onnx_lifecycle
         ocr = onnx_lifecycle.models_in_use()
         if ocr:
-            lines.append(f"{theme.globeIcon} **Screenshot reading (OCR):** {ocr} {'reader' if ocr == 1 else 'readers'} busy. "
-                         f"This finishes on its own.")
+            lines.append(f"{theme.globeIcon} **Screenshot reading (OCR):** {count_text(ocr, 'reader')} busy, "
+                         f"finishes on its own")
         gift_cog = self.cog.bot.get_cog("GiftOperations")
         pause = gift_redemption.rate_limit_wait(gift_cog) if gift_cog else 0
         if pause:
-            lines.append(f"{theme.timeIcon} **Gift code API limit:** redemptions are paused for another {int(pause)}s.")
-        lines.append(f"{theme.lowerDivider}")
-        lines += [
-            f"{theme.deniedIcon} **Pick a job**",
-            "└ Stop a job from the list. A running job stops at its next safe point.",
-            f"{theme.refreshIcon} **Refresh**",
-            "└ Check progress again.",
-            f"{theme.cleanIcon} **Clear Queue**",
-            "└ Remove every waiting and failed job at once.",
-        ]
-        if self.last_result:
-            lines.append(f"\n{theme.verifiedIcon} {self.last_result}")
+            lines.append(f"{theme.timeIcon} **Gift code API limit:** redemptions are paused for another {int(pause)}s")
 
         options = []
         if running and running['action'] in process_queue.STOPPABLE_ACTIONS and not running.get('stopping'):
             options.append(discord.SelectOption(label=describe_job(running, names)[:100],
-                                                value=str(running['id']), description="Running now"))
+                                                value=str(running['id']), description="Running"))
         options += [discord.SelectOption(label=describe_job(p, names)[:100], value=str(p['id']),
-                                         description="Waiting in the queue") for p in queued[:25 - len(options)]]
-        if options:
-            select = discord.ui.Select(placeholder="Pick a job to stop", options=options, row=0)
-            select.callback = self._on_pick
-            self.add_item(select)
-        self._button("Refresh", theme.refreshIcon, discord.ButtonStyle.primary, 1, self._on_refresh)
-        self._button("Clear Queue", theme.cleanIcon, discord.ButtonStyle.secondary, 1, self._on_clear_request)
-        self._button("Back", theme.backIcon, discord.ButtonStyle.secondary, 1, self._on_back)
-        return discord.Embed(title=f"{theme.boltIcon} Running Now", description="\n".join(lines),
-                             color=theme.emColor1)
+                                         description="Waiting in the queue") for p in queued]
+        self.show(
+            ui_v2.header(theme.boltIcon, "Running Now"),
+            ui_v2.note("Work that takes a while, like redemptions, member adds and state scans."),
+            *([ui_v2.text(f"{theme.verifiedIcon} {self.last_result}")] if self.last_result else []),
+            ui_v2.text("\n".join(lines)),
+            *ui_v2.paged_select("Pick a job to stop", options, self._on_pick, self.page, self._on_page,
+                                empty="No job to stop"),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._to_health, emoji=theme.backIcon),
+                      ui_v2.button("Refresh", self._on_refresh, emoji=theme.refreshIcon),
+                      ui_v2.button("Clear Queue", self._ask_clear, emoji=theme.cleanIcon,
+                                   style=discord.ButtonStyle.danger)))
 
-    def confirm_embed(self, pid) -> discord.Embed:
-        """The 'are you sure?' text for stopping job `pid`, or for Clear Queue when pid is None."""
-        if pid is None:
-            pq = self._queue()
-            counts = pq.queue_counts() if pq else {'queued': 0, 'failed': 0, 'active': 0}
-            text = (f"Remove every waiting and failed job?\n\n**Waiting:** {counts['queued']}\n"
-                    f"**Failed:** {counts['failed']}\n**Running (kept):** {counts['active']}\n\n"
-                    f"This can't be undone.")
-            return discord.Embed(title=f"{theme.warnIcon} Clear Queue", description=text, color=theme.emColor4)
-        job = self.jobs.get(pid)
-        what = describe_job(job, self.names) if job else "This job"
-        text = (f"**{what}**\n\n"
-                + ("It stops at its next safe point. Work it already finished is kept."
-                   if job and job.get('started') else "It's removed from the queue and won't run."))
-        return discord.Embed(title=f"{theme.warnIcon} Stop This Job?", description=text, color=theme.emColor4)
+    async def refresh(self, interaction: discord.Interaction):
+        await self.load()
+        await self.display(interaction)
 
-    async def _show(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(embed=await self.build_embed(), view=self, content=None)
-
-    async def _ask(self, interaction: discord.Interaction, pid):
-        if pid is None:
-            await _ask_confirm(interaction, self, "Clear Queue", self.clear_queue, self.confirm_embed(pid))
-        else:
-            await _ask_confirm(interaction, self, "Stop", lambda: self.stop_job(pid), self.confirm_embed(pid))
-
-    async def _on_pick(self, interaction: discord.Interaction):
-        await self._ask(interaction, int(interaction.data["values"][0]))
+    async def _on_page(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        await self.refresh(interaction)
 
     async def _on_refresh(self, interaction: discord.Interaction):
         self.last_result = None
-        await self._show(interaction)
+        await self.refresh(interaction)
 
-    async def _on_clear_request(self, interaction: discord.Interaction):
-        await self._ask(interaction, None)
+    async def _confirm(self, interaction: discord.Interaction, title: str, content: str, label: str, action):
+        async def run(clicked: discord.Interaction):
+            await action()
+            await self.refresh(clicked)
+
+        await HealthConfirmPage(title, content, label, run, self.refresh, icon=theme.deniedIcon).display(interaction)
+
+    async def _on_pick(self, interaction: discord.Interaction):
+        pid = int(interaction.data["values"][0])
+        job = self.jobs.get(pid)
+        what = describe_job(job, self.names) if job else "This job"
+        await self._confirm(interaction, "Stop This Job", f"**{what}**\n" + (
+            "It stops at its next safe point. Work it already finished is kept." if job and job.get('started')
+            else "It's removed from the queue and won't run."), "Stop", lambda: self.stop_job(pid))
+
+    async def _ask_clear(self, interaction: discord.Interaction):
+        pq = self._queue()
+        counts = pq.queue_counts() if pq else {'queued': 0, 'failed': 0}
+        await self._confirm(interaction, "Clear Queue", f"This removes {count_text(counts['queued'], 'waiting job')} and "
+                            f"{count_text(counts['failed'], 'failed job')}. A running job keeps going.", "Clear",
+                            self.clear_queue)
 
     async def stop_job(self, pid):
         pq = self._queue()
@@ -2251,54 +1917,6 @@ class RunningNowView(MenuView):
         self.cog.logger.info(f"Bot Health: admin cleared {removed} queued/failed process(es)")
         self.last_result = f"Cleared {removed} waiting or failed {'job' if removed == 1 else 'jobs'}."
 
-    async def _on_back(self, interaction: discord.Interaction):
-        view = HealthMenuView(self.cog)
-        await interaction.response.edit_message(embed=await view._dashboard_embed(), view=view, content=None)
-
-
-
-async def _ask_confirm(interaction: discord.Interaction, parent, label: str, action, embed: discord.Embed):
-    confirm = _HealthConfirmView(parent, interaction.message, label, action)
-    await interaction.response.send_message(embed=embed, view=confirm, ephemeral=True)
-    confirm.message = await interaction.original_response()
-
-
-class _HealthConfirmView(ConfirmView):
-    """Ephemeral 'are you sure?'; Confirm runs `action` and refreshes the parent menu message."""
-
-    def __init__(self, parent, parent_message: discord.Message, label: str, action):
-        super().__init__(f"{label.lower()} confirmation")
-        self.parent, self.parent_message, self.action = parent, parent_message, action
-        for text, emoji, style, callback in (
-                (label, theme.warnIcon, discord.ButtonStyle.danger, self._confirm),
-                ("Cancel", theme.deniedIcon, discord.ButtonStyle.secondary, self._cancel)):
-            button = discord.ui.Button(label=text, emoji=emoji, style=style)
-            button.callback = callback
-            self.add_item(button)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await self.parent.interaction_check(interaction)
-
-    async def _confirm(self, interaction: discord.Interaction):
-        self.stop()
-        await interaction.response.defer()
-        await self.action()
-        await self.parent_message.edit(embed=await self.parent.build_embed(), view=self.parent, content=None)
-        await interaction.delete_original_response()
-
-    async def _cancel(self, interaction: discord.Interaction):
-        self.stop()
-        await interaction.response.defer()
-        await interaction.delete_original_response()
-
-
-async def _bot_owner_only(interaction: discord.Interaction) -> bool:
-    if PermissionManager.is_owner(interaction.user.id):
-        return True
-    await interaction.response.send_message(
-        f"{theme.deniedIcon} Only the bot owner can manage the servers the bot is in.", ephemeral=True)
-    return False
-
 
 def _alliances_per_server() -> dict:
     try:
@@ -2309,73 +1927,53 @@ def _alliances_per_server() -> dict:
         return {}
 
 
-def _plural(count: int, word: str) -> str:
-    return f"{count} {word}{'' if count == 1 else 's'}"
-
-
-class ServersView(MenuView):
+class ServersView(ui_v2.MenuLayout):
     """Maintenance -> Leave a Server: every server the bot is in; the bot owner can make it leave one."""
 
     MAX_LISTED = 25
 
     def __init__(self, cog, current_guild_id: int | None):
-        super().__init__()
+        super().__init__(timeout=menu_timeout())
         self.cog = cog
         self.current_guild_id = current_guild_id
         self.last_result = None
+        self.page = 0
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _bot_owner_only(interaction)
 
-    def _describe(self, guild: discord.Guild, alliances: dict) -> str:
-        return (f"{_plural(guild.member_count or 0, 'member')}, "
-                f"{_plural(alliances.get(guild.id, 0), 'alliance')}")
-
-    async def build_embed(self) -> discord.Embed:
+    async def load(self):
         alliances = await asyncio.to_thread(_alliances_per_server)
         guilds = sorted(self.cog.bot.guilds, key=lambda g: g.name.lower())
-        others = [g for g in guilds if g.id != self.current_guild_id]
-        self.clear_items()
 
-        lines = [
-            "Every Discord server this bot is in. You can make the bot leave a server here, "
-            "even one you're no longer a member of.\n",
-            f"{theme.upperDivider}",
-        ]
-        for guild in guilds[:self.MAX_LISTED]:
-            here = " (this server)" if guild.id == self.current_guild_id else ""
-            lines.append(f"{theme.globeIcon} **{discord.utils.escape_markdown(guild.name)}**{here}")
-            lines.append(f"└ {self._describe(guild, alliances)}")
-        if len(guilds) > self.MAX_LISTED:
-            lines.append(f"└ ...and {len(guilds) - self.MAX_LISTED} more")
-        lines += [
-            f"{theme.lowerDivider}",
-            f"{theme.deniedIcon} **Pick a server**",
-            "└ Make the bot leave it. You're asked to confirm first.",
-            "To remove the bot from this server, kick it from the member list here.",
-        ]
-        if self.last_result:
-            lines.append(f"\n{theme.verifiedIcon} {self.last_result}")
+        def describe(guild: discord.Guild) -> str:
+            return f"{count_text(guild.member_count or 0, 'member')}, {count_text(alliances.get(guild.id, 0), 'alliance')}"
 
-        if others:
-            options = [discord.SelectOption(label=g.name[:100], value=str(g.id),
-                                            description=self._describe(g, alliances)[:100])
-                       for g in others[:25]]
-            select = discord.ui.Select(placeholder="Pick a server to leave", options=options, row=0)
-            select.callback = self._on_pick
-            self.add_item(select)
-        back = discord.ui.Button(label="Back", emoji=theme.backIcon, style=discord.ButtonStyle.secondary, row=1)
-        back.callback = self._on_back
-        self.add_item(back)
-        return discord.Embed(title=f"{theme.shutdownDoorIcon} Leave a Server", description="\n".join(lines),
-                             color=theme.emColor1)
+        lines = [f"{theme.globeIcon} **{discord.utils.escape_markdown(guild.name)}**"
+                 f"{' (this server)' if guild.id == self.current_guild_id else ''} · {describe(guild)}"
+                 for guild in guilds]
+        if len(lines) > self.MAX_LISTED:
+            lines = [*lines[:self.MAX_LISTED], f"-# …and {len(guilds) - self.MAX_LISTED} more"]
+        options = [discord.SelectOption(label=g.name[:100], value=str(g.id), description=describe(g)[:100])
+                   for g in guilds if g.id != self.current_guild_id]
+        self.show(
+            ui_v2.header(theme.shutdownDoorIcon, "Leave a Server"),
+            ui_v2.note("The bot can leave any of these servers, even one you're no longer in. To remove it from this "
+                       "server, kick it from the member list."),
+            *([ui_v2.text(f"{theme.verifiedIcon} {self.last_result}")] if self.last_result else []),
+            ui_v2.text("\n".join(lines) or "The bot isn't in any server."),
+            *ui_v2.paged_select("Pick a server to leave", options, self._on_pick, self.page, self._on_page,
+                                name="Servers", empty="No other servers"),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._on_back, emoji=theme.backIcon)))
 
-    def confirm_embed(self, guild: discord.Guild) -> discord.Embed:
-        text = (f"The bot leaves **{discord.utils.escape_markdown(guild.name)}**.\n\n"
-                f"Its alliances and member data stay in the bot's database. Scheduled notifications "
-                f"for that server are paused. To bring the bot back, someone with Manage Server "
-                f"permission there has to invite it again.")
-        return discord.Embed(title=f"{theme.warnIcon} Leave This Server?", description=text, color=theme.emColor4)
+    async def refresh(self, interaction: discord.Interaction):
+        await self.load()
+        await self.display(interaction)
+
+    async def _on_page(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        await self.refresh(interaction)
 
     async def leave(self, guild_id: int):
         guild = self.cog.bot.get_guild(guild_id)
@@ -2389,403 +1987,139 @@ class ServersView(MenuView):
     async def _on_pick(self, interaction: discord.Interaction):
         guild_id = int(interaction.data["values"][0])
         guild = self.cog.bot.get_guild(guild_id)
-        if guild is None:
-            self.last_result = "The bot had already left that server."
-            await interaction.response.edit_message(embed=await self.build_embed(), view=self, content=None)
-            return
-        await _ask_confirm(interaction, self, "Leave Server", lambda: self.leave(guild_id),
-                           self.confirm_embed(guild))
+        name = discord.utils.escape_markdown(guild.name) if guild else "that server"
+
+        async def leave(clicked: discord.Interaction):
+            if await _bot_owner_only(clicked):
+                await self.leave(guild_id)
+                await self.refresh(clicked)
+
+        await ui_v2.ConfirmPage(
+            "Leave This Server", f"The bot leaves **{name}**. Its alliances and members stay saved, and its "
+            f"notifications are paused.\n\nSomeone with Manage Server there has to invite the bot to bring it back.",
+            "Leave Server", leave, self.refresh, user_id=interaction.user.id,
+            icon=theme.shutdownDoorIcon).display(interaction)
 
     async def _on_back(self, interaction: discord.Interaction):
         await self.cog.bot.get_cog("MainMenu").show_maintenance(interaction)
 
 
-class CleanCogsConfirmView(discord.ui.View):
-    """Confirmation view for cleaning unused cog files"""
-    def __init__(self, cog: BotHealth, unused_files: list, parent_view: HealthMenuView):
-        super().__init__(timeout=confirm_timeout())
-        self.cog = cog
-        self.unused_files = unused_files
-        self.parent_view = parent_view
+class UnusedFilesView(HealthScreen):
+    """After a cleanup: files in cogs/ that nothing uses, which can be moved to the archive."""
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
-        if not (is_admin and is_global):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Only global admins can confirm this action.",
-                ephemeral=True,
-            )
-            return False
-        return True
+    def __init__(self, cog: BotHealth, files: list[str], report: str):
+        super().__init__(cog, timeout=menu_timeout())
+        self.files, self.report = files, report
+        self.show(
+            ui_v2.header(theme.warnIcon, "Unused Files"),
+            ui_v2.text(report),
+            ui_v2.separator(),
+            ui_v2.text(f"Nothing uses {count_text(len(files), 'file')} in `cogs/`. Archiving moves "
+                       f"{'it' if len(files) == 1 else 'them'} to `cogs/old_cogs_archive/`."),
+            ui_v2.listing([f"• `{name}`" for name in files], "files", 1500),
+            ui_v2.setting_row(theme.settingsIcon, "Files to Keep", "Your own files that a cleanup should leave alone",
+                              ui_v2.button("Edit", self._edit_kept, style=discord.ButtonStyle.primary)),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._to_health, emoji=theme.backIcon),
+                      ui_v2.button("Archive Files", self._archive, emoji=theme.archiveIcon,
+                                   style=discord.ButtonStyle.danger)),
+            color=theme.emColor2)
 
-    @discord.ui.button(
-        label="Archive Files",
-        emoji=theme.verifiedIcon,
-        style=discord.ButtonStyle.danger,
-        custom_id="confirm_clean_cogs"
-    )
-    async def confirm_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _archive(self, interaction: discord.Interaction):
         await interaction.response.defer()
+        results = await self.cog.archive_unused_cogs(self.files)
+        lines = [f"{theme.verifiedIcon} Archived {count_text(results['archived'], 'file')}."]
+        if results['errors']:
+            lines.append(f"{theme.warnIcon} {', '.join(results['errors'][:3])}")
+        await self.cog.show_health_menu(interaction, "\n".join(lines))
 
-        # Show progress
-        progress_embed = discord.Embed(
-            title=f"{theme.refreshIcon} Archiving Files...",
-            description="Moving unused files to archive folder.",
-            color=theme.emColor1
-        )
-        await interaction.followup.edit_message(message_id=interaction.message.id, embed=progress_embed, view=None)
-
-        # Archive the files
-        results = await self.cog.archive_unused_cogs(self.unused_files)
-
-        # Build result embed
-        if results['archived'] > 0:
-            description = (
-                f"Successfully archived **{results['archived']}** file(s) to `cogs/old_cogs_archive/`\n\n"
-                f"**Archived files:**\n"
-                + "\n".join([f"• `{f}`" for f in results['archived_files'][:10]])
-                + (f"\n*...and {len(results['archived_files']) - 10} more*" if len(results['archived_files']) > 10 else "")
-            )
-            if results['errors']:
-                description += f"\n\n{theme.warnIcon} **Some errors:**\n" + "\n".join(results['errors'][:3])
-
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Cleanup Complete",
-                description=description,
-                color=theme.emColor3
-            )
-        else:
-            embed = discord.Embed(
-                title=f"{theme.warnIcon} No Files Archived",
-                description="Could not archive any files." + (f"\n\nErrors: {', '.join(results['errors'][:3])}" if results['errors'] else ""),
-                color=theme.emColor2
-            )
-
-        await interaction.followup.edit_message(message_id=interaction.message.id, embed=embed, view=self.parent_view)
-
-    @discord.ui.button(
-        label="Manage Exceptions",
-        emoji=theme.settingsIcon,
-        style=discord.ButtonStyle.secondary,
-        custom_id="manage_exceptions"
-    )
-    async def exceptions_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Open modal to manage custom helper file exceptions"""
-        custom_files = self.cog.get_custom_helper_files()
-        modal = CustomHelperFilesModal(self.cog, custom_files, self.unused_files, self.parent_view)
-        await interaction.response.send_modal(modal)
-
-    @discord.ui.button(
-        label="Cancel",
-        emoji=theme.backIcon,
-        style=discord.ButtonStyle.secondary,
-        custom_id="cancel_clean_cogs"
-    )
-    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Return to health dashboard
-        await interaction.response.defer()
-
-        wos_api = await self.cog.check_wos_api_status()
-        gift_api = await self.cog.check_gift_distribution_api()
-        db_health = self.cog.get_database_health()
-        log_health = self.cog.get_log_health()
-        system_health = self.cog.get_system_health()
-
-        overall = self.cog.get_overall_status(db_health, log_health, system_health, wos_api, gift_api)
-        embed = await self.cog._build_health_embed(overall, wos_api, gift_api, db_health, log_health, system_health)
-
-        await interaction.followup.edit_message(message_id=interaction.message.id, embed=embed, view=self.parent_view)
+    async def _edit_kept(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(CustomHelperFilesModal(self))
 
 
-class ReloadCogsView(discord.ui.View):
-    """Paginated cog selector: selections persist across pages."""
+class ReloadCogsView(HealthScreen):
+    """Pick cogs to load again from disk."""
 
-    PAGE_SIZE = 25
+    CANT_RELOAD = ("bot_health", "onnx_lifecycle")
 
-    def __init__(self, cog: BotHealth, loaded_cogs: list, parent_view: HealthMenuView):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.loaded_cogs = loaded_cogs
-        self.parent_view = parent_view
-        self.selected_cogs: set[str] = set()
+    def __init__(self, cog: BotHealth):
+        super().__init__(cog, timeout=menu_timeout())
+        self.loaded = cog.get_loaded_cogs()
+        self.options = [discord.SelectOption(label=name, value=name) for name in self.loaded
+                        if name not in self.CANT_RELOAD]
+        self.picked: list[str] = []
         self.page = 0
-        self.max_page = max(0, (len(loaded_cogs) - 1) // self.PAGE_SIZE)
-        self._build_components()
+        self._build()
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
-        if not (is_admin and is_global):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Only global admins can reload cogs.",
-                ephemeral=True,
-            )
-            return False
-        return True
+    def _build(self):
+        for option in self.options:
+            option.default = option.value in self.picked
+        self.show(
+            ui_v2.header(theme.refreshIcon, "Reload Cogs"),
+            ui_v2.text(f"{count_text(len(self.loaded), 'cog')} loaded"
+                       + (f"\n**Picked:** {', '.join(self.picked)}" if self.picked else "")),
+            ui_v2.note("A cog forgets its cached data and running tasks. The databases are kept."),
+            *ui_v2.paged_select("Pick cogs", self.options, self._on_pick, self.page, self._on_page, multi=True),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._to_health, emoji=theme.backIcon),
+                      ui_v2.button("Reload Picked", self._reload_picked, emoji=theme.refreshIcon,
+                                   disabled=not self.picked, style=discord.ButtonStyle.primary),
+                      ui_v2.button("Reload All", self._reload_all, emoji=theme.refreshIcon,
+                                   style=discord.ButtonStyle.danger)))
 
-    def _page_slice(self) -> list:
-        start = self.page * self.PAGE_SIZE
-        return self.loaded_cogs[start:start + self.PAGE_SIZE]
+    async def _on_pick(self, interaction: discord.Interaction):
+        self.picked = ui_v2.repick(self.options, self.page, interaction.data["values"], self.picked)
+        self._build()
+        await self.display(interaction)
 
-    def _build_components(self):
-        self.clear_items()
-        page_cogs = self._page_slice()
+    async def _on_page(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        self._build()
+        await self.display(interaction)
 
-        options = []
-        for cog_name in page_cogs:
-            is_selected = cog_name in self.selected_cogs
-            if cog_name in ("bot_health", "onnx_lifecycle"):
-                options.append(discord.SelectOption(
-                    label=cog_name, value=cog_name,
-                    description="Cannot reload (in use)",
-                    emoji=theme.deniedIcon, default=is_selected,
-                ))
-            else:
-                options.append(discord.SelectOption(
-                    label=cog_name, value=cog_name,
-                    emoji=theme.settingsIcon, default=is_selected,
-                ))
+    async def _reload_picked(self, interaction: discord.Interaction):
+        await self._reload(interaction, sorted(self.picked))
 
-        if options:
-            placeholder = (
-                f"Select cogs (page {self.page + 1}/{self.max_page + 1})…"
-                if self.max_page > 0 else "Select cogs to reload…"
-            )
-            if self.selected_cogs:
-                placeholder = f"{len(self.selected_cogs)} selected · {placeholder}"
-            select = discord.ui.Select(
-                placeholder=placeholder,
-                min_values=0,
-                max_values=len(options),
-                options=options,
-                row=0,
-            )
-            select.callback = self.on_cog_select
-            self.add_item(select)
+    async def _reload_all(self, interaction: discord.Interaction):
+        await self._reload(interaction, self.loaded)
 
-        if self.max_page > 0:
-            prev_btn = discord.ui.Button(
-                label="", emoji=theme.prevIcon,
-                style=discord.ButtonStyle.secondary, row=1,
-                disabled=self.page == 0,
-            )
-            prev_btn.callback = self._prev_page
-            self.add_item(prev_btn)
-
-            next_btn = discord.ui.Button(
-                label="", emoji=theme.nextIcon,
-                style=discord.ButtonStyle.secondary, row=1,
-                disabled=self.page >= self.max_page,
-            )
-            next_btn.callback = self._next_page
-            self.add_item(next_btn)
-
-        reload_selected = discord.ui.Button(
-            label="Reload Selected", emoji=theme.refreshIcon,
-            style=discord.ButtonStyle.primary, row=2,
-        )
-        reload_selected.callback = self._on_reload_selected
-        self.add_item(reload_selected)
-
-        reload_all = discord.ui.Button(
-            label="Reload All", emoji=theme.refreshIcon,
-            style=discord.ButtonStyle.danger, row=2,
-        )
-        reload_all.callback = self._on_reload_all
-        self.add_item(reload_all)
-
-        cancel = discord.ui.Button(
-            label="Cancel", emoji=theme.backIcon,
-            style=discord.ButtonStyle.secondary, row=2,
-        )
-        cancel.callback = self._on_cancel
-        self.add_item(cancel)
-
-    async def on_cog_select(self, interaction: discord.Interaction):
-        page_set = set(self._page_slice())
-        chosen = set(interaction.data.get('values', []))
-        self.selected_cogs = (self.selected_cogs - page_set) | chosen
-        self._build_components()
-        await interaction.response.edit_message(view=self)
-
-    async def _prev_page(self, interaction: discord.Interaction):
-        self.page = max(0, self.page - 1)
-        self._build_components()
-        await interaction.response.edit_message(view=self)
-
-    async def _next_page(self, interaction: discord.Interaction):
-        self.page = min(self.max_page, self.page + 1)
-        self._build_components()
-        await interaction.response.edit_message(view=self)
-
-    async def _on_reload_selected(self, interaction: discord.Interaction):
-        if not self.selected_cogs:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Please select at least one cog to reload.",
-                ephemeral=True,
-            )
-            return
-        await self._perform_reload(interaction, sorted(self.selected_cogs))
-
-    async def _on_reload_all(self, interaction: discord.Interaction):
-        await self._perform_reload(interaction, self.loaded_cogs)
-
-    async def _on_cancel(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-
-        wos_api = await self.cog.check_wos_api_status()
-        gift_api = await self.cog.check_gift_distribution_api()
-        db_health = self.cog.get_database_health()
-        log_health = self.cog.get_log_health()
-        system_health = self.cog.get_system_health()
-
-        overall = self.cog.get_overall_status(db_health, log_health, system_health, wos_api, gift_api)
-        embed = await self.cog._build_health_embed(overall, wos_api, gift_api, db_health, log_health, system_health)
-
-        await interaction.followup.edit_message(
-            message_id=interaction.message.id,
-            embed=embed, view=self.parent_view,
-        )
-
-    async def _perform_reload(self, interaction: discord.Interaction, cogs_to_reload: list):
-        """Perform the actual reload operation"""
+    async def _reload(self, interaction: discord.Interaction, names: list[str]):
         busy = _active_work_summary(self.cog.bot)
         if busy:
-            await interaction.response.send_message(
-                f"{theme.warnIcon} Reload blocked: {busy}. Wait for it to finish, then try again.",
-                ephemeral=True,
-            )
+            await ui_v2.tell(interaction, f"{theme.warnIcon} {busy}. Wait for it to finish, then reload.")
             return
         await interaction.response.defer()
-
-        # Show progress
-        progress_embed = discord.Embed(
-            title=f"{theme.refreshIcon} Reloading Cogs...",
-            description=f"Reloading {len(cogs_to_reload)} cog(s)...",
-            color=theme.emColor1
-        )
-        await interaction.followup.edit_message(
-            message_id=interaction.message.id,
-            embed=progress_embed,
-            view=None
-        )
-
-        # Perform reload
-        results = await self.cog.reload_cogs(cogs_to_reload)
-
-        # Build results embed
-        if results['success'] and not results['failed']:
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Reload Complete",
-                description=f"Successfully reloaded **{len(results['success'])}** cog(s).",
-                color=theme.emColor3
-            )
-            if len(results['success']) <= 10:
-                embed.add_field(
-                    name="Reloaded",
-                    value="\n".join([f"• {c}" for c in results['success']]),
-                    inline=False
-                )
-        elif results['failed'] and not results['success']:
-            embed = discord.Embed(
-                title=f"{theme.deniedIcon} Reload Failed",
-                description=f"Failed to reload **{len(results['failed'])}** cog(s).",
-                color=0xFF0000
-            )
-            error_text = "\n".join([f"• **{c}**: {results['errors'].get(c, 'Unknown error')}" for c in results['failed'][:5]])
-            embed.add_field(name="Errors", value=error_text, inline=False)
-        else:
-            embed = discord.Embed(
-                title=f"{theme.warnIcon} Partial Reload",
-                description=f"Reloaded **{len(results['success'])}** cog(s), **{len(results['failed'])}** failed.",
-                color=theme.emColor2
-            )
-            if results['success']:
-                embed.add_field(
-                    name="Succeeded",
-                    value="\n".join([f"• {c}" for c in results['success'][:5]]),
-                    inline=True
-                )
-            if results['failed']:
-                error_text = "\n".join([f"• **{c}**: {results['errors'].get(c, '?')[:30]}" for c in results['failed'][:5]])
-                embed.add_field(name="Failed", value=error_text, inline=True)
-
-        await interaction.followup.edit_message(
-            message_id=interaction.message.id,
-            embed=embed,
-            view=self.parent_view
-        )
+        results = await self.cog.reload_cogs(names)
+        lines = []
+        if results['success']:
+            lines.append(f"{theme.verifiedIcon} Reloaded {count_text(len(results['success']), 'cog')}.")
+        if results['failed']:
+            lines.append(f"{theme.deniedIcon} {count_text(len(results['failed']), 'cog')} couldn't be reloaded:")
+            lines += [f"-# {name}: {str(results['errors'].get(name, 'unknown error'))[:150]}"
+                      for name in results['failed'][:5]]
+        await self.cog.show_health_menu(interaction, "\n".join(lines))
 
 
+class CustomHelperFilesModal(discord.ui.Modal, title="Files to Keep"):
+    """The files in cogs/ that a cleanup leaves alone."""
 
-class CustomHelperFilesModal(discord.ui.Modal, title="Manage Exceptions"):
-    """Modal for managing custom helper files that should be excluded from cleanup"""
-    def __init__(self, cog: BotHealth, current_files: list, unused_files: list, parent_view: HealthMenuView):
+    def __init__(self, menu: UnusedFilesView):
         super().__init__()
-        self.cog = cog
-        self.unused_files = unused_files
-        self.parent_view = parent_view
-
-        # Show current custom files
-        current_value = '\n'.join(current_files) if current_files else ''
-
+        self.menu = menu
         self.helper_files = discord.ui.TextInput(
-            label="Custom Exception Files (one per line)",
-            style=discord.TextStyle.paragraph,
-            placeholder="my_custom_helper\nmy_other_cog\n(without .py extension)",
-            default=current_value,
-            max_length=1000,
-            required=False
-        )
+            label="File names, one per line, without .py", style=discord.TextStyle.paragraph,
+            placeholder="my_custom_helper\nmy_other_cog", default="\n".join(menu.cog.get_custom_helper_files()),
+            max_length=1000, required=False)
         self.add_item(self.helper_files)
 
     async def on_submit(self, interaction: discord.Interaction):
-        try:
-            # Parse the input - split by newlines, clean up
-            raw_input = self.helper_files.value.strip()
-            if raw_input:
-                files = [f.strip() for f in raw_input.split('\n') if f.strip()]
-            else:
-                files = []
-
-            # Save to database
-            self.cog.set_custom_helper_files(files)
-
-            # Show confirmation and refresh the unused files list
-            unused_cogs = self.cog.get_unused_cog_files()
-
-            if not unused_cogs:
-                embed = discord.Embed(
-                    title=f"{theme.verifiedIcon} Exceptions Updated",
-                    description=(
-                        f"Saved **{len(files)}** custom exception(s).\n\n"
-                        f"No unused files remain after applying exceptions."
-                    ),
-                    color=theme.emColor3
-                )
-                await interaction.response.edit_message(embed=embed, view=self.parent_view)
-            else:
-                embed = discord.Embed(
-                    title=f"{theme.trashIcon} Exceptions Updated",
-                    description=(
-                        f"Saved **{len(files)}** custom exception(s).\n\n"
-                        f"**{len(unused_cogs)}** file(s) still flagged as unused:\n"
-                        + "\n".join([f"• `{f}`" for f in unused_cogs[:15]])
-                        + (f"\n*...and {len(unused_cogs) - 15} more*" if len(unused_cogs) > 15 else "")
-                    ),
-                    color=theme.emColor2
-                )
-                embed.set_footer(text="Files will be moved to cogs/old_cogs_archive/ (not deleted)")
-
-                view = CleanCogsConfirmView(self.cog, unused_cogs, self.parent_view)
-                await interaction.response.edit_message(embed=embed, view=view)
-
-        except Exception as e:
-            embed = discord.Embed(
-                title=f"{theme.deniedIcon} Error",
-                description=f"Failed to update exceptions: {e}",
-                color=theme.emColor2
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+        cog = self.menu.cog
+        cog.set_custom_helper_files([name.strip() for name in self.helper_files.value.split("\n") if name.strip()])
+        unused = cog.get_unused_cog_files()
+        if unused:
+            await UnusedFilesView(cog, unused, self.menu.report).display(interaction)
+        else:
+            await cog.show_health_menu(interaction, f"{theme.verifiedIcon} Saved. There are no other unused files.")
 
 
 class HealthSettingsModal(discord.ui.Modal, title="Health Settings"):
@@ -2841,23 +2175,22 @@ class HealthSettingsModal(discord.ui.Modal, title="Health Settings"):
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            # Parse cleanup time
-            time_parts = self.cleanup_time.value.strip().split(':')
-            if len(time_parts) != 2:
-                raise ValueError("Invalid time format. Use HH:MM")
-            hour = int(time_parts[0])
-            minute = int(time_parts[1])
-            if not (0 <= hour <= 23 and 0 <= minute <= 59):
-                raise ValueError("Invalid time. Hour must be 0-23, minute 0-59")
+            try:
+                time = datetime.strptime(self.cleanup_time.value.strip(), "%H:%M")
+            except ValueError:
+                raise ValueError("Enter the cleanup time as HH:MM, like 03:00") from None
+            hour, minute = time.hour, time.minute
 
-            # Parse monthly day
-            monthly_day = int(self.monthly_day.value.strip())
-            if not (0 <= monthly_day <= 28):
-                raise ValueError("Monthly day must be 0-28 (0 to disable)")
+            day = self.monthly_day.value.strip()
+            if not day.isdecimal() or int(day) > 28:
+                raise ValueError("The monthly cleanup day must be 0 to 28 (0 = off)")
+            monthly_day = int(day)
 
             # Parse notify ID
             notify_id = None
             if self.notify_id.value.strip():
+                if not self.notify_id.value.strip().isdecimal():
+                    raise ValueError("The user ID to notify must be a number")
                 notify_id = int(self.notify_id.value.strip())
 
             try:
@@ -2884,40 +2217,9 @@ class HealthSettingsModal(discord.ui.Modal, title="Health Settings"):
 
             set_menu_timeout_minutes(menu_minutes)
             set_confirm_timeout_seconds(confirm_seconds)
-            menu_text = (f"{menu_minutes} {'minute' if menu_minutes == 1 else 'minutes'}" if menu_minutes
-                         else "Never (menus stay usable until the bot restarts)")
-            confirm_text = (f"{confirm_seconds} {'second' if confirm_seconds == 1 else 'seconds'}"
-                            if confirm_seconds else "Never")
-
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Settings Updated",
-                description=(
-                    f"**Daily Cleanup:** {hour:02d}:{minute:02d} UTC\n"
-                    f"**Monthly Deep Cleanup:** {'Day ' + str(monthly_day) if monthly_day else 'Disabled'}\n"
-                    f"**Notifications:** {f'<@{notify_id}>' if notify_id else 'Disabled'}\n"
-                    f"**Menu Timeout:** {menu_text}. Menus you open from now on use this.\n"
-                    f"**Confirm Dialog Timeout:** {confirm_text}"
-                ),
-                color=theme.emColor3
-            )
-
-            view = HealthMenuView(self.cog)
-            await interaction.response.edit_message(embed=embed, view=view)
-
+            await self.cog.show_health_menu(interaction, f"{theme.verifiedIcon} Settings saved.")
         except ValueError as e:
-            embed = discord.Embed(
-                title=f"{theme.deniedIcon} Invalid Input",
-                description=str(e),
-                color=theme.emColor2
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-        except Exception as e:
-            embed = discord.Embed(
-                title=f"{theme.deniedIcon} Error",
-                description=f"Failed to update settings: {e}",
-                color=theme.emColor2
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} {e}")
 
 
 async def setup(bot):

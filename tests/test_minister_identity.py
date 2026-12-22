@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 import cogs.minister_post as mp
+from v2_text import v2_button, v2_text
 from cogs.minister_post import claim_id, name_for, resolve_identity, save_typed_name
 from cogs.minister_signup import scope_minister_tables, MAX_ID_DIGITS, ensure_signup_schema, get_player, upsert_player
 
@@ -119,8 +120,8 @@ class FakeResponse:
     def __init__(self):
         self.sent, self.modal = None, None
 
-    async def send_message(self, embed=None, view=None, ephemeral=False):
-        self.sent = SimpleNamespace(embed=embed, view=view, ephemeral=ephemeral)
+    async def send_message(self, view=None, ephemeral=False):
+        self.sent = SimpleNamespace(view=view, text=v2_text(view).split("\n", 1)[1], ephemeral=ephemeral)
 
     async def send_modal(self, modal):
         self.modal = modal
@@ -151,10 +152,10 @@ def run_flow(conn, users, action):
 def test_bad_player_id_gets_its_message_and_retry_keeps_the_rest(conn, users, text, message):
     interaction = fake_interaction()
     run_flow(conn, users, lambda flow: flow.signup_entered(interaction, text, "SiR", "Phatty"))
-    assert interaction.response.sent.embed.description == message
+    assert interaction.response.sent.text == message
     assert get_player(conn, 7) is None
     retry = fake_interaction()
-    asyncio.run(interaction.response.sent.view.action(retry))
+    asyncio.run(v2_button(interaction.response.sent.view, "Try again").callback(retry))
     modal = retry.response.modal
     assert modal.tag_input.default == "SiR" and modal.name_input.default == "Phatty"
 
@@ -162,9 +163,9 @@ def test_bad_player_id_gets_its_message_and_retry_keeps_the_rest(conn, users, te
 def test_player_id_of_max_length_is_accepted(conn, users):
     interaction = fake_interaction()
     run_flow(conn, users, lambda flow: flow.signup_entered(interaction, "9" * MAX_ID_DIGITS, "SiR", "Phatty"))
-    assert interaction.response.sent.embed.description == mp.ID_UNKNOWN
+    assert interaction.response.sent.text == mp.ID_UNKNOWN
     retry = fake_interaction()
-    asyncio.run(interaction.response.sent.view.action(retry))
+    asyncio.run(v2_button(interaction.response.sent.view, "Try again").callback(retry))
     modal = retry.response.modal
     assert modal.player_id.default == "9" * MAX_ID_DIGITS and modal.name_input.default == "Phatty"
 
@@ -189,7 +190,7 @@ def test_first_sign_up_links_saves_and_goes_straight_on(conn, users):
 def test_first_sign_up_without_a_name_the_bot_lacks_asks_again(conn, users):
     interaction = fake_interaction(user_id=2)
     _, reached = run_flow(conn, users, lambda flow: flow.signup_entered(interaction, "7", "SiR", ""))
-    assert reached == [] and interaction.response.sent.embed.description == mp.NAME_MISSING
+    assert reached == [] and interaction.response.sent.text == mp.NAME_MISSING
     assert get_player(conn, 7) is None
 
 
@@ -203,7 +204,7 @@ def test_first_sign_up_keeps_the_name_the_bot_already_knows(conn, users):
 def test_first_sign_up_refuses_an_id_linked_elsewhere(conn, users):
     interaction = fake_interaction(user_id=2)
     _, reached = run_flow(conn, users, lambda flow: flow.signup_entered(interaction, "6", "SiR", ""))
-    assert reached == [] and interaction.response.sent.embed.description == mp.ID_TAKEN
+    assert reached == [] and interaction.response.sent.text == mp.ID_TAKEN
 
 
 def test_returning_player_with_tag_and_name_gets_no_pop_up(conn, users):
@@ -235,7 +236,7 @@ def test_linked_player_who_left_the_alliance_is_stopped(conn, users):
     upsert_player(conn, 555, alliance_tag="SiR", discord_id=4)
     interaction = fake_interaction(user_id=4)
     _, reached = run_flow(conn, users, lambda flow: flow.start(interaction))
-    assert reached == [] and interaction.response.sent.embed.description == mp.NO_LONGER_MEMBER
+    assert reached == [] and interaction.response.sent.text == mp.NO_LONGER_MEMBER
 
 
 def test_linked_player_who_left_can_still_sign_up_with_open_registration(conn, users):
@@ -251,9 +252,9 @@ def test_blank_name_is_refused_and_retry_keeps_tag(conn, users):
     interaction = fake_interaction()
     _, reached = run_flow(conn, users, lambda flow: flow.details_entered(interaction, 7, "SiR", ""))
     assert reached == [] and get_player(conn, 7) is None
-    assert interaction.response.sent.embed.description == mp.NAME_MISSING
+    assert interaction.response.sent.text == mp.NAME_MISSING
     retry = fake_interaction()
-    asyncio.run(interaction.response.sent.view.action(retry))
+    asyncio.run(v2_button(interaction.response.sent.view, "Try again").callback(retry))
     modal = retry.response.modal
     assert modal.name_input is not None and modal.tag_input.default == "SiR"
 
@@ -262,9 +263,9 @@ def test_invalid_tag_retry_keeps_typed_name_and_tag(conn, users):
     interaction = fake_interaction()
     _, reached = run_flow(conn, users, lambda flow: flow.details_entered(interaction, 7, "ab", "Phatty"))
     assert reached == [] and get_player(conn, 7) is None
-    assert interaction.response.sent.embed.description == mp.TAG_INVALID
+    assert interaction.response.sent.text == mp.TAG_INVALID
     retry = fake_interaction()
-    asyncio.run(interaction.response.sent.view.action(retry))
+    asyncio.run(v2_button(interaction.response.sent.view, "Try again").callback(retry))
     modal = retry.response.modal
     assert modal.name_input.default == "Phatty" and modal.tag_input.default == "ab"
 

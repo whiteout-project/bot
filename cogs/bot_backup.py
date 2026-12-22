@@ -15,8 +15,9 @@ import traceback
 import logging
 import asyncio
 from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, menu_timeout, confirm_timeout
-from .bot_backup_import import show_import_menu
+from . import ui_v2
+from .pimp_my_bot import count_text, theme, menu_timeout
+from .bot_backup_import import ImportSourceView
 
 logger = logging.getLogger('bot')
 
@@ -214,66 +215,9 @@ class BackupOperations(commands.Cog):
     async def before_automatic_backup(self):
         await self.bot.wait_until_ready()
 
-    async def show_backup_menu(self, interaction: discord.Interaction):
-        is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin or not is_global:
-            await interaction.response.send_message(f"{theme.deniedIcon} This menu is only available for Global Admins!", ephemeral=True)
-            return
-
-        space_info = self.get_disk_space_info()
-        estimated_backup_size = self.estimate_backup_size()
-        backup_files = self.get_backup_files()
-        settings = self.get_settings()
-
-        free_line = (
-            f"{theme.saveIcon} **Free Space:** {space_info['free_mb']:.1f} MB"
-            if space_info else
-            f"{theme.saveIcon} **Free Space:** Unknown"
-        )
-        if settings.get('auto_enabled'):
-            auto_line = (
-                f"{theme.alarmClockIcon} **Auto Backup:** Every "
-                f"{settings.get('auto_interval_hours', 3)} hour(s) "
-                f"· keep last {settings.get('keep_automatic', 2)}"
-            )
-        else:
-            auto_line = f"{theme.alarmClockIcon} **Auto Backup:** Disabled"
-
-        embed = discord.Embed(
-            title=f"{theme.saveIcon} Backup System",
-            description=(
-                f"**System Status**\n"
-                f"{theme.upperDivider}\n"
-                f"{free_line}\n"
-                f"{theme.chartIcon} **Estimated Backup Size:** {estimated_backup_size:.1f} MB\n"
-                f"{theme.documentIcon} **Local Backups:** {len(backup_files)} files\n"
-                f"{auto_line}\n"
-                f"{theme.lowerDivider}\n\n"
-                f"**Available Operations**\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.lockIcon} **Set Password**\n"
-                f"└ Encrypt future backups with a password\n\n"
-                f"{theme.saveIcon} **Create Backup**\n"
-                f"└ Make a backup now via DM or local save\n\n"
-                f"{theme.settingsIcon} **Auto Backup Settings**\n"
-                f"└ Schedule automatic backups and retention\n\n"
-                f"{theme.listIcon} **View Local Backups**\n"
-                f"└ List and clean up saved backup files\n\n"
-                f"{theme.importIcon} **Import from JS Bot**\n"
-                f"└ Bring alliances, members, and gift data over from the JS bot\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor1,
-        )
-
-        if space_info and space_info['free_mb'] < 100:
-            embed.add_field(
-                name=f"{theme.warnIcon} Low Disk Space Warning",
-                value=f"Only {space_info['free_mb']:.1f} MB free. Consider cleaning old backups.",
-                inline=False,
-            )
-
-        await interaction.response.edit_message(embed=embed, view=BackupView(self))
+    async def show_backup_menu(self, interaction: discord.Interaction, notice: str = ""):
+        if await _global_admin_check(interaction):
+            await BackupView(self, notice).display(interaction)
 
     def get_backup_files(self):
         """Get list of all local backup files"""
@@ -389,27 +333,16 @@ class BackupOperations(commands.Cog):
                         user = await self.bot.fetch_user(int(user_id))
                         dm_channel = user.dm_channel or await user.create_dm()
                         
-                        embed = discord.Embed(
-                            title=f"{theme.saveIcon} Database Backup",
-                            description=(
-                                f"**Backup Details**\n"
-                                f"{theme.upperDivider}\n"
-                                f"{theme.calendarIcon} **Created:** {timestamp.strftime('%Y-%m-%d %H:%M:%S')}\n"
-                                f"{theme.documentIcon} **Type:** {backup_type}\n"
-                                f"{theme.shieldIcon} **Password Protected:** {'Yes' if backup_password else 'No'}\n"
-                                f"{theme.chartIcon} **File Size:** {file_size / 1024 / 1024:.2f} MB\n"
-                                f"{theme.lowerDivider}\n\n"
-                                f"{theme.warnIcon} **Important:**\n"
-                                f"• {'Use your backup password to open this file' if backup_password else 'This file is not password protected'}\n"
-                                f"• Store this file in a secure location\n"
-                                f"• This backup expires in 30 days from Discord"
-                            ),
-                            color=theme.emColor3
-                        )
-
-                        with open(temp_filepath, 'rb') as f:
-                            file = discord.File(f, filename=filename)
-                            await dm_channel.send(embed=embed, file=file)
+                        details = [
+                            f"**Made:** {timestamp.strftime('%Y-%m-%d %H:%M:%S')}",
+                            f"**Size:** {file_size / 1024 / 1024:.2f} MB",
+                            "Open it with your backup password." if backup_password
+                            else f"{theme.warnIcon} It has no password, so keep it somewhere safe.",
+                        ]
+                        await dm_channel.send(
+                            view=ui_v2.post(f"{theme.saveIcon} Database Backup", "\n".join(details),
+                                            discord.ui.File(f"attachment://{filename}"), color=theme.emColor3),
+                            file=discord.File(temp_filepath, filename=filename))
 
                         return filename
 
@@ -453,17 +386,18 @@ class BackupOperations(commands.Cog):
             return 0
 
 async def _global_admin_check(interaction: discord.Interaction) -> bool:
-    """Re-verify Global Admin on every click (persisted menus can be re-clicked)."""
-    _, is_global = PermissionManager.is_admin(interaction.user.id)
-    if not is_global:
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} Only global admins can use this menu.", ephemeral=True
-        )
-        return False
-    return True
+    """Checked again on every click, the person may have lost access since the menu was opened."""
+    if PermissionManager.is_admin(interaction.user.id)[1]:
+        return True
+    await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can use this menu.")
+    return False
 
 
-class BackupView(discord.ui.View):
+def _megabytes(path: str) -> str:
+    return f"{os.path.getsize(path) / (1024 * 1024):.2f} MB"
+
+
+class BackupScreen(ui_v2.MenuLayout):
     def __init__(self, cog):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
@@ -471,465 +405,201 @@ class BackupView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _global_admin_check(interaction)
 
-    @discord.ui.button(label="Set Password", emoji=f"{theme.lockIcon}", style=discord.ButtonStyle.primary, row=0)
-    async def set_password(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _to_backups(self, interaction: discord.Interaction):
+        await self.cog.show_backup_menu(interaction)
+
+
+class BackupView(BackupScreen):
+    """Maintenance -> Backup System."""
+
+    def __init__(self, cog, notice: str = ""):
+        super().__init__(cog)
+        space, settings = cog.get_disk_space_info(), cog.get_settings()
+        files = cog.get_backup_files()
+        free = f"{space['free_mb']:,.0f} MB free on the bot's disk" if space else "Free disk space unknown"
+        lines = [notice] * bool(notice) + [f"{theme.chartIcon} A backup is about {cog.estimate_backup_size():.1f} MB. {free}."]
+        if space and space['free_mb'] < 100:
+            lines.append(f"{theme.warnIcon} **The disk is almost full.** Clean up old backups.")
+        primary = discord.ButtonStyle.primary
+        self.show(
+            ui_v2.header(theme.saveIcon, "Backup System"),
+            ui_v2.text("\n".join(lines)),
+            ui_v2.separator(),
+            ui_v2.setting_row(theme.saveIcon, "Save a Backup", "In the bot's backups folder",
+                              ui_v2.button("Save", self._save, style=discord.ButtonStyle.success)),
+            ui_v2.setting_row(theme.messageIcon, "Send Me a Backup", "By direct message, up to 24 MB",
+                              ui_v2.button("Send", self._send, style=discord.ButtonStyle.success)),
+            ui_v2.setting_row(theme.lockIcon, "Password", "Locks the backups you make from now on",
+                              ui_v2.button("Set", self._password, style=primary)),
+            ui_v2.separator(),
+            ui_v2.open_row(theme.alarmClockIcon, "Auto Backup", f"Every {count_text(settings['auto_interval_hours'], 'hour')}"
+                           if settings['auto_enabled'] else "Off", self._settings),
+            ui_v2.open_row(theme.listIcon, "Saved Backups", count_text(len(files), "file"), self._files),
+            ui_v2.open_row(theme.importIcon, "Import from JS Bot", "Alliances, members and gift codes of the old bot",
+                           self._import),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
+
+    async def _make(self, interaction: discord.Interaction, save_locally: bool):
+        await interaction.response.defer()
+        user_id, method = str(interaction.user.id), "Local" if save_locally else "DM"
+        can_backup, reason = self.cog.can_create_backup(save_locally=save_locally)
+        if not can_backup:
+            await self.cog.show_backup_menu(interaction, f"{theme.deniedIcon} {reason}")
+            return
+        filename = await self.cog.create_backup(user_id, "Manual", save_locally=save_locally)
+        self.cog.log_backup(user_id, bool(filename), "Manual Backup", method, filename,
+                            None if filename else "Creation failed")
+        if not filename:
+            notice = f"{theme.deniedIcon} " + ("The backup couldn't be made. Check the disk space." if save_locally else
+                                               "The backup couldn't be sent. Check that you accept direct messages.")
+        elif save_locally:
+            path = os.path.join(self.cog.backup_dir, filename)
+            notice = f"{theme.verifiedIcon} **Backup saved** ({_megabytes(path)})\n-# `{os.path.abspath(path)}`"
+        else:
+            notice = f"{theme.verifiedIcon} **Backup sent** to your direct messages"
+        await self.cog.show_backup_menu(interaction, notice)
+
+    async def _save(self, interaction: discord.Interaction):
+        await self._make(interaction, save_locally=True)
+
+    async def _send(self, interaction: discord.Interaction):
+        await self._make(interaction, save_locally=False)
+
+    async def _password(self, interaction: discord.Interaction):
         await interaction.response.send_modal(BackupPasswordModal(self.cog))
 
-    @discord.ui.button(label="Create Backup", emoji=f"{theme.saveIcon}", style=discord.ButtonStyle.success, row=0)
-    async def create_backup(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = discord.Embed(
-            title=f"{theme.saveIcon} Create Backup",
-            description=(
-                f"Choose how you want to receive your backup:\n\n"
-                f"**{theme.messageIcon} Direct Message**\n"
-                f"• Sent to your DMs\n"
-                f"• Limited to 24MB (Discord limit)\n"
-                f"• Expires in 30 days\n\n"
-                f"**{theme.saveIcon} Save Locally**\n"
-                f"• Saved to server's backup folder\n"
-                f"• No size limit (uses server storage)\n"
-                f"• Permanent until manually deleted"
-            ),
-            color=theme.emColor1,
-        )
-        await interaction.response.send_message(
-            embed=embed, view=BackupChoiceView(self.cog, interaction.user.id), ephemeral=True
-        )
+    async def _settings(self, interaction: discord.Interaction):
+        await BackupSettingsView(self.cog).display(interaction)
 
-    @discord.ui.button(label="Auto Backup Settings", emoji=f"{theme.settingsIcon}", style=discord.ButtonStyle.primary, row=0)
-    async def settings_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        view = BackupSettingsView(self.cog)
-        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+    async def _files(self, interaction: discord.Interaction):
+        await BackupManageView(self.cog).display(interaction)
 
-    @discord.ui.button(label="View Local Backups", emoji=f"{theme.listIcon}", style=discord.ButtonStyle.primary, row=1)
-    async def view_backups(self, interaction: discord.Interaction, button: discord.ui.Button):
-        view = BackupManageView(self.cog)
-        await interaction.response.edit_message(embed=view.build_embed(), view=view)
-
-    @discord.ui.button(label="Import from JS Bot", emoji=f"{theme.importIcon}", style=discord.ButtonStyle.primary, row=1)
-    async def import_from_js(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await show_import_menu(self.cog, interaction)
-
-    @discord.ui.button(label="Back", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary, row=1)
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        main_menu_cog = self.cog.bot.get_cog("MainMenu")
-        if main_menu_cog:
-            await main_menu_cog.show_maintenance(interaction)
-
-class BackupChoiceView(discord.ui.View):
-    def __init__(self, cog, user_id):
-        super().__init__(timeout=confirm_timeout())
-        self.cog = cog
-        self.user_id = user_id
-
-    @discord.ui.button(label="Send to DM", emoji=f"{theme.messageIcon}", style=discord.ButtonStyle.primary)
-    async def send_dm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(f"{theme.deniedIcon} This is not your menu!", ephemeral=True)
-            return
-
-        await interaction.response.defer(ephemeral=True)
-        
-        # Check if we can create DM backup
-        can_backup, reason = self.cog.can_create_backup(save_locally=False)
-        if not can_backup:
-            embed = discord.Embed(
-                title=f"{theme.deniedIcon} Cannot Create DM Backup",
-                description=reason,
-                color=theme.emColor2
-            )
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            return
-        
-        filename = await self.cog.create_backup(str(self.user_id), "Manual", save_locally=False)
-        
-        if filename:
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Backup Sent",
-                description=f"Backup `{filename}` has been sent to your direct messages!",
-                color=theme.emColor3
-            )
-            self.cog.log_backup(str(self.user_id), True, "Manual Backup", "DM", filename)
-        else:
-            embed = discord.Embed(
-                title=f"{theme.deniedIcon} Backup Failed",
-                description="Failed to create or send backup. Check file size and try local save instead.",
-                color=theme.emColor2
-            )
-            self.cog.log_backup(str(self.user_id), False, "Manual Backup", "DM", None, "Creation/send failed")
-
-        await interaction.followup.send(embed=embed, ephemeral=True)
-
-    @discord.ui.button(label="Save Locally", emoji=f"{theme.saveIcon}", style=discord.ButtonStyle.success)
-    async def save_local(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(f"{theme.deniedIcon} This is not your menu!", ephemeral=True)
-            return
-
-        await interaction.response.defer(ephemeral=True)
-        
-        # Check if we can create local backup
-        can_backup, reason = self.cog.can_create_backup(save_locally=True)
-        if not can_backup:
-            embed = discord.Embed(
-                title=f"{theme.deniedIcon} Cannot Create Local Backup",
-                description=reason,
-                color=theme.emColor2
-            )
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            return
-        
-        filename = await self.cog.create_backup(str(self.user_id), "Manual", save_locally=True)
-        
-        if filename:
-            file_path = os.path.join(self.cog.backup_dir, filename)
-            file_size = os.path.getsize(file_path) / (1024 * 1024)
-            
-            embed = discord.Embed(
-                title=f"{theme.verifiedIcon} Local Backup Created",
-                description=(
-                    f"**Backup Details:**\n"
-                    f"{theme.documentIcon} **File:** {filename}\n"
-                    f"{theme.chartIcon} **Size:** {file_size:.2f} MB\n"
-                    f"{theme.pinIcon} **Location:** `{os.path.abspath(file_path)}`\n\n"
-                    f"Use 'View Local Backups' to manage your saved backups."
-                ),
-                color=theme.emColor3
-            )
-            self.cog.log_backup(str(self.user_id), True, "Manual Backup", "Local", filename)
-        else:
-            embed = discord.Embed(
-                title=f"{theme.deniedIcon} Backup Failed",
-                description="Failed to create local backup. Check disk space and try again.",
-                color=theme.emColor2
-            )
-            self.cog.log_backup(str(self.user_id), False, "Manual Backup", "Local", None, "Creation failed")
-
-        await interaction.followup.send(embed=embed, ephemeral=True)
-
-
-class BackupManageView(discord.ui.View):
-    """View Local Backups page: lists files and lets the admin trim manual
-    backups beyond the configured keep count."""
-
-    def __init__(self, cog, status_note: str | None = None):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.status_note = status_note
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await _global_admin_check(interaction)
-
-    def build_embed(self) -> discord.Embed:
-        backup_files = self.cog.get_backup_files()
-        settings = self.cog.get_settings()
-        embed = discord.Embed(
-            title=f"{theme.listIcon} Local Backup Files",
-            color=theme.emColor1,
-        )
-
-        if not backup_files:
-            embed.description = (
-                f"No local backup files yet.\n\n"
-                f"Use **Create Backup** from the Backup System menu, or wait "
-                f"for the next automatic backup."
-            )
-            return embed
-
-        total_size = 0
-        for filepath in backup_files[:10]:
-            filename = os.path.basename(filepath)
-            file_size = os.path.getsize(filepath)
-            total_size += file_size
-            mod_time = datetime.datetime.fromtimestamp(os.path.getmtime(filepath))
-            embed.add_field(
-                name=f"{theme.documentIcon} {filename}",
-                value=(
-                    f"{theme.chartIcon} {file_size / (1024 * 1024):.2f} MB\n"
-                    f"{theme.alarmClockIcon} {mod_time.strftime('%Y-%m-%d %H:%M:%S')}"
-                ),
-                inline=True,
-            )
-
-        embed.add_field(
-            name=f"{theme.chartIcon} Summary",
-            value=(
-                f"Total shown: {total_size / (1024 * 1024):.2f} MB · "
-                f"Files: {min(len(backup_files), 10)} of {len(backup_files)}\n"
-                f"Retention: keep last **{settings.get('keep_manual', 5)}** manual · "
-                f"**{settings.get('keep_automatic', 2)}** automatic"
-            ),
-            inline=False,
-        )
-
-        if self.status_note:
-            embed.add_field(
-                name=f"{theme.verifiedIcon} Last Action",
-                value=self.status_note,
-                inline=False,
-            )
-
-        return embed
-
-    @discord.ui.button(label="Clean Old Backups", emoji=f"{theme.cleanIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def clean_backups(self, interaction: discord.Interaction, button: discord.ui.Button):
-        settings = self.cog.get_settings()
-        keep_manual = max(1, int(settings.get('keep_manual') or 5))
-        keep_auto = max(1, int(settings.get('keep_automatic') or 2))
-        manual_removed = await self.cog.cleanup_old_backups("manual", keep=keep_manual)
-        auto_removed = await self.cog.cleanup_old_backups("automatic", keep=keep_auto)
-
-        if manual_removed == 0 and auto_removed == 0:
-            self.status_note = (
-                f"Already within retention limits — nothing to remove."
-            )
-        else:
-            parts = []
-            if manual_removed:
-                parts.append(f"{manual_removed} manual")
-            if auto_removed:
-                parts.append(f"{auto_removed} automatic")
-            self.status_note = f"Removed {' and '.join(parts)} backup(s)."
-
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="Back", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary, row=0)
-    async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.cog.show_backup_menu(interaction)
-
-
-class BackupSettingsView(discord.ui.View):
-    """Configure auto-backup behavior: on/off, interval, and how many of each
-    type to keep."""
-
-    def __init__(self, cog):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self._build_components()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await _global_admin_check(interaction)
-
-    def build_embed(self) -> discord.Embed:
-        s = self.cog.get_settings()
-        last = s.get('last_auto_backup_at') or '—'
-        if last != '—':
-            try:
-                last = datetime.datetime.fromisoformat(last).strftime('%Y-%m-%d %H:%M UTC')
-            except ValueError:
-                pass
-        status = (
-            f"{theme.verifiedIcon} `enabled`" if s.get('auto_enabled')
-            else f"{theme.deniedIcon} `disabled`"
-        )
-        return discord.Embed(
-            title=f"{theme.settingsIcon} Auto Backup Settings",
-            description=(
-                f"Control how often the bot creates automatic local backups "
-                f"and how many it keeps before pruning older ones.\n\n"
-                f"{theme.upperDivider}\n"
-                f"{theme.alarmClockIcon} **Auto Backup:** {status}\n"
-                f"{theme.timeIcon} **Interval:** every "
-                f"`{s.get('auto_interval_hours', 3)}` hour(s)\n"
-                f"{theme.saveIcon} **Retention (Automatic):** keep last "
-                f"`{s.get('keep_automatic', 2)}`\n"
-                f"{theme.documentIcon} **Retention (Manual):** keep last "
-                f"`{s.get('keep_manual', 5)}`\n"
-                f"{theme.lowerDivider}\n\n"
-                f"_Last automatic backup:_ `{last}`"
-            ),
-            color=theme.emColor1,
-        )
-
-    def _build_components(self):
-        self.clear_items()
-        s = self.cog.get_settings()
-        enabled = bool(s.get('auto_enabled'))
-
-        toggle = discord.ui.Button(
-            label=f"Auto Backup: {'On' if enabled else 'Off'}",
-            emoji=f"{theme.alarmClockIcon}",
-            style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary,
-            row=0,
-        )
-        toggle.callback = self._toggle_enabled
-        self.add_item(toggle)
-
-        interval_btn = discord.ui.Button(
-            label="Edit Interval", emoji=f"{theme.timeIcon}",
-            style=discord.ButtonStyle.secondary, row=0,
-        )
-        interval_btn.callback = self._edit_interval
-        self.add_item(interval_btn)
-
-        retention_btn = discord.ui.Button(
-            label="Edit Retention", emoji=f"{theme.saveIcon}",
-            style=discord.ButtonStyle.secondary, row=0,
-        )
-        retention_btn.callback = self._edit_retention
-        self.add_item(retention_btn)
-
-        back_btn = discord.ui.Button(
-            label="Back", emoji=f"{theme.backIcon}",
-            style=discord.ButtonStyle.secondary, row=1,
-        )
-        back_btn.callback = self._back
-        self.add_item(back_btn)
-
-    async def _refresh(self, interaction: discord.Interaction):
-        self._build_components()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    async def _toggle_enabled(self, interaction: discord.Interaction):
-        s = self.cog.get_settings()
-        self.cog.update_settings(auto_enabled=0 if s.get('auto_enabled') else 1)
-        await self._refresh(interaction)
-
-    async def _edit_interval(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(
-            _BackupNumberModal(
-                self.cog, parent_view=self, field='auto_interval_hours',
-                title="Set Auto Backup Interval",
-                label="Hours between backups (1-168)",
-                default=str(self.cog.get_settings().get('auto_interval_hours', 3)),
-                min_value=1, max_value=168,
-            )
-        )
-
-    async def _edit_retention(self, interaction: discord.Interaction):
-        s = self.cog.get_settings()
-        await interaction.response.send_modal(
-            _RetentionModal(
-                self.cog, parent_view=self,
-                default_auto=str(s.get('keep_automatic', 2)),
-                default_manual=str(s.get('keep_manual', 5)),
-            )
-        )
+    async def _import(self, interaction: discord.Interaction):
+        await ImportSourceView(self.cog).display(interaction)
 
     async def _back(self, interaction: discord.Interaction):
-        await self.cog.show_backup_menu(interaction)
+        await self.cog.bot.get_cog("MainMenu").show_maintenance(interaction)
 
 
-class _BackupNumberModal(discord.ui.Modal):
-    """Single-field numeric modal that writes to a specific column on
-    backup_settings, then refreshes the parent view in place."""
+class BackupManageView(BackupScreen):
+    """The backups in the bot's folder, and a cleanup down to the number to keep."""
 
-    def __init__(self, cog, parent_view, field, title, label, default,
-                 min_value: int, max_value: int):
+    def __init__(self, cog, notice: str = ""):
+        super().__init__(cog)
+        files, settings = cog.get_backup_files(), cog.get_settings()
+        self.keep = {"manual": max(1, settings['keep_manual']), "automatic": max(1, settings['keep_automatic'])}
+        lines = [f"{theme.documentIcon} `{os.path.basename(path)}`\n-# {_megabytes(path)} · "
+                 f"<t:{int(os.path.getmtime(path))}:f>" for path in files]
+        self.show(
+            ui_v2.header(theme.listIcon, "Saved Backups"),
+            *([ui_v2.text(notice)] if notice else []),
+            ui_v2.listing(lines or ["No backups yet."], "backups", 2500),
+            ui_v2.separator(),
+            ui_v2.setting_row(theme.cleanIcon, "Clean Up", f"Keeps the newest {self.keep['manual']} manual and "
+                              f"{self.keep['automatic']} automatic backups",
+                              ui_v2.button("Clean", self._clean, disabled=not files, style=discord.ButtonStyle.danger)),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._to_backups, emoji=theme.backIcon)))
+
+    async def _clean(self, interaction: discord.Interaction):
+        removed = [await self.cog.cleanup_old_backups(kind, keep=keep) for kind, keep in self.keep.items()]
+        await BackupManageView(self.cog, f"{theme.verifiedIcon} " + (
+            f"Removed {count_text(sum(removed), 'backup')}." if any(removed) else "Nothing to remove.")
+        ).display(interaction)
+
+
+class BackupSettingsView(BackupScreen):
+    """Automatic backups: on or off, how often, and how many backups to keep."""
+
+    def __init__(self, cog):
+        super().__init__(cog)
+        self._build()
+
+    def _build(self):
+        s = self.cog.get_settings()
+        last = s.get('last_auto_backup_at')
+        try:  # stored in UTC without a time zone
+            last = datetime.datetime.fromisoformat(last).replace(tzinfo=datetime.timezone.utc)
+            last = f"<t:{int(last.timestamp())}:R>"
+        except (TypeError, ValueError):
+            last = "never"
+        self.show(
+            ui_v2.header(theme.alarmClockIcon, "Auto Backup"),
+            ui_v2.text(f"The bot saves its data in the backups folder by itself.\n**Last one:** {last}"),
+            ui_v2.separator(),
+            ui_v2.setting_row(theme.alarmClockIcon, "Auto Backup", "Save backups on a schedule",
+                              ui_v2.toggle_button(bool(s['auto_enabled']), self._toggle)),
+            ui_v2.setting_row(theme.timeIcon, "Interval", "Time between two backups",
+                              ui_v2.button(count_text(s['auto_interval_hours'], "hour"), self._edit_interval)),
+            ui_v2.setting_row(theme.saveIcon, "Backups to Keep", "The oldest ones are removed",
+                              ui_v2.button(f"{s['keep_automatic']} automatic, {s['keep_manual']} manual",
+                                           self._edit_retention)),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._to_backups, emoji=theme.backIcon)))
+
+    async def refresh(self, interaction: discord.Interaction):
+        self._build()
+        await self.display(interaction)
+
+    async def _toggle(self, interaction: discord.Interaction):
+        self.cog.update_settings(auto_enabled=0 if self.cog.get_settings()['auto_enabled'] else 1)
+        await self.refresh(interaction)
+
+    async def _edit_interval(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(BackupNumbersModal(self, "Auto Backup Interval", {
+            'auto_interval_hours': ("Hours between backups (1-168)", 168)}))
+
+    async def _edit_retention(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(BackupNumbersModal(self, "Backups to Keep", {
+            'keep_automatic': ("Automatic backups to keep (1-30)", 30),
+            'keep_manual': ("Manual backups to keep (1-30)", 30)}))
+
+
+class BackupNumbersModal(discord.ui.Modal):
+    """Asks for whole numbers and saves them together. `fields` is {setting: (label, highest value)}."""
+
+    def __init__(self, menu: BackupSettingsView, title: str, fields: dict[str, tuple[str, int]]):
         super().__init__(title=title)
-        self.cog = cog
-        self.parent_view = parent_view
-        self.field = field
-        self.min_value = min_value
-        self.max_value = max_value
-        self.input = discord.ui.TextInput(
-            label=label, default=default, required=True, max_length=5,
-        )
-        self.add_item(self.input)
+        self.menu = menu
+        self.fields = fields
+        settings = menu.cog.get_settings()
+        self.inputs = {name: discord.ui.TextInput(label=label, default=str(settings[name]), max_length=5)
+                       for name, (label, _) in fields.items()}
+        for item in self.inputs.values():
+            self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        try:
-            value = int(self.input.value.strip())
-        except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Please enter a whole number.", ephemeral=True
-            )
-            return
-        if not (self.min_value <= value <= self.max_value):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Value must be between {self.min_value} and {self.max_value}.",
-                ephemeral=True,
-            )
-            return
-
-        self.cog.update_settings(**{self.field: value})
-        self.parent_view._build_components()
-        await interaction.response.edit_message(
-            embed=self.parent_view.build_embed(), view=self.parent_view
-        )
+        values = {}
+        for name, (_, highest) in self.fields.items():
+            raw = self.inputs[name].value.strip()
+            if not raw.isdecimal() or not 1 <= int(raw) <= highest:
+                await ui_v2.tell(interaction, f"{theme.deniedIcon} Enter a whole number from 1 to {highest}.")
+                return
+            values[name] = int(raw)
+        self.menu.cog.update_settings(**values)
+        await self.menu.refresh(interaction)
 
 
-class _RetentionModal(discord.ui.Modal):
-    """Two-field modal for the auto + manual retention counts. Validates both
-    before writing so a single bad value doesn't half-update the settings."""
+class BackupPasswordModal(discord.ui.Modal, title="Backup Password"):
+    password = discord.ui.TextInput(label="Password", placeholder="Leave empty to remove your password",
+                                    max_length=50, required=False)
 
-    def __init__(self, cog, parent_view, default_auto: str, default_manual: str):
-        super().__init__(title="Edit Backup Retention")
-        self.cog = cog
-        self.parent_view = parent_view
-        self.auto_input = discord.ui.TextInput(
-            label="Automatic backups to keep (1-30)",
-            default=default_auto, required=True, max_length=5,
-        )
-        self.manual_input = discord.ui.TextInput(
-            label="Manual backups to keep (1-30)",
-            default=default_manual, required=True, max_length=5,
-        )
-        self.add_item(self.auto_input)
-        self.add_item(self.manual_input)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        try:
-            auto = int(self.auto_input.value.strip())
-            manual = int(self.manual_input.value.strip())
-        except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Both fields must be whole numbers.", ephemeral=True
-            )
-            return
-        if not (1 <= auto <= 30) or not (1 <= manual <= 30):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Both values must be between 1 and 30.", ephemeral=True
-            )
-            return
-
-        self.cog.update_settings(keep_automatic=auto, keep_manual=manual)
-        self.parent_view._build_components()
-        await interaction.response.edit_message(
-            embed=self.parent_view.build_embed(), view=self.parent_view
-        )
-
-
-class BackupPasswordModal(discord.ui.Modal, title="Set Backup Password"):
     def __init__(self, cog):
         super().__init__()
         self.cog = cog
 
-    password = discord.ui.TextInput(
-        label="Backup Password",
-        placeholder="Enter a secure password (leave empty to remove password)...",
-        min_length=0,
-        max_length=50,
-        required=False
-    )
-
     async def on_submit(self, interaction: discord.Interaction):
-        password_value = self.password.value.strip()
-        
-        conn = sqlite3.connect(self.cog.db_path)
-        cursor = conn.cursor()
-        
-        if password_value:
-            cursor.execute(
-                "INSERT OR REPLACE INTO backup_passwords (discord_id, backup_password) VALUES (?, ?)",
-                (str(interaction.user.id), password_value)
-            )
-            message = "Your backup password has been saved successfully!"
-            title = f"{theme.verifiedIcon} Password Set"
-        else:
-            cursor.execute("DELETE FROM backup_passwords WHERE discord_id = ?", (str(interaction.user.id),))
-            message = "Your backup password has been removed. Future backups will not be encrypted."
-            title = f"{theme.verifiedIcon} Password Removed"
-        
-        conn.commit()
-        conn.close()
+        password, user_id = self.password.value.strip(), str(interaction.user.id)
+        with closing(sqlite3.connect(self.cog.db_path)) as conn, conn:
+            if password:
+                conn.execute("INSERT OR REPLACE INTO backup_passwords (discord_id, backup_password) VALUES (?, ?)",
+                             (user_id, password))
+            else:
+                conn.execute("DELETE FROM backup_passwords WHERE discord_id = ?", (user_id,))
+        await self.cog.show_backup_menu(interaction, f"{theme.verifiedIcon} " + (
+            "Your backup password is set." if password else "Password removed. New backups open without one."))
 
-        embed = discord.Embed(
-            title=title,
-            description=message,
-            color=theme.emColor3
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 async def setup(bot):
     await bot.add_cog(BackupOperations(bot))

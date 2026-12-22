@@ -11,11 +11,12 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import discord
+import pytest
 
-import cogs.alliance_member_operations as amo
-import cogs.minister_menu as mm
+import cogs.alliance_members as am
 import cogs.minister_post as mp
 import cogs.minister_reminders as mr
+from cogs.permission_handler import PermissionManager
 from cogs.minister_signup import (
     BATTLE_DAY_NUMBER,
     ensure_signup_schema,
@@ -23,7 +24,7 @@ from cogs.minister_signup import (
     scope_minister_tables,
     set_setting,
 )
-from cogs.pimp_my_bot import theme
+from v2_text import Click, pick, press, v2_button, v2_select, v2_text
 
 DAY = "Construction Day"
 UNIX = timegm((2026, 12, 5, 0, 0, 0))
@@ -58,7 +59,7 @@ class _User:
             raise _forbidden()
         if self.fail:
             raise self.fail
-        self.sent.append({"content": content, "embed": kwargs.get("embed"), "view": kwargs.get("view")})
+        self.sent.append({"content": content, "view": kwargs.get("view")})
 
 
 class _LogCog:
@@ -66,8 +67,8 @@ class _LogCog:
         self.sent = []
         self.guilds = []
 
-    async def post_log(self, guild_id, embed, user=None, verb=None):
-        self.sent.append(embed)
+    async def send_log(self, guild_id, title, text, *_, **__):
+        self.sent.append(text)
         self.guilds.append(guild_id)
 
 
@@ -194,11 +195,11 @@ def _sentence(instant, time_slot=SLOT, day=DAY):
 
 
 def _dms(bot):
-    return [item["embed"].description for item in bot.user.sent]
+    return [v2_text(item["view"]).split("\n")[1] for item in bot.user.sent]
 
 
 def _logged(bot):
-    return [embed.description for embed in bot.log.sent]
+    return bot.log.sent
 
 
 ANN_CLOSED = "**Ann** (1) has private messages closed, so the reminder for **Construction Day** at `00:30` UTC wasn't delivered."
@@ -222,60 +223,17 @@ def _mark(svs, slot_unix, outcome=mr.SENT, fid=1, lead=None):
     svs.commit()
 
 
-class _Response:
-    def __init__(self):
-        self.sent = []
-        self.edited = []
-        self.modals = []
-        self.done = False
-
-    def is_done(self):
-        return self.done
-
-    async def send_message(self, content=None, **kwargs):
-        self.sent.append({"content": content, **kwargs})
-        self.done = True
-
-    async def edit_message(self, **kwargs):
-        self.edited.append(kwargs)
-        self.done = True
-
-    async def send_modal(self, modal):
-        self.modals.append(modal)
-        self.done = True
-
-
-def _interaction(user_id=1, guild=SimpleNamespace(id=GUILD), message=None):
-    response = _Response()
-    interaction = SimpleNamespace(
-        user=SimpleNamespace(id=user_id),
-        guild=guild,
-        message=message,
-        response=response,
-    )
-    return interaction, response
-
-
 class _Cog:
-    def __init__(self, svs, is_global=True):
+    def __init__(self, svs):
         self.svs_conn = svs
-        self.bot = None
-        self.is_global = is_global
-
-    async def get_admin_permissions(self, user_id, guild_id=None):
-        if self.is_global:
-            return True, True, []
-        return True, False, [5]
-
-    async def show_settings_menu(self, interaction):
-        return None
 
 
-def _submit(modal, text, cog):
-    modal.minutes._value = text
-    interaction, response = _interaction()
-    asyncio.run(modal.on_submit(interaction))
-    return response
+@pytest.fixture(autouse=True)
+def admin(monkeypatch):
+    """Whether the user is a Global Admin."""
+    rights = {"global": True}
+    monkeypatch.setattr(PermissionManager, "is_admin", staticmethod(lambda user_id: (True, rights["global"])))
+    return rights
 
 
 def test_a_due_lead_sends_the_relative_timestamp_once_and_ignores_no_dm():
@@ -293,9 +251,8 @@ def test_a_due_lead_sends_the_relative_timestamp_once_and_ignores_no_dm():
     assert bot.fetches == [100]
     view = bot.user.sent[0]["view"]
     assert view.timeout is None
-    assert view.children[0].label == "Stop reminders"
-    assert view.children[0].custom_id == mr.STOP_ID
-    assert view.children[0].style == discord.ButtonStyle.secondary
+    stop = v2_button(view, "Stop reminders")
+    assert stop.custom_id == mr.STOP_ID and stop.style == discord.ButtonStyle.secondary
     assert _sent_rows(svs) == [(DAY, 1, instant, LEAD, mr.SENT)]
     assert bot.log.sent == []
 
@@ -499,17 +456,11 @@ def test_opt_out_skips_every_player_with_no_log_line(tmp_path, monkeypatch):
     svs.close()
     users.close()
 
-    view = amo.MemberListView(
-        [(1, "Ann", 30, 9), (2, "Bea", 30, 9), (3, "Cal", 30, 9)],
-        5,
-        "North",
-        SimpleNamespace(level_mapping={30: "FC"}),
-        7,
-    )
-    text = view.build_embed().description
-    ann = text.split("**Bea**")[0]
-    bea = text.split("**Bea**", 1)[1].split("**Cal**")[0]
-    cal = text.split("**Cal**", 1)[1]
+    monkeypatch.setattr(am, "alliance_options", lambda user_id, guild_id: [])
+    monkeypatch.setattr(am, "load_members", lambda alliance_id: [
+        dict.fromkeys(am.MEMBER_COLUMNS) | {"fid": fid, "nickname": name, "furnace_lv": 30, "kid": 9}
+        for fid, name in ((1, "Ann"), (2, "Bea"), (3, "Cal"))])
+    ann, bea, cal = v2_text(am.ManageMembersView(None, 7, GUILD, 5, "North")).split(". ")[1:4]
     assert mr.MEMBER_OFF in ann
     assert mr.MEMBER_OFF in bea
     assert mr.MEMBER_OFF not in cal
@@ -520,10 +471,9 @@ def test_opt_out_skips_every_player_with_no_log_line(tmp_path, monkeypatch):
     alliance.close()
     cog = mp.MinisterPost(SimpleNamespace())
     try:
-        embed = cog.build_day_embed(GUILD, DAY, mp.DayState("off", None, False))
+        lines = v2_text(cog.day_post(GUILD, DAY, mp.DayState("off", None, False))).splitlines()
     finally:
         cog.close_connections()
-    lines = [line for field in embed.fields for line in field.value.splitlines()]
     ann_line = next(line for line in lines if "14:00" in line)
     bea_line = next(line for line in lines if "14:30" in line)
     assert ann_line.endswith(f" {mr.LINE_OFF}")
@@ -547,58 +497,65 @@ def test_reminders_start_off():
     mr.ensure_schema(svs)
     mr.ensure_schema(svs)
     assert mr.list_leads(svs, GUILD) == []
-    assert "**Off.**" in mr.leads_embed(svs, GUILD).description
+    page = mr.LeadsPage(_Cog(svs), GUILD)
+    assert "**Off.**" in v2_text(page) and v2_select(page, "No reminder times").disabled
 
 
-def test_bad_lead_edits_leave_the_list():
+def test_bad_lead_edits_leave_the_list(admin):
     svs = _leads_db(LEAD)
-    before = mr.list_leads(svs, GUILD)
-    assert before == [LEAD]
-
     assert mr.add_lead(svs, GUILD, 0) == mr.range_message()
     assert mr.add_lead(svs, GUILD, mr.MAX_LEAD + 1) == mr.range_message()
     assert mr.add_lead(svs, GUILD, LEAD) == mr.DUPLICATE
     assert mr.remove_lead(svs, GUILD, 60) == mr.MISSING
-    assert mr.list_leads(svs, GUILD) == before
+    assert mr.list_leads(svs, GUILD) == [LEAD]
 
-    cog = _Cog(svs, True)
-    for text in ("0", "10081", "nope", "15"):
-        response = _submit(mr.LeadModal(cog, True), text, cog)
-        assert response.edited == []
-        assert mr.list_leads(svs, GUILD) == before
-    refused = _submit(mr.LeadModal(cog, True), "15", cog)
-    assert mr.DUPLICATE in refused.sent[0]["content"]
-    missing = _submit(mr.LeadModal(cog, False), "60", cog)
-    assert mr.MISSING in missing.sent[0]["content"]
-    outside = _submit(mr.LeadModal(cog, True), "0", cog)
-    assert mr.range_message() in outside.sent[0]["content"]
-    assert mr.list_leads(svs, GUILD) == before
-
-    stranger = _Cog(svs, False)
-    denied = _submit(mr.LeadModal(stranger, True), "30", stranger)
-    assert mr.SET_DENIED in denied.sent[0]["content"]
-    assert mr.list_leads(svs, GUILD) == before
+    page = mr.LeadsPage(_Cog(svs), GUILD)
+    for text, problem in (("0", mr.range_message()), ("10081", mr.range_message()), ("nope", mr.range_message()),
+                          ("15", mr.DUPLICATE)):
+        refused = press(page, "Add Time").submit(text)
+        assert refused.view is None and problem in refused.told[0]
+    opened = press(page, "Add Time")
+    admin["global"] = False
+    assert mr.SET_DENIED in opened.submit("30").told[0]
+    assert mr.list_leads(svs, GUILD) == [LEAD]
 
 
-def test_stop_and_resume_update_the_reminder_in_place(tmp_path, monkeypatch):
+def test_reminder_times_are_added_and_removed_on_one_page():
+    svs = _leads_db(LEAD)
+    page = mr.LeadsPage(_Cog(svs), GUILD)
+    assert v2_button(page, "Remove").disabled
+    added = press(page, "Add Time").submit("60")
+    assert "**On:** 15, 60 minutes before the slot" in added.text
+    removed = added.pick("Pick a time to remove", str(LEAD)).press("Remove")
+    assert "Removed 15 minutes" in removed.text and mr.list_leads(svs, GUILD) == [60]
+
+
+@pytest.mark.parametrize("sent_as_embed", [False, True])
+def test_stop_and_resume_update_the_reminder_in_place(tmp_path, monkeypatch, sent_as_embed):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "db").mkdir()
     svs = sqlite3.connect("db/svs.sqlite")
     mr.ensure_schema(svs)
-    message = SimpleNamespace(embeds=[mr.dm_embed(DAY, SLOT, UNIX)])
-    assert message.embeds[0].footer.text == mr.ACTIVE_FOOTER
+    text = mr.dm_text(DAY, SLOT, UNIX, "North")
+    if sent_as_embed:
+        monkeypatch.setattr(mr.discord.ui.LayoutView, "from_message", None)
+        message = SimpleNamespace(embeds=[discord.Embed(description=text)])
+    else:
+        message = SimpleNamespace(embeds=[])
+        monkeypatch.setattr(mr.discord.ui.LayoutView, "from_message", lambda message: mr.ReminderDm(False, text))
 
-    interaction, state = _interaction(100, message=message)
-    asyncio.run(mr.dm_view(False).children[0].callback(interaction))
-    assert state.edited[0]["view"].children[0].label == mr.RESUME_LABEL
-    assert state.edited[0]["view"].children[0].custom_id == mr.RESUME_ID
-    assert state.edited[0]["embed"].footer.text == mr.STOPPED_FOOTER
+    def click(stopped):
+        clicked = Click(user_id=100)
+        clicked.message = message
+        asyncio.run(v2_button(mr.ReminderDm(stopped), mr.RESUME_LABEL if stopped else mr.STOP_LABEL).callback(clicked))
+        assert text in clicked.text
+        return clicked
+    stopped = click(False)
+    assert v2_button(stopped.view, mr.RESUME_LABEL).custom_id == mr.RESUME_ID and mr.STOPPED_FOOTER in stopped.text
     assert svs.execute("SELECT discord_id FROM minister_reminder_opt_out").fetchall() == [(100,)]
 
-    interaction, state = _interaction(100, message=message)
-    asyncio.run(mr.dm_view(True).children[0].callback(interaction))
-    assert state.edited[0]["view"].children[0].label == mr.STOP_LABEL
-    assert state.edited[0]["embed"].footer.text == mr.ACTIVE_FOOTER
+    resumed = click(True)
+    assert resumed.labels == [mr.STOP_LABEL] and mr.ACTIVE_FOOTER in resumed.text
     assert svs.execute("SELECT discord_id FROM minister_reminder_opt_out").fetchall() == []
     svs.close()
 
@@ -633,50 +590,14 @@ def test_a_discord_outage_retries_next_minute_and_does_not_stop_the_run():
     assert _sent_rows(svs) == [(DAY, 1, instant, LEAD, mr.SENT), (DAY, 2, instant, LEAD, mr.SENT)]
 
 
-def test_slot_reminders_sits_beside_time_slot_mode(monkeypatch):
-    async def guide():
-        return "Set booked ministers' names by hand"
-
-    monkeypatch.setattr(mm, "update_names_guide", guide)
+def test_someone_who_is_not_a_global_admin_cannot_change_slot_reminders(admin):
     svs = _leads_db(LEAD)
-    cog = _Cog(svs, True)
-    view = mm.MinisterSettingsView(None, cog, True)
-    row = [child for child in view.children if child.row == 1]
-    slot = next(child for child in row if child.label == "Time Slot Mode")
-    reminders = next(child for child in row if child.label == mr.BUTTON_LABEL)
-    assert view.children.index(slot) < view.children.index(reminders)
-    assert reminders.style == slot.style
-    assert str(reminders.emoji) == theme.bellIcon
-    assert reminders.disabled is False
-
-    text = asyncio.run(mm.minister_settings_embed()).description
-    assert mr.MENU_SENTENCE in text
-    assert text.index("**Time Slot Mode**") < text.index(f"**{mr.BUTTON_LABEL}**")
-    assert text.index(f"**{mr.BUTTON_LABEL}**") < text.index("**Sign-ups**")
-
-    interaction, response = _interaction()
-    asyncio.run(reminders.callback(interaction))
-    edited = response.edited[0]
-    labels = [child.label for child in edited["view"].children]
-    assert labels == [mr.ADD_LABEL, mr.REMOVE_LABEL, "Back"]
-    assert {child.row for child in edited["view"].children} == {0}
-    positions = [edited["embed"].description.index(f"**{label}**") for label in labels[:2]]
-    assert positions == sorted(positions)
-    assert f"`{LEAD}`" in edited["embed"].description
-    assert mr.list_leads(svs, GUILD) == [LEAD]
-
-
-def test_someone_who_is_not_a_global_admin_cannot_change_slot_reminders():
-    svs = _leads_db(LEAD)
-    cog = _Cog(svs, False)
-    view = mm.MinisterSettingsView(None, cog, False)
-    reminders = next(child for child in view.children if child.label == mr.BUTTON_LABEL)
-    assert reminders.disabled is True
-    interaction, response = _interaction()
-    asyncio.run(reminders.callback(interaction))
-    assert response.sent[0]["content"] == f"{theme.deniedIcon} {mr.SET_DENIED}"
-    assert response.sent[0]["ephemeral"] is True
-    assert response.edited == []
+    admin["global"] = False
+    opened = Click()
+    asyncio.run(mr.open_leads(_Cog(svs), opened))
+    clicked = pick(mr.LeadsPage(_Cog(svs), GUILD), "Pick a time to remove", str(LEAD))
+    for click in (opened, clicked):
+        assert click.view is None and mr.SET_DENIED in click.told[0]
     assert mr.list_leads(svs, GUILD) == [LEAD]
 
 
@@ -708,7 +629,8 @@ def test_startup_registers_the_stop_and_resume_views(tmp_path, monkeypatch):
 
     asyncio.run(exercise())
     assert {view.timeout for view in added} == {None}
-    assert [child.custom_id for view in added for child in view.children] == [
+    assert [child.custom_id for view in added for child in view.walk_children() if getattr(child, "custom_id", None)
+            and isinstance(child, discord.ui.Button)] == [
         mr.STOP_ID,
         mr.RESUME_ID,
     ]

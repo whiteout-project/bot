@@ -13,32 +13,12 @@ import cogs.minister_menu as mm
 import cogs.minister_post as mp
 import cogs.minister_schedule as ms
 import cogs.minister_signup as signup
-from tests.test_minister_post import _book, _fake_bot, _field_text, _ltr, _make_dbs
+from v2_text import pick, press, v2_text
+from tests.test_minister_post import _book, _fake_bot, _ltr, _make_dbs
 
 DAY = "Research Day"
 GUILD = 1
 STYLE_KEYS = (signup.LIST_SHOW_ALLIANCE, signup.LIST_CODE_ALLIANCE, signup.LIST_CODE_NAME)
-
-
-class FakeResponse:
-    def __init__(self):
-        self.sent, self.edited = [], []
-
-    def is_done(self):
-        return bool(self.sent or self.edited)
-
-    async def send_message(self, *args, **kwargs):
-        self.sent.append({"content": args[0] if args else kwargs.get("content"), **kwargs})
-
-    async def edit_message(self, **kwargs):
-        self.edited.append(kwargs)
-
-
-class FakeInteraction:
-    def __init__(self):
-        self.response = FakeResponse()
-        self.user = SimpleNamespace(id=1)
-        self.guild = SimpleNamespace(id=GUILD)
 
 
 class RefreshSpy:
@@ -52,10 +32,6 @@ class RefreshSpy:
 
 def _run(coro):
     return asyncio.run(coro)
-
-
-def _button(view, label):
-    return next(child for child in view.children if child.label == label)
 
 
 def _slot(text, slot):
@@ -79,15 +55,9 @@ def _style_rows(conn):
 
 def _menu(cog, spy):
     menu = mm.MinisterMenu.__new__(mm.MinisterMenu)
-    menu.svs_conn = cog.svs_conn
+    menu.svs_conn, menu.users_conn, menu.alliance_conn = cog.svs_conn, cog.users_conn, cog.alliance_conn
     menu.bot = SimpleNamespace(get_cog=lambda name: spy if name == "MinisterPost" else None)
     return menu
-
-
-def _click(menu, label):
-    interaction = FakeInteraction()
-    _run(_button(mm.ListSettingsView(menu, GUILD), label).callback(interaction))
-    return interaction
 
 
 def _list_line(cog, slot):
@@ -124,7 +94,7 @@ def test_defaults_show_the_alliance_in_brackets_and_a_plain_name(cog):
     _book(cog, 1, DAY, "06:15", 5)
     before = _appointments(cog.svs_conn)
 
-    text = _field_text(cog.build_day_embed(GUILD, DAY))
+    text = v2_text(cog.day_post(GUILD, DAY))
 
     assert _slot(text, "06:15") == f"`06:15` [TestAlli] {_ltr('Alice')}"
     assert _list_line(cog, "06:15") == f"`06:15` - [TestAlli] {_ltr('Alice')} - 1"
@@ -137,23 +107,14 @@ def test_global_admin_hides_the_alliance_codes_the_name_and_refreshes(cog):
     before = _appointments(cog.svs_conn)
     spy = RefreshSpy()
     menu = _menu(cog, spy)
-    settings = _run(mm.minister_settings_embed())
-    assert mm.LIST_GUIDE in settings.description
+    settings = mm.MinisterSettings(menu, GUILD, True, "")
+    screen = press(settings, "List Display")
+    assert screen.labels == ["On", "Off", "Off", "Back"]
 
-    opened = FakeInteraction()
-    _run(_button(mm.MinisterSettingsView(menu.bot, menu, True), "List Display").callback(opened))
-    screen = opened.response.edited[0]
-    assert screen["embed"].description.startswith(mm.LIST_GUIDE)
-    assert [child.label for child in screen["view"].children if hasattr(child, "label")] == [
-        "Alliance: On", "Alliance in code: Off", "Name in code: Off", "Back",
-    ]
+    for label in ("Alliance", "Alliance in a Grey Box", "Name in a Grey Box"):
+        screen = screen.press(label)
 
-    for label in ("Alliance: On", "Alliance in code: Off", "Name in code: Off"):
-        last = _click(menu, label)
-
-    assert [child.label for child in last.response.edited[-1]["view"].children if hasattr(child, "label")][:3] == [
-        "Alliance: Off", "Alliance in code: On", "Name in code: On",
-    ]
+    assert screen.labels[:3] == ["Off", "On", "On"]
     assert _style_rows(cog.svs_conn) == [
         (signup.LIST_CODE_ALLIANCE, "1"),
         (signup.LIST_CODE_NAME, "1"),
@@ -162,7 +123,7 @@ def test_global_admin_hides_the_alliance_codes_the_name_and_refreshes(cog):
     assert spy.calls == [(GUILD, signup.DAYS), (GUILD, signup.DAYS), (GUILD, signup.DAYS)]
     assert _appointments(cog.svs_conn) == before
 
-    text = _field_text(cog.build_day_embed(GUILD, DAY))
+    text = v2_text(cog.day_post(GUILD, DAY))
     assert _slot(text, "06:15") == f"`06:15` {_ltr('`Alice`')}"
     assert _list_line(cog, "06:15") == f"`06:15` - {_ltr('`Alice`')} - 1"
     assert _appointments(cog.svs_conn) == before
@@ -175,7 +136,7 @@ def test_backtick_name_in_code_stays_on_one_line(cog):
     before = _appointments(cog.svs_conn)
     signup.set_setting(cog.svs_conn, GUILD, signup.LIST_CODE_NAME, "1")
 
-    lines = _field_text(cog.build_day_embed(GUILD, DAY)).splitlines()
+    lines = v2_text(cog.day_post(GUILD, DAY)).splitlines()
 
     assert [line for line in lines if "Ann`e" in line] == [
         f"`06:15` [TestAlli] {_ltr('``Ann`e``')}"
@@ -194,12 +155,12 @@ def test_line_break_becomes_a_space(cog):
     _rename(cog, 1, "Ann\ne")
     before = _appointments(cog.svs_conn)
 
-    plain = _field_text(cog.build_day_embed(GUILD, DAY))
+    plain = v2_text(cog.day_post(GUILD, DAY))
     assert _slot(plain, "06:15") == f"`06:15` [TestAlli] {_ltr('Ann e')}"
     assert _style_rows(cog.svs_conn) == []
 
     signup.set_setting(cog.svs_conn, GUILD, signup.LIST_CODE_NAME, "1")
-    coded = _field_text(cog.build_day_embed(GUILD, DAY))
+    coded = v2_text(cog.day_post(GUILD, DAY))
     assert _slot(coded, "06:15") == f"`06:15` [TestAlli] {_ltr('`Ann e`')}"
     assert _slot(coded, "06:45") == f"`06:45` [TestAlli] {_ltr('`Bob`')}"
     assert _appointments(cog.svs_conn) == before
@@ -210,7 +171,7 @@ def test_alliance_in_code_wraps_the_label(cog):
     before = _appointments(cog.svs_conn)
     signup.set_setting(cog.svs_conn, GUILD, signup.LIST_CODE_ALLIANCE, "1")
 
-    text = _field_text(cog.build_day_embed(GUILD, DAY))
+    text = v2_text(cog.day_post(GUILD, DAY))
 
     assert _slot(text, "06:15") == f"`06:15` [`TestAlli`] {_ltr('Alice')}"
     assert _list_line(cog, "06:15") == f"`06:15` - [`TestAlli`] {_ltr('Alice')} - 1"
@@ -223,22 +184,12 @@ def test_user_who_is_not_a_global_admin_cannot_open_or_use_list(cog, monkeypatch
     _book(cog, 1, DAY, "06:15", 5)
     before = _appointments(cog.svs_conn)
     menu = _menu(cog, RefreshSpy())
-    denied = mm.MinisterSettingsView(menu.bot, menu, False)
-    assert _button(denied, "List Display").disabled
-    assert not _button(denied, "Update Names").disabled
+    settings = v2_text(mm.MinisterSettings(menu, GUILD, False, ""))
+    assert "Update Names" in settings and "List Display" not in settings
 
-    opened = FakeInteraction()
-    _run(_button(denied, "List Display").callback(opened))
-    assert opened.response.edited == [] and "permission" in opened.response.sent[0]["content"]
-
-    screen = mm.ListSettingsView(menu, GUILD)
-    checked = FakeInteraction()
-    assert _run(screen.interaction_check(checked)) is False
-    assert "permission" in checked.response.sent[0]["content"]
-
-    used = FakeInteraction()
-    _run(_button(screen, "Alliance: On").callback(used))
-    assert used.response.edited == [] and "permission" in used.response.sent[0]["content"]
+    for clicked in (press(mm.ListSettings(menu, GUILD), "Alliance"),
+                    pick(mm.ListSettings(menu, GUILD), "Pick a style", "t")):
+        assert clicked.view is None and "Global Admins" in clicked.told[0]
     assert _style_rows(cog.svs_conn) == []
     assert _appointments(cog.svs_conn) == before
     assert menu.bot.get_cog("MinisterPost").calls == []

@@ -7,6 +7,8 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from v2_text import v2_text
+
 import cogs.gift_state_resolver as gsr
 from harness import fake_player_api, kid_and_flag
 
@@ -726,8 +728,8 @@ def test_budget_used_up_leaves_members_for_tomorrow(monkeypatch, dbs):
     probed = _probed(monkeypatch)
     sent = []
 
-    async def dm(cog, embed):
-        sent.append(embed.description)
+    async def dm(cog, layout):
+        sent.append(v2_text(layout))
 
     monkeypatch.setattr(gr, "_dm_global_admins", dm)
     asyncio.run(gr.handle_state_resolve_process(cog, {'id': 7, 'details': {'mode': 'now', 'remaining': [1, 2],
@@ -826,8 +828,8 @@ def test_api_pass_pauses_and_resumes_without_asking_twice(monkeypatch, dbs, api)
 def test_scan_done_dm_counts_api_finds(monkeypatch):
     sent = []
 
-    async def dm(cog, embed):
-        sent.append(embed.description)
+    async def dm(cog, layout):
+        sent.append(v2_text(layout))
 
     monkeypatch.setattr(gr, "_dm_global_admins", dm)
     asyncio.run(gr._notify_state_resolve_done(_log_cog(), {'total': 3, 'resolved': 2, 'unresolved': 1,
@@ -850,7 +852,7 @@ def test_limit_progress_text_fits_the_kind_of_run(monkeypatch, dbs, mode, expect
         bodies.append(body)
         return str(fid)
 
-    async def dm(cog, embed):
+    async def dm(cog, layout):
         pass
 
     monkeypatch.setattr(gr._StateScanProgress, "update", record)
@@ -958,16 +960,16 @@ def test_scan_counts_members_as_kept_when_the_removal_fails(monkeypatch, dbs, ap
 
 
 class _FinishedMessage:
-    async def edit(self, embed):
-        self.text = embed.description
+    async def edit(self, *, view, **_):
+        self.text = v2_text(view)
 
 
 def _scan_summaries(monkeypatch, details):
     """The finished scan's log message and the DM to the Global Admins."""
     sent = []
 
-    async def dm(cog, embed):
-        sent.append(embed.description)
+    async def dm(cog, layout):
+        sent.append(v2_text(layout))
 
     monkeypatch.setattr(gr, "_dm_global_admins", dm)
     progress = gr._StateScanProgress(_log_cog(), details['total'], posted={"5": [1, 2]})

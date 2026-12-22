@@ -4,7 +4,6 @@ Off is the absence of a ``timestamp style`` row. A stored letter outside the
 kept styles is Off too. A kept style follows the backticked clock when the
 prep day has a date. The day header stays the plain date.
 """
-import re
 import sqlite3
 from datetime import date, datetime, time, timezone
 
@@ -26,7 +25,6 @@ CHOICES = (
 
 OFF_VALUE = CHOICES[0][1]
 _LETTERS = {value: label for label, value, _description in CHOICES if value != OFF_VALUE}
-_TOKEN = re.compile(r"<t:\d+:[A-Za-z]>")
 
 
 def choice_name(letter) -> str:
@@ -72,35 +70,3 @@ def slot_clock(slot: str, letter: str | None, day: date | None) -> str:
     except (TypeError, ValueError):
         return literal
     return f"{literal} <t:{int(moment.timestamp())}:{letter}>"
-
-
-def _keep_through(line: str) -> int:
-    match = _TOKEN.search(line)
-    return match.end() if match else 0
-
-
-def _fit_slot_line(line: str, limit: int) -> str:
-    """Shorten one line that is itself over the field limit.
-
-    Shorten only the text after a ``<t:...>`` token. Never slice through that
-    token, and never drop the line.
-    """
-    if len(line) <= limit:
-        return line
-    keep = _keep_through(line)
-    if keep == 0 or keep >= len(line):
-        return line
-    trimmed = line[:limit].rstrip()
-    if len(trimmed) < keep:
-        return line[:keep]
-    return trimmed
-
-
-def fit_slot_field(text: str, limit: int) -> str:
-    """Shorten slot lines that are themselves over the field limit.
-
-    A block that does not fit is packed into continued fields, so this does not
-    drop lines or squeeze a whole block into one field. Shorten only the text
-    after a ``<t:...>`` token. Never slice through that token.
-    """
-    return "\n".join(_fit_slot_line(line, limit) for line in text.split("\n"))

@@ -7,8 +7,8 @@ import logging
 from contextlib import closing
 from datetime import datetime
 
-from .pimp_my_bot import theme, check_interaction_user, menu_timeout, confirm_timeout
-from .alliance_member_operations import AllianceSelectView
+from . import ui_v2
+from .pimp_my_bot import theme, menu_timeout, count_text
 from .permission_handler import PermissionManager
 
 logger = logging.getLogger('gift')
@@ -66,336 +66,29 @@ async def get_available_alliances(cog, interaction: discord.Interaction):
     return alliances
 
 
-async def create_gift_code(cog, interaction: discord.Interaction):
-    cog.settings_cursor.execute("SELECT 1 FROM admin WHERE id = ?", (interaction.user.id,))
-    if not cog.settings_cursor.fetchone():
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} You are not authorized to create gift codes.",
-            ephemeral=True
-        )
-        return
-
-    modal = CreateGiftCodeModal(cog)
-    try:
-        await interaction.response.send_modal(modal)
-    except Exception as e:
-        cog.logger.exception(f"Error showing modal: {e}")
-        if not interaction.response.is_done():
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} An error occurred while showing the gift code creation form.",
-                ephemeral=True
-            )
-
-
-async def list_gift_codes(cog, interaction: discord.Interaction):
+def gift_code_rows(cog):
+    """[(code, date, status, members who have it)], working codes first, then newest first."""
     cog.cursor.execute("""
-        SELECT
-            gc.giftcode,
-            gc.date,
-            COUNT(DISTINCT ugc.fid) as used_count
+        SELECT gc.giftcode, gc.date, gc.validation_status, COUNT(DISTINCT ugc.fid)
         FROM gift_codes gc
         LEFT JOIN user_giftcodes ugc ON gc.giftcode = ugc.giftcode
             AND ugc.status IN ('SUCCESS', 'RECEIVED', 'SAME TYPE EXCHANGE')
-        WHERE gc.validation_status = 'validated'
         GROUP BY gc.giftcode
-        ORDER BY gc.date DESC
+        ORDER BY CASE gc.validation_status WHEN 'validated' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, gc.date DESC
     """)
+    return cog.cursor.fetchall()
 
-    codes = cog.cursor.fetchall()
 
-    if not codes:
+async def list_gift_codes(cog, interaction: discord.Interaction):
+    await GiftCodeListView(cog, interaction.user.id).display(interaction)
+
+
+async def create_gift_code(cog, interaction: discord.Interaction):
+    if not PermissionManager.is_admin(interaction.user.id)[0]:
         await interaction.response.send_message(
-            "No active gift codes found in the database.",
-            ephemeral=True
-        )
+            f"{theme.deniedIcon} Only bot admins can add gift codes.", ephemeral=True)
         return
-
-    embed = discord.Embed(
-        title=f"{theme.giftIcon} Active Gift Codes",
-        description="Currently active and valid gift codes.",
-        color=theme.emColor1
-    )
-
-    for code, date, used_count in codes:
-        embed.add_field(
-            name=f"Code: {code}",
-            value=f"Created: {date}\nUsed by: {used_count} users",
-            inline=False
-        )
-
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-async def delete_gift_code(cog, interaction: discord.Interaction):
-    try:
-        with closing(sqlite3.connect('db/settings.sqlite')) as settings_conn:
-            settings_cursor = settings_conn.cursor()
-
-            settings_cursor.execute("""
-                SELECT 1 FROM admin
-                WHERE id = ? AND is_initial = 1
-            """, (interaction.user.id,))
-
-            is_admin = settings_cursor.fetchone()
-
-        if not is_admin:
-            await interaction.response.send_message(
-                embed=discord.Embed(
-                    title=f"{theme.deniedIcon} Unauthorized Access",
-                    description="This action requires Global Admin privileges.",
-                    color=theme.emColor2
-                ),
-                ephemeral=True
-            )
-            return
-
-        cog.cursor.execute("""
-            SELECT
-                gc.giftcode,
-                gc.date,
-                gc.validation_status,
-                COUNT(DISTINCT ugc.fid) as used_count
-            FROM gift_codes gc
-            LEFT JOIN user_giftcodes ugc ON gc.giftcode = ugc.giftcode
-                AND ugc.status IN ('SUCCESS', 'RECEIVED', 'SAME TYPE EXCHANGE')
-            GROUP BY gc.giftcode, gc.date, gc.validation_status
-            ORDER BY gc.date ASC
-        """)
-
-        codes = cog.cursor.fetchall()
-
-        if not codes:
-            await interaction.response.send_message(
-                embed=discord.Embed(
-                    title=f"{theme.deniedIcon} No Gift Codes",
-                    description="There are no gift codes in the database to delete.",
-                    color=theme.emColor2
-                ),
-                ephemeral=True
-            )
-            return
-
-        # Discord limits Select menus to 25 options
-        total_codes = len(codes)
-        codes_to_show = codes[:25] if total_codes > 25 else codes
-
-        select_options = []
-        for code, date, validation_status, used_count in codes_to_show:
-            if validation_status == 'validated':
-                status_display = f"{theme.verifiedIcon} Valid"
-            elif validation_status == 'invalid':
-                status_display = f"{theme.deniedIcon} Invalid"
-            elif validation_status == 'pending':
-                status_display = f"{theme.warnIcon} Validating"
-            else:
-                status_display = f"{theme.infoIcon} Unknown"
-
-            select_options.append(
-                discord.SelectOption(
-                    label=f"Code: {code}",
-                    description=f"{status_display} | Created: {date} | Used: {used_count}",
-                    value=code
-                )
-            )
-
-        # Handling for 0 codes to avoid errors
-        if not select_options:
-            await interaction.response.send_message(
-                embed=discord.Embed(
-                    title=f"{theme.deniedIcon} No Gift Codes Available",
-                    description="No gift codes found in the database to delete.",
-                    color=theme.emColor2
-                ),
-                ephemeral=True
-            )
-            return
-
-        select = discord.ui.Select(
-            placeholder="Select a gift code to delete",
-            options=select_options
-        )
-
-        async def select_callback(select_interaction):
-            selected_code = select_interaction.data["values"][0]
-
-            confirm = discord.ui.Button(
-                style=discord.ButtonStyle.danger,
-                label="Confirm Delete",
-                custom_id="confirm"
-            )
-            cancel = discord.ui.Button(
-                style=discord.ButtonStyle.secondary,
-                label="Cancel",
-                custom_id="cancel"
-            )
-
-            async def button_callback(button_interaction):
-                try:
-                    if button_interaction.data.get('custom_id') == "confirm":
-                        try:
-                            cog.cursor.execute("DELETE FROM gift_codes WHERE giftcode = ?", (selected_code,))
-                            cog.cursor.execute("DELETE FROM user_giftcodes WHERE giftcode = ?", (selected_code,))
-                            cog.conn.commit()
-
-                            success_embed = discord.Embed(
-                                title=f"{theme.verifiedIcon} Gift Code Deleted",
-                                description=(
-                                    f"**Deletion Details**\n"
-                                    f"{theme.upperDivider}\n"
-                                    f"{theme.giftIcon} **Gift Code:** `{selected_code}`\n"
-                                    f"{theme.userIcon} **Deleted by:** {button_interaction.user.mention}\n"
-                                    f"{theme.timeIcon} **Time:** <t:{int(datetime.now().timestamp())}:R>\n"
-                                    f"{theme.lowerDivider}\n"
-                                ),
-                                color=theme.emColor3
-                            )
-
-                            await button_interaction.response.edit_message(
-                                embed=success_embed,
-                                view=None
-                            )
-
-                        except Exception as e:
-                            await button_interaction.response.send_message(
-                                f"{theme.deniedIcon} An error occurred while deleting the gift code.",
-                                ephemeral=True
-                            )
-
-                    else:
-                        cancel_embed = discord.Embed(
-                            title=f"{theme.deniedIcon} Deletion Cancelled",
-                            description="The gift code deletion was cancelled.",
-                            color=theme.emColor2
-                        )
-                        await button_interaction.response.edit_message(
-                            embed=cancel_embed,
-                            view=None
-                        )
-
-                except Exception as e:
-                    cog.logger.exception(f"Button callback error: {str(e)}")
-                    try:
-                        await button_interaction.response.send_message(
-                            f"{theme.deniedIcon} An error occurred while processing the request.",
-                            ephemeral=True
-                        )
-                    except Exception:
-                        await button_interaction.followup.send(
-                            f"{theme.deniedIcon} An error occurred while processing the request.",
-                            ephemeral=True
-                        )
-
-            confirm.callback = button_callback
-            cancel.callback = button_callback
-
-            confirm_view = discord.ui.View(timeout=confirm_timeout())
-            confirm_view.add_item(confirm)
-            confirm_view.add_item(cancel)
-
-            confirmation_embed = discord.Embed(
-                title=f"{theme.warnIcon} Confirm Deletion",
-                description=(
-                    f"**Gift Code Details**\n"
-                    f"{theme.upperDivider}\n"
-                    f"{theme.giftIcon} **Selected Code:** `{selected_code}`\n"
-                    f"{theme.warnIcon} **Warning:** This action cannot be undone!\n"
-                    f"{theme.lowerDivider}\n"
-                ),
-                color=theme.emColor4
-            )
-
-            await select_interaction.response.edit_message(
-                embed=confirmation_embed,
-                view=confirm_view
-            )
-
-        select.callback = select_callback
-        view = discord.ui.View(timeout=menu_timeout())
-        view.add_item(select)
-
-        # Build description with truncation notice if needed
-        description_text = (
-            f"**Instructions**\n"
-            f"{theme.upperDivider}\n"
-            f"{theme.num1Icon} Select a gift code from the menu below\n"
-            f"{theme.num2Icon} Confirm your selection\n"
-            f"{theme.num3Icon} The code will be permanently deleted\n"
-            f"{theme.lowerDivider}\n"
-        )
-
-        if total_codes > 25:
-            description_text += (
-                f"\n{theme.warnIcon} **Note:** Showing 25 of {total_codes} codes.\n"
-                f"Oldest codes are shown first.\n"
-                f"To delete newer codes, you'll need to delete the older ones first."
-            )
-
-        initial_embed = discord.Embed(
-            title=f"{theme.trashIcon} Delete Gift Code",
-            description=description_text,
-            color=theme.emColor1
-        )
-
-        await interaction.response.send_message(
-            embed=initial_embed,
-            view=view,
-            ephemeral=True
-        )
-
-    except Exception as e:
-        cog.logger.exception(f"Delete gift code error: {str(e)}")
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} An error occurred while processing the request.",
-            ephemeral=True
-        )
-
-
-async def show_settings_menu(cog, interaction: discord.Interaction):
-    """Show unified settings menu with all configuration options."""
-    admin_info = await get_admin_info(cog, interaction.user.id)
-    if not admin_info:
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} You are not authorized to perform this action.",
-            ephemeral=True
-        )
-        return
-
-    is_global = admin_info[1] == 1
-
-    settings_embed = discord.Embed(
-        title=f"{theme.settingsIcon} Gift Code Settings",
-        description=(
-            f"{theme.upperDivider}\n"
-            f"{theme.announceIcon} **Channel Management**\n"
-            f"└ Set up and manage the channel(s) where the bot scans for new codes\n\n"
-            f"{theme.giftIcon} **Automatic Redemption**\n"
-            f"└ Enable/disable auto-redemption of new valid gift codes\n\n"
-            f"{theme.chartIcon} **Redemption Priority**\n"
-            f"└ Change the order in which alliances auto-redeem new gift codes\n\n"
-            f"{theme.searchIcon} **Channel History Scan**\n"
-            f"└ Scan for gift codes in existing messages in a gift channel\n\n"
-            f"{theme.redeemIcon} **Redemption Summary**\n"
-            f"└ Per-alliance: post a results summary in the channel after redemptions\n\n"
-            f"{theme.fidIcon} **Set Test ID**\n"
-            f"└ Player ID used to validate codes (blank = rotate alliance members)\n\n"
-            f"{theme.trashIcon} **Clear Redemption Cache**\n"
-            f"└ Wipe redemption records so codes can be re-redeemed\n"
-            f"{theme.lowerDivider}"
-        ),
-        color=theme.emColor1
-    )
-
-    # Captcha solver status/stats (moved here from the removed CAPTCHA menu).
-    from .gift_settings import build_solver_status_field
-    _name, _value = build_solver_status_field(cog)
-    settings_embed.add_field(name=_name, value=_value, inline=False)
-
-    settings_view = SettingsMenuView(cog, interaction.user.id, is_global)
-
-    await interaction.response.edit_message(
-        embed=settings_embed,
-        view=settings_view
-    )
+    await interaction.response.send_modal(CreateGiftCodeModal(cog))
 
 
 # ---------------------------------------------------------------------------
@@ -424,7 +117,6 @@ class CreateGiftCodeModal(discord.ui.Modal):
 
         code = self.cog.clean_gift_code(self.giftcode.value)
         logger.info(f"[CreateGiftCodeModal] Code entered: {code}")
-        final_embed = discord.Embed(title=f"{theme.giftIcon} Gift Code Creation Result")
 
         # A code we hold as 'invalid' that an admin re-adds is a reactivation candidate:
         # re-validate it rather than bailing. Other stored statuses stay "already exists".
@@ -432,24 +124,14 @@ class CreateGiftCodeModal(discord.ui.Modal):
         row = self.cog.cursor.fetchone()
         if row and row[0] != 'invalid':
             logger.info(f"[CreateGiftCodeModal] Code {code} already exists in DB.")
-            final_embed.title = f"{theme.infoIcon} Gift Code Exists"
-            final_embed.description = (
-                f"**Gift Code Details**\n{theme.upperDivider}\n"
-                f"{theme.giftIcon} **Gift Code:** `{code}`\n"
-                f"{theme.verifiedIcon} **Status:** Code already exists in database.\n"
-                f"{theme.lowerDivider}\n"
-            )
-            final_embed.color = theme.emColor1
+            result = ui_v2.post(f"{theme.infoIcon} Gift Code Already Known",
+                                f"The bot already has `{code}`.")
         else: # Validate the code immediately (force a live re-probe for a reactivation candidate)
             was_invalid = row is not None and row[0] == 'invalid'
             logger.info(f"[CreateGiftCodeModal] Validating code {code} before adding to DB.")
 
-            validation_embed = discord.Embed(
-                title=f"{theme.refreshIcon} Validating Gift Code...",
-                description=f"Checking if `{code}` is valid...",
-                color=theme.emColor1
-            )
-            await interaction.edit_original_response(embed=validation_embed)
+            await interaction.edit_original_response(
+                view=ui_v2.post(f"{theme.refreshIcon} Checking Gift Code", f"Trying `{code}`…"))
 
             is_valid, validation_msg = await self.cog.validate_gift_code_immediately(code, "button", force=was_invalid)
 
@@ -473,35 +155,22 @@ class CreateGiftCodeModal(discord.ui.Modal):
                 self.cog.cursor.execute("SELECT COUNT(*) FROM giftcodecontrol WHERE status = 1")
                 auto_count = self.cog.cursor.fetchone()[0]
 
-                if auto_count:
-                    auto_redeem_line = f"{theme.refreshIcon} **Auto-redemption:** Queued for {auto_count} Alliances"
-                else:
-                    auto_redeem_line = f"{theme.refreshIcon} **Auto-redemption** is not enabled"
-
-                action_line = "Reactivated: re-validated and sent to API" if was_invalid else "Added to database and sent to API"
-                final_embed.title = f"{theme.verifiedIcon} Gift Code {'Reactivated' if was_invalid else 'Validated'}"
-                final_embed.description = (
-                    f"**Gift Code Details**\n{theme.upperDivider}\n"
-                    f"{theme.giftIcon} **Gift Code:** `{code}`\n"
+                result = ui_v2.post(
+                    f"{theme.verifiedIcon} Gift Code {'Reactivated' if was_invalid else 'Added'}",
+                    f"{theme.giftIcon} **Gift code:** `{code}`\n"
                     f"{theme.verifiedIcon} **Status:** {validation_msg}\n"
-                    f"{theme.editListIcon} **Action:** {action_line}\n"
-                    f"{auto_redeem_line}\n"
-                    f"{theme.lowerDivider}\n"
-                )
-                final_embed.color = theme.emColor3
+                    f"{theme.refreshIcon} **Automatic redemption:** "
+                    + (f"Queued for {count_text(auto_count, 'alliance')}" if auto_count else "Off"),
+                    color=theme.emColor3)
 
             elif is_valid is False: # Invalid code - do not add
                 logger.warning(f"[CreateGiftCodeModal] Code '{code}' is invalid: {validation_msg}")
 
-                final_embed.title = f"{theme.deniedIcon} Invalid Gift Code"
-                final_embed.description = (
-                    f"**Gift Code Details**\n{theme.upperDivider}\n"
-                    f"{theme.giftIcon} **Gift Code:** `{code}`\n"
-                    f"{theme.deniedIcon} **Status:** {validation_msg}\n"
-                    f"{theme.editListIcon} **Action:** Code not added to database\n"
-                    f"{theme.lowerDivider}\n"
-                )
-                final_embed.color = theme.emColor2
+                result = ui_v2.post(
+                    f"{theme.deniedIcon} Invalid Gift Code",
+                    f"{theme.giftIcon} **Gift code:** `{code}`\n"
+                    f"{theme.deniedIcon} **Status:** {validation_msg}",
+                    color=theme.emColor2)
 
             else: # Validation inconclusive - add as pending
                 logger.warning(f"[CreateGiftCodeModal] Code '{code}' validation inconclusive: {validation_msg}")
@@ -518,26 +187,22 @@ class CreateGiftCodeModal(discord.ui.Modal):
                     self.cog.schedule_revalidation(code, "button")
 
                     from . import gift_redemption
-                    final_embed.title = f"{theme.warnIcon} Gift Code Added (Validating)"
-                    final_embed.description = (
-                        f"**Gift Code Details**\n{theme.upperDivider}\n"
-                        f"{theme.giftIcon} **Gift Code:** `{code}`\n"
-                        f"{theme.warnIcon} **Status:** {validation_msg}\n"
-                        f"{theme.editListIcon} **Action:** Saved: re-checking automatically\n"
-                        f"{gift_redemption.PENDING_REVALIDATION_NOTICE}\n"
-                        f"{theme.lowerDivider}\n"
-                    )
-                    final_embed.color = theme.emColor4
+                    result = ui_v2.post(
+                        f"{theme.warnIcon} Gift Code Saved",
+                        f"{theme.giftIcon} **Gift code:** `{code}`\n"
+                        f"{theme.warnIcon} **Status:** {validation_msg}\n\n"
+                        f"{gift_redemption.PENDING_REVALIDATION_NOTICE}",
+                        color=theme.emColor4)
 
                 except sqlite3.Error as db_err:
                     logger.exception(f"[CreateGiftCodeModal] DB Error inserting code '{code}': {db_err}")
-                    final_embed.title = f"{theme.deniedIcon} Database Error"
-                    final_embed.description = f"Failed to save gift code `{code}` to the database. Please check logs."
-                    final_embed.color = theme.emColor2
+                    result = ui_v2.post(f"{theme.deniedIcon} Gift Code Not Saved",
+                                        f"`{code}` couldn't be saved. The bot's log has the details.",
+                                        color=theme.emColor2)
 
         try:
-            await interaction.edit_original_response(embed=final_embed)
-            logger.info(f"[CreateGiftCodeModal] Final result embed sent for code {code}.")
+            await interaction.edit_original_response(view=result)
+            logger.info(f"[CreateGiftCodeModal] Final result sent for code {code}.")
         except Exception as final_edit_err:
             logger.exception(f"[CreateGiftCodeModal] Failed to edit interaction with final result for {code}: {final_edit_err}")
 
@@ -546,510 +211,263 @@ class CreateGiftCodeModal(discord.ui.Modal):
 # Views
 # ---------------------------------------------------------------------------
 
-class GiftView(discord.ui.View):
+
+class GiftView(ui_v2.MenuLayout):
     def __init__(self, cog, original_user_id):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
         self.original_user_id = original_user_id
+        working = sum(status == 'validated' for _, _, status, _ in gift_code_rows(cog))
+        self.show(
+            ui_v2.header(theme.giftIcon, "Gift Codes"),
+            ui_v2.text("New codes are added automatically and removed when they expire."),
+            ui_v2.separator(),
+            ui_v2.open_row(theme.targetIcon, "Redeem Gift Codes", "Redeem for one or all of your alliances",
+                           self._redeem),
+            ui_v2.open_row(theme.listIcon, "Gift Code List",
+                           count_text(working, 'working code') if working else "No working codes yet",
+                           self._list),
+            ui_v2.open_row(theme.archiveIcon, "Redemption History", "Who redeemed, already had or failed a code",
+                           self._history),
+            ui_v2.open_row(theme.settingsIcon, "Settings", "Automatic redemption, channels and results",
+                           self._settings),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Main Menu", self._main_menu, emoji=theme.homeIcon),
+                      ui_v2.button("Add Gift Code", self._add, emoji=theme.addIcon,
+                                   style=discord.ButtonStyle.success)))
 
-    @discord.ui.button(
-        label="Add Gift Code",
-        style=discord.ButtonStyle.green,
-        custom_id="create_gift",
-        emoji=f"{theme.giftIcon}",
-        row=0
-    )
-    async def create_gift(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        await self.cog.create_gift_code(interaction)
+    async def _redeem(self, interaction: discord.Interaction):
+        alliances = await self.cog.get_available_alliances(interaction)
+        await RedeemView(self.cog, self.original_user_id, alliances).display(interaction)
 
-    @discord.ui.button(
-        label="List Gift Codes",
-        style=discord.ButtonStyle.blurple,
-        custom_id="list_gift",
-        emoji=f"{theme.listIcon}",
-        row=0
-    )
-    async def list_gift(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
+    async def _list(self, interaction: discord.Interaction):
         await self.cog.list_gift_codes(interaction)
 
-    @discord.ui.button(
-        label="Redeem Gift Code",
-        emoji=f"{theme.targetIcon}",
-        style=discord.ButtonStyle.primary,
-        custom_id="use_gift_alliance",
-        row=0
-    )
-    async def use_gift_alliance_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        try:
-            admin_info = await self.cog.get_admin_info(interaction.user.id)
-            if not admin_info:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} You are not authorized to perform this action.",
-                    ephemeral=True
-                )
-                return
-
-            available_alliances = await self.cog.get_available_alliances(interaction)
-            if not available_alliances:
-                await interaction.response.send_message(
-                    embed=discord.Embed(
-                        title=f"{theme.deniedIcon} No Available Alliances",
-                        description="You don't have access to any alliances.",
-                        color=theme.emColor2
-                    ),
-                    ephemeral=True
-                )
-                return
-
-            alliances_with_counts = []
-            for alliance_id, name in available_alliances:
-                with sqlite3.connect('db/users.sqlite') as users_db:
-                    cursor = users_db.cursor()
-                    cursor.execute("SELECT COUNT(*) FROM users WHERE alliance = ?", (alliance_id,))
-                    member_count = cursor.fetchone()[0]
-                    alliances_with_counts.append((alliance_id, name, member_count))
-
-            alliance_embed = discord.Embed(
-                title=f"{theme.targetIcon} Redeem Gift Code",
-                description=(
-                    f"Select an alliance to use gift code:\n\n"
-                    f"**Alliance List**\n"
-                    f"{theme.upperDivider}\n"
-                    f"Select an alliance from the list below:\n"
-                ),
-                color=theme.emColor1
-            )
-
-            view = AllianceSelectView(alliances_with_counts, self.cog, context="giftcode", extra_options=[
-                discord.SelectOption(
-                    label="ALL ALLIANCES",
-                    value="all",
-                    description=f"Apply to all {len(alliances_with_counts)} alliances",
-                    emoji=theme.globeIcon
-                ),
-            ])
-
-            async def alliance_callback(select_interaction: discord.Interaction, alliance_id=None):
-                try:
-                    # If alliance_id is provided (from ID search modal), use it directly
-                    if alliance_id is not None:
-                        selected_value = str(alliance_id)
-                    else:
-                        selected_value = view.current_select.values[0]
-
-                    if selected_value == "all":
-                        # Get alliances ordered by priority
-                        alliance_ids = [aid for aid, _, _ in alliances_with_counts]
-                        placeholders = ','.join('?' * len(alliance_ids))
-                        self.cog.cursor.execute(f"""
-                            SELECT alliance_id FROM giftcodecontrol
-                            WHERE alliance_id IN ({placeholders})
-                            ORDER BY priority ASC, alliance_id ASC
-                        """, alliance_ids)
-                        prioritized = [row[0] for row in self.cog.cursor.fetchall()]
-                        # Add any alliances not in giftcodecontrol at the end, ordered by ID
-                        remaining = sorted([aid for aid in alliance_ids if aid not in prioritized])
-                        all_alliances = prioritized + remaining
-                    else:
-                        alliance_id = int(selected_value)
-                        all_alliances = [alliance_id]
-
-                    self.cog.cursor.execute("""
-                        SELECT giftcode, date FROM gift_codes
-                        WHERE validation_status != 'invalid'
-                        ORDER BY date DESC
-                    """)
-                    gift_codes = self.cog.cursor.fetchall()
-
-                    if not gift_codes:
-                        await select_interaction.response.edit_message(
-                            content="No active gift codes available.",
-                            embed=None,
-                            view=None
-                        )
-                        return
-
-                    giftcode_embed = discord.Embed(
-                        title=f"{theme.giftIcon} Select Gift Code",
-                        description=(
-                            f"Select a gift code to use:\n\n"
-                            f"**Gift Code List**\n"
-                            f"{theme.upperDivider}\n"
-                            f"Select a gift code from the list below:\n"
-                        ),
-                        color=theme.emColor1
-                    )
-
-                    select_giftcode = discord.ui.Select(
-                        placeholder="Select a gift code",
-                        options=[
-                            discord.SelectOption(
-                                label=f"Code: {code}",
-                                value=code,
-                                description=f"Created: {date}",
-                                emoji=theme.giftIcon
-                            ) for code, date in gift_codes[:24]
-                        ]
-                    )
-
-                    # Add ALL CODES option at the beginning
-                    select_giftcode.options.insert(0, discord.SelectOption(
-                        label="ALL CODES",
-                        value="all_codes",
-                        description=f"Redeem all {len(gift_codes)} active codes",
-                        emoji=theme.packageIcon
-                    ))
-
-                    async def giftcode_callback(giftcode_interaction: discord.Interaction):
-                        try:
-                            selected_code_value = giftcode_interaction.data["values"][0]
-
-                            # Handle ALL CODES selection
-                            if selected_code_value == "all_codes":
-                                selected_codes = [code for code, date in gift_codes]
-                                code_display = f"ALL ({len(selected_codes)} codes)"
-                            else:
-                                selected_codes = [selected_code_value]
-                                code_display = f"`{selected_code_value}`"
-
-                            alliance_display = 'ALL' if selected_value == 'all' else next((name for aid, name, _ in alliances_with_counts if aid == alliance_id), 'Unknown')
-                            total_redemptions = len(selected_codes) * len(all_alliances)
-
-                            confirm_embed = discord.Embed(
-                                title=f"{theme.warnIcon} Confirm Gift Code Usage",
-                                description=(
-                                    f"Are you sure you want to use {'these gift codes' if len(selected_codes) > 1 else 'this gift code'}?\n\n"
-                                    f"**Details**\n"
-                                    f"{theme.upperDivider}\n"
-                                    f"{theme.giftIcon} **Gift Code{'s' if len(selected_codes) > 1 else ''}:** {code_display}\n"
-                                    f"{theme.allianceIcon} **Alliances:** {alliance_display} ({len(all_alliances)})\n"
-                                    f"{theme.chartIcon} **Total redemptions:** {total_redemptions}\n"
-                                    f"{theme.lowerDivider}\n"
-                                ),
-                                color=theme.emColor4
-                            )
-
-                            confirm_view = discord.ui.View(timeout=confirm_timeout())
-
-                            async def confirm_callback(button_interaction: discord.Interaction):
-                                try:
-                                    # Defer first so followup.send works for batch progress
-                                    await button_interaction.response.defer()
-
-                                    await self.cog.add_manual_redemption_to_queue(
-                                        selected_codes, all_alliances, button_interaction
-                                    )
-
-                                    queue_status = await self.cog.get_queue_status()
-
-                                    alliance_names = []
-                                    for aid in all_alliances[:3]:  # Show first 3 alliance names
-                                        name = next((n for a_id, n, _ in alliances_with_counts if a_id == aid), 'Unknown')
-                                        alliance_names.append(name)
-
-                                    alliance_list = ", ".join(alliance_names)
-                                    if len(all_alliances) > 3:
-                                        alliance_list += f" and {len(all_alliances) - 3} more"
-
-                                    queue_summary = []
-                                    your_position = None
-
-                                    for code, items in queue_status['queue_by_code'].items():
-                                        alliance_count = len([i for i in items if i.get('alliance_id')])
-
-                                        if code in selected_codes and your_position is None:
-                                            your_position = min(i['position'] for i in items)
-
-                                        queue_summary.append(f"• `{code}` - {alliance_count} alliance{'s' if alliance_count != 1 else ''}")
-
-                                    queue_info = "\n".join(queue_summary) if queue_summary else "Queue is empty"
-
-                                    queue_embed = discord.Embed(
-                                        title=f"{theme.verifiedIcon} Redemptions Queued Successfully",
-                                        description=(
-                                            f"Gift code redemptions added to the queue.\n\n"
-                                            f"**Your Redemption**\n"
-                                            f"{theme.upperDivider}\n"
-                                            f"{theme.giftIcon} **Gift Code{'s' if len(selected_codes) > 1 else ''}:** {code_display}\n"
-                                            f"{theme.allianceIcon} **Alliances:** {alliance_list}\n"
-                                            f"{theme.chartIcon} **Total redemptions:** {len(selected_codes) * len(all_alliances)}\n"
-                                            f"{theme.lowerDivider}\n\n"
-                                            f"**Full Queue Details**\n"
-                                            f"{queue_info}\n\n"
-                                            f"{theme.chartIcon} **Total items in queue:** {queue_status['queue_length']}\n"
-                                            f"{theme.pinIcon} **Your position:** #{your_position if your_position else 'Processing'}\n\n"
-                                            f"{theme.infoIcon} You'll receive notifications as each alliance is processed."
-                                        ),
-                                        color=theme.emColor3
-                                    )
-                                    queue_embed.set_footer(text="Gift codes are processed sequentially to prevent issues.")
-
-                                    await button_interaction.edit_original_response(
-                                        embed=queue_embed,
-                                        view=None
-                                    )
-
-                                except Exception as e:
-                                    self.cog.logger.exception(f"Error queueing gift code redemptions: {e}")
-                                    await button_interaction.followup.send(
-                                        f"{theme.deniedIcon} An error occurred while queueing the gift code redemptions.",
-                                        ephemeral=True
-                                    )
-
-                            async def cancel_callback(button_interaction: discord.Interaction):
-                                cancel_embed = discord.Embed(
-                                    title=f"{theme.deniedIcon} Operation Cancelled",
-                                    description="The gift code usage has been cancelled.",
-                                    color=theme.emColor2
-                                )
-                                await button_interaction.response.edit_message(
-                                    embed=cancel_embed,
-                                    view=None
-                                )
-
-                            confirm_button = discord.ui.Button(
-                                label="Confirm",
-                                style=discord.ButtonStyle.success,
-                                emoji=f"{theme.verifiedIcon}"
-                            )
-                            cancel_button = discord.ui.Button(
-                                label="Cancel",
-                                style=discord.ButtonStyle.danger,
-                                emoji=f"{theme.deniedIcon}"
-                            )
-
-                            confirm_button.callback = confirm_callback
-                            cancel_button.callback = cancel_callback
-
-                            confirm_view.add_item(confirm_button)
-                            confirm_view.add_item(cancel_button)
-
-                            await giftcode_interaction.response.edit_message(
-                                embed=confirm_embed,
-                                view=confirm_view
-                            )
-                        except Exception as e:
-                            self.cog.logger.exception(f"Gift code callback error: {e}")
-                            await giftcode_interaction.response.send_message(
-                                f"{theme.deniedIcon} An error occurred while processing the gift code.",
-                                ephemeral=True
-                            )
-
-                    select_giftcode.callback = giftcode_callback
-                    giftcode_view = discord.ui.View(timeout=menu_timeout())
-                    giftcode_view.add_item(select_giftcode)
-
-                    await select_interaction.response.edit_message(
-                        embed=giftcode_embed,
-                        view=giftcode_view
-                    )
-                except Exception as e:
-                    self.cog.logger.exception(f"Alliance callback error: {e}")
-                    await select_interaction.response.send_message(
-                        f"{theme.deniedIcon} An error occurred while processing the alliance selection.",
-                        ephemeral=True
-                    )
-
-            view.current_select.callback = alliance_callback
-            await interaction.response.send_message(
-                embed=alliance_embed,
-                view=view,
-                ephemeral=True
-            )
-        except Exception as e:
-            self.cog.logger.exception(f"Use gift alliance button error: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} An error occurred while processing the request.",
-                ephemeral=True
-            )
-
-    @discord.ui.button(
-        label="Settings",
-        style=discord.ButtonStyle.secondary,
-        custom_id="gift_code_settings",
-        emoji=f"{theme.settingsIcon}",
-        row=1
-    )
-    async def gift_code_settings_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        await self.cog.show_settings_menu(interaction)
-
-    @discord.ui.button(
-        label="Redemption History",
-        style=discord.ButtonStyle.secondary,
-        custom_id="redeem_history",
-        emoji=f"{theme.archiveIcon}",
-        row=1
-    )
-    async def redeem_history_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
+    async def _history(self, interaction: discord.Interaction):
         await self.cog.show_redeem_results(interaction)
 
-    @discord.ui.button(
-        label="Delete Gift Code",
-        emoji=f"{theme.trashIcon}",
-        style=discord.ButtonStyle.danger,
-        custom_id="delete_gift",
-        row=1
-    )
-    async def delete_gift_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        try:
-            await self.cog.delete_gift_code(interaction)
-        except Exception as e:
-            self.cog.logger.exception(f"Delete gift button error: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} An error occurred while processing delete request.",
-                ephemeral=True
-            )
+    async def _settings(self, interaction: discord.Interaction):
+        await self.cog.show_settings_menu(interaction)
 
-    @discord.ui.button(
-        label="Main Menu",
-        emoji=f"{theme.homeIcon}",
-        style=discord.ButtonStyle.secondary,
-        custom_id="main_menu_from_gifts",
-        row=2
-    )
-    async def main_menu_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        try:
-            main_menu_cog = self.cog.bot.get_cog("MainMenu")
-            if main_menu_cog:
-                await main_menu_cog.show_main_menu(interaction)
-        except Exception as e:
-            logger.error(f"Error returning to main menu: {e}")
-            print(f"Error returning to main menu: {e}")
+    async def _add(self, interaction: discord.Interaction):
+        await self.cog.create_gift_code(interaction)
+
+    async def _main_menu(self, interaction: discord.Interaction):
+        main_menu_cog = self.cog.bot.get_cog("MainMenu")
+        if main_menu_cog:
+            await main_menu_cog.show_main_menu(interaction)
 
 
-class SettingsMenuView(discord.ui.View):
-    def __init__(self, cog, original_user_id, is_global: bool = False):
+class GiftCodeListView(ui_v2.MenuLayout):
+    """Every stored gift code. Global admins can also delete them."""
+
+    PAGE_SIZE = 20
+
+    def __init__(self, cog, original_user_id):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
         self.original_user_id = original_user_id
-        self.is_global = is_global
+        self.page = 0
+        self.picked = None
+        self._build()
 
-        # Disable global-admin-only buttons for non-global admins
-        if not is_global:
-            for child in self.children:
-                if isinstance(child, discord.ui.Button) and child.label in [
-                    "Redemption Priority", "Set Test ID", "Clear Redemption Cache"
-                ]:
-                    child.disabled = True
+    def _build(self, notice: str = ""):
+        codes = gift_code_rows(self.cog)
+        pages = max(1, -(-len(codes) // self.PAGE_SIZE))
+        self.page = min(self.page, pages - 1)
+        shown = codes[self.page * self.PAGE_SIZE:(self.page + 1) * self.PAGE_SIZE]
+        icons = {'validated': theme.verifiedIcon, 'pending': theme.warnIcon}
+        lines = [f"{icons.get(status, theme.deniedIcon)} `{code}` · added {str(date)[:10]} · "
+                 f"{used} redeemed" for code, date, status, used in shown]
 
-    @discord.ui.button(
-        label="Channel Management",
-        style=discord.ButtonStyle.green,
-        custom_id="channel_management",
-        emoji=f"{theme.announceIcon}",
-        row=0
-    )
-    async def channel_management_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        await self.cog.manage_channel_settings(interaction)
+        buttons = [ui_v2.button("Back", self._back, emoji=theme.backIcon)]
+        blocks = [
+            ui_v2.header(theme.listIcon, "Gift Code List"),
+            ui_v2.note(f"{theme.verifiedIcon} Working · {theme.warnIcon} Being checked · {theme.deniedIcon} Expired"),
+            ui_v2.separator(),
+            ui_v2.listing(lines or ["No gift codes yet."]),
+            *ui_v2.pager(self.page, pages, self._prev, self._next),
+        ]
+        if notice:
+            blocks.append(ui_v2.text(notice))
+        blocks.append(ui_v2.separator())
+        if shown and PermissionManager.is_admin(self.original_user_id)[1]:
+            blocks.append(ui_v2.select(
+                "Pick a code to delete…",
+                [discord.SelectOption(label=code, value=code, default=code == self.picked) for code, *_ in shown],
+                self._pick))
+            buttons.append(ui_v2.button("Delete Gift Code", self._confirm, emoji=theme.trashIcon,
+                                        style=discord.ButtonStyle.danger, disabled=self.picked is None))
+        self.show(*blocks, ui_v2.row(*buttons))
 
-    @discord.ui.button(
-        label="Automatic Redemption",
-        style=discord.ButtonStyle.primary,
-        custom_id="auto_gift_settings",
-        emoji=f"{theme.giftIcon}",
-        row=0
-    )
-    async def auto_gift_settings_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        await self.cog.setup_giftcode_auto(interaction)
+    async def refresh(self, interaction: discord.Interaction, notice: str = ""):
+        self._build(notice)
+        await self.display(interaction)
 
-    @discord.ui.button(
-        label="Redemption Priority",
-        style=discord.ButtonStyle.primary,
-        custom_id="redemption_priority",
-        emoji=f"{theme.chartIcon}",
-        row=0
-    )
-    async def redemption_priority_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        await self.cog.show_redemption_priority(interaction)
+    async def _turn(self, interaction: discord.Interaction, step: int):
+        self.page += step
+        self.picked = None
+        await self.refresh(interaction)
 
-    @discord.ui.button(
-        label="Channel History Scan",
-        style=discord.ButtonStyle.secondary,
-        custom_id="channel_history_scan",
-        emoji=f"{theme.searchIcon}",
-        row=1
-    )
-    async def channel_history_scan_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        await self.cog.channel_history_scan(interaction)
+    async def _prev(self, interaction: discord.Interaction):
+        await self._turn(interaction, -1)
 
-    @discord.ui.button(
-        label="Redemption Summary",
-        style=discord.ButtonStyle.secondary,
-        custom_id="redemption_summary",
-        emoji=f"{theme.redeemIcon}",
-        row=1
-    )
-    async def redemption_summary_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        await self.cog.show_redemption_summary(interaction)
+    async def _next(self, interaction: discord.Interaction):
+        await self._turn(interaction, 1)
 
-    @discord.ui.button(
-        label="Set Test ID",
-        style=discord.ButtonStyle.secondary,
-        custom_id="set_test_fid",
-        emoji=f"{theme.fidIcon}",
-        row=1
-    )
-    async def set_test_fid_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        from .gift_settings import TestIDModal
-        await interaction.response.send_modal(TestIDModal(self.cog))
+    async def _pick(self, interaction: discord.Interaction):
+        self.picked = interaction.data["values"][0]
+        await self.refresh(interaction)
 
-    @discord.ui.button(
-        label="Clear Redemption Cache",
-        style=discord.ButtonStyle.danger,
-        custom_id="clear_redemption_cache",
-        emoji=f"{theme.trashIcon}",
-        row=2
-    )
-    async def clear_redemption_cache_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
-        from .gift_settings import ClearCacheConfirmView
-        embed = discord.Embed(
-            title=f"{theme.warnIcon} Clear Redemption Cache",
-            description=(
-                f"{theme.upperDivider}\n"
-                f"This permanently deletes **all** gift code redemption records, letting users redeem every code again.\n\n"
-                f"{theme.warnIcon} This cannot be undone.\n"
-                f"{theme.lowerDivider}"
-            ),
-            color=theme.emColor2
-        )
-        await interaction.response.send_message(embed=embed, view=ClearCacheConfirmView(self.cog), ephemeral=True)
+    async def _confirm(self, interaction: discord.Interaction):
+        self.show(
+            ui_v2.header(theme.warnIcon, "Delete Gift Code"),
+            ui_v2.text(f"Delete `{self.picked}` and its redemption history? This can't be undone."),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._cancel, emoji=theme.backIcon),
+                      ui_v2.button("Delete", self._delete, emoji=theme.trashIcon,
+                                   style=discord.ButtonStyle.danger)),
+            color=theme.emColor2)
+        await self.display(interaction)
 
-    @discord.ui.button(
-        label="Back",
-        style=discord.ButtonStyle.secondary,
-        custom_id="back_to_main",
-        emoji=f"{theme.backIcon}",
-        row=3
-    )
-    async def back_to_main_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_interaction_user(interaction, self.original_user_id):
-            return
+    async def _cancel(self, interaction: discord.Interaction):
+        await self.refresh(interaction)
+
+    async def _delete(self, interaction: discord.Interaction):
+        code, self.picked = self.picked, None
+        try:
+            self.cog.cursor.execute("DELETE FROM gift_codes WHERE giftcode = ?", (code,))
+            self.cog.cursor.execute("DELETE FROM user_giftcodes WHERE giftcode = ?", (code,))
+            self.cog.conn.commit()
+            notice = f"{theme.verifiedIcon} `{code}` was deleted."
+        except sqlite3.Error as e:
+            self.cog.logger.exception(f"Error deleting gift code {code}: {e}")
+            notice = f"{theme.deniedIcon} `{code}` couldn't be deleted. Please try again."
+        await self.refresh(interaction, notice)
+
+    async def _back(self, interaction: discord.Interaction):
         await self.cog.show_gift_menu(interaction)
+
+
+class RedeemView(ui_v2.MenuLayout):
+    """Pick an alliance and a gift code, then redeem. Both can also be 'all'."""
+
+    ALL = "all"
+
+    def __init__(self, cog, original_user_id, alliances):
+        super().__init__(timeout=menu_timeout())
+        self.cog = cog
+        self.original_user_id = original_user_id
+        self.alliances = dict(alliances)
+        cog.cursor.execute("SELECT giftcode, date FROM gift_codes WHERE validation_status != 'invalid' "
+                           "ORDER BY date DESC")
+        self.codes = dict(cog.cursor.fetchall())
+        self.alliance_page = self.code_page = 0
+        self.alliance = None  # an alliance ID as text, or ALL
+        self.code = None      # a gift code, or ALL
+        self._build()
+
+    def _build(self):
+        members = member_counts()
+        every = [discord.SelectOption(label="All alliances", value=self.ALL, emoji=theme.globeIcon,
+                                      description=count_text(len(self.alliances), "alliance"),
+                                      default=self.alliance == self.ALL)]
+        every_code = [discord.SelectOption(label="All gift codes", value=self.ALL, emoji=theme.packageIcon,
+                                           description=count_text(len(self.codes), "code"),
+                                           default=self.code == self.ALL)]
+        ready = self.alliance is not None and self.code is not None
+        if ready:
+            status = f"Redeem {self._code_text()} for {self._alliance_text()}."
+        elif not self.codes:
+            status = "There are no gift codes to redeem yet."
+        else:
+            status = "Pick an alliance and a gift code."
+        self.show(
+            ui_v2.header(theme.targetIcon, "Redeem Gift Codes"),
+            *ui_v2.paged_select(
+                "Select an alliance",
+                [discord.SelectOption(label=name[:100], value=str(aid), emoji=theme.allianceIcon,
+                                      description=count_text(members.get(str(aid), 0), "member"),
+                                      default=str(aid) == self.alliance) for aid, name in self.alliances.items()],
+                self._pick_alliance, self.alliance_page, self._turn_alliances, name="Alliances", extra=every, empty="No alliances"),
+            *ui_v2.paged_select(
+                "Select a gift code",
+                [discord.SelectOption(label=code, value=code, emoji=theme.giftIcon, default=code == self.code,
+                                      description=f"Added {str(date)[:10]}") for code, date in self.codes.items()],
+                self._pick_code, self.code_page, self._turn_codes, name="Codes", extra=every_code, empty="No gift codes"),
+            ui_v2.text(status),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
+                      ui_v2.button("Redeem", self._redeem, emoji=theme.giftIcon,
+                                   style=discord.ButtonStyle.success, disabled=not ready)))
+
+    def _code_text(self) -> str:
+        return f"**{count_text(len(self.codes), 'gift code')}**" if self.code == self.ALL else f"`{self.code}`"
+
+    def _alliance_text(self) -> str:
+        return (f"**{count_text(len(self.alliances), 'alliance')}**" if self.alliance == self.ALL
+                else f"**{self.alliances[int(self.alliance)]}**")
+
+    async def refresh(self, interaction: discord.Interaction):
+        self._build()
+        await self.display(interaction)
+
+    async def _pick_alliance(self, interaction: discord.Interaction):
+        self.alliance = interaction.data["values"][0]
+        await self.refresh(interaction)
+
+    async def _pick_code(self, interaction: discord.Interaction):
+        self.code = interaction.data["values"][0]
+        await self.refresh(interaction)
+
+    async def _turn_alliances(self, interaction: discord.Interaction, page: int):
+        self.alliance_page = page
+        await self.refresh(interaction)
+
+    async def _turn_codes(self, interaction: discord.Interaction, page: int):
+        self.code_page = page
+        await self.refresh(interaction)
+
+    def _alliance_ids(self) -> list[int]:
+        """The picked alliances in the order they redeem: by priority, the ones without a priority last."""
+        if self.alliance != self.ALL:
+            return [int(self.alliance)]
+        self.cog.cursor.execute("SELECT alliance_id FROM giftcodecontrol ORDER BY priority ASC, alliance_id ASC")
+        ranked = [aid for (aid,) in self.cog.cursor.fetchall() if aid in self.alliances]
+        return ranked + sorted(set(self.alliances) - set(ranked))
+
+    async def _redeem(self, interaction: discord.Interaction):
+        codes = list(self.codes) if self.code == self.ALL else [self.code]
+        await interaction.response.defer()
+        try:
+            await self.cog.add_manual_redemption_to_queue(codes, self._alliance_ids(), interaction)
+            queue = await self.cog.get_queue_status()
+        except Exception as e:
+            self.cog.logger.exception(f"Error queueing gift code redemptions: {e}")
+            await interaction.followup.send(
+                f"{theme.deniedIcon} The redemption couldn't be queued. Please try again.", ephemeral=True)
+            return
+
+        waiting = [f"`{code}` · {count_text(sum(1 for i in items if i.get('alliance_id')), 'alliance')}"
+                   for code, items in queue['queue_by_code'].items()]
+        position = min((i['position'] for code in codes for i in queue['queue_by_code'].get(code, [])), default=None)
+        self.show(
+            ui_v2.header(theme.verifiedIcon, "Redemption Queued"),
+            ui_v2.text(f"Redeeming {self._code_text()} for {self._alliance_text()}."),
+            ui_v2.separator(),
+            ui_v2.text(f"{theme.listIcon} **Queue**"),
+            ui_v2.listing(waiting or ["Empty"], limit=1500),
+            *([ui_v2.note(f"Yours starts at number {position} of {queue['queue_length']}")] if position else []),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)),
+            color=theme.emColor3)
+        await self.display(interaction)
+
+    async def _back(self, interaction: discord.Interaction):
+        await self.cog.show_gift_menu(interaction)
+
+
+def member_counts() -> dict[str, int]:
+    """Number of members per alliance ID (as text)."""
+    with closing(sqlite3.connect('db/users.sqlite')) as db:
+        return {str(aid): count for aid, count in db.execute("SELECT alliance, COUNT(*) FROM users GROUP BY alliance")}

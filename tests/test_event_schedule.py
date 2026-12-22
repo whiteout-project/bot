@@ -17,9 +17,9 @@ from cogs.notification_event_types import (
     calculate_crazy_joe_dates,
     calculate_next_occurrence,
     get_event_config,
-    validate_time_slot,
 )
 from cogs.minister_schedule import time_slots
+from cogs.notification_fields import zone_label
 from cogs.notification_schedule import NotificationSchedule
 
 # Fixed reference instant (a Thursday, well after every event reference_date).
@@ -146,24 +146,6 @@ def test_crazy_joe_tuesday_thursday_pairing():
     assert (thu - ref).days % 28 == 2  # Thursday is two days after its cycle's Tuesday
 
 
-# --- validate_time_slot ---
-
-@pytest.mark.parametrize("value, ok", [
-    ("14:05", True), ("00:00", True), ("23:55", True),
-    ("14:03", False),    # not a 5-min increment
-    ("24:00", False),    # hour out of range
-    ("12:60", False),    # minute out of range
-    ("abc", False), ("", False), ("14", False), ("14:5", True),  # "14:5" -> 5 min, %5==0
-])
-def test_validate_time_slot_5min(value, ok):
-    assert validate_time_slot(value, "5min") is ok
-
-
-def test_validate_time_slot_any_allows_non_5min():
-    assert validate_time_slot("14:03", "any") is True
-    assert validate_time_slot("24:00", "any") is False  # range still enforced
-
-
 # --- minister time slots ---
 
 def test_minister_slots_mode0_is_48_half_hours():
@@ -209,4 +191,4 @@ def test_timezone_object_etc_gmt_is_inverted():
     ("UTC+05:30", "UTC+5:30"),
 ])
 def test_timezone_display(zone, shown):
-    assert NotificationSchedule._format_timezone_display(None, zone) == shown
+    assert zone_label(zone) == shown

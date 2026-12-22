@@ -1,14 +1,12 @@
 import asyncio
-import inspect
 import logging
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
-from cogs.alliance import Alliance
-from cogs.minister_post import DayPostView
-from cogs.minister_schedule import ChannelSelect, MinisterSchedule, WAITING_FOR_SERVER
+from cogs.minister_post import DayPost
+from cogs.minister_schedule import MinisterSchedule, WAITING_FOR_SERVER
 from cogs.minister_signup import (
     book_slot,
     ensure_signup_schema,
@@ -21,13 +19,13 @@ from cogs.minister_signup import (
 )
 from cogs.minister_slots import apply_fill
 from cogs.pimp_my_bot import theme
+from v2_text import Click
 
 DAY = "Research Day"
 OTHER = "Construction Day"
 SERVER_A = 11
 SERVER_B = 22
 SERVER_ONLY = f"{theme.deniedIcon} This command must be used in a server, not in DMs."
-SERVER_ONLY_TEMPLATE = 'f"{theme.deniedIcon} This command must be used in a server, not in DMs."'
 
 OLD_TABLES = """
 CREATE TABLE appointments (fid INTEGER, appointment_type TEXT, time TEXT, alliance INTEGER,
@@ -77,29 +75,12 @@ def test_a_second_server_keeps_its_own_booking_channel_and_setting():
     assert get_setting(conn, SERVER_B, "mode") == "apply"
 
 
-def test_direct_message_gets_the_server_only_reply_and_writes_nothing(tmp_path, monkeypatch):
-    assert SERVER_ONLY_TEMPLATE in inspect.getsource(Alliance.view_alliances)
-    assert SERVER_ONLY_TEMPLATE in inspect.getsource(ChannelSelect.callback)
-    assert SERVER_ONLY_TEMPLATE in inspect.getsource(DayPostView.interaction_check)
-    sent = []
-
-    async def send_message(*args, **kwargs):
-        sent.append((args, kwargs))
-
-    interaction = SimpleNamespace(guild=None, response=SimpleNamespace(send_message=send_message))
-    view = DayPostView(SimpleNamespace(), DAY, "fcfs", False)
-    assert asyncio.run(view.interaction_check(interaction)) is False
-    assert sent == [((SERVER_ONLY,), {"ephemeral": True})]
-
-    sent.clear()
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "db").mkdir()
-    path = tmp_path / "db" / "svs.sqlite"
-    path.write_bytes(b"leave this file alone")
-    before = path.read_bytes()
-    asyncio.run(ChannelSelect(SimpleNamespace(), f"{DAY} channel").callback(interaction))
-    assert sent == [((SERVER_ONLY,), {"ephemeral": True})]
-    assert path.read_bytes() == before
+def test_direct_message_gets_the_server_only_reply():
+    click = Click()
+    click.guild = None
+    post = DayPost(SimpleNamespace(), DAY, "fcfs", False)
+    assert asyncio.run(post.interaction_check(click)) is False
+    assert click.told == [SERVER_ONLY]
 
 
 def test_pin_rebuild_copies_once_and_a_later_start_does_not_copy_again():

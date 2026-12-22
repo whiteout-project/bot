@@ -11,42 +11,18 @@ import asyncio
 import requests
 import logging
 from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout, use_guild_theme
+from . import ui_v2
+from .bot_restart import is_container
+from .pimp_my_bot import theme, menu_timeout, use_guild_theme
 
 logger = logging.getLogger('bot')
 
 
-class _UpdateAndRestartView(discord.ui.View):
-    """Single button on the Check-for-Updates ephemeral. Triggers a restart
-    that filters --no-update from the relaunch args so the startup updater
-    can install the pending release."""
-
-    def __init__(self, bot):
-        super().__init__(timeout=menu_timeout())
-        self.bot = bot
-
-    @discord.ui.button(
-        label="Update & Restart",
-        emoji=f"{theme.refreshIcon}",
-        style=discord.ButtonStyle.danger,
-    )
-    async def update_and_restart(self, interaction: discord.Interaction, button: discord.ui.Button):
-        is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin or not is_global:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Only Global Admins can update the bot.",
-                ephemeral=True,
-            )
-            return
-        health_cog = self.bot.get_cog("BotHealth")
-        if not health_cog:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Bot Health module not found. The bot can't restart.",
-                ephemeral=True,
-            )
-            return
-        await interaction.response.defer()
-        await health_cog.perform_restart(interaction, allow_update=True)
+async def _global_only(interaction: discord.Interaction, what: str) -> bool:
+    if PermissionManager.is_admin(interaction.user.id)[1]:
+        return True
+    await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can {what}.")
+    return False
 
 
 class BotOperations(commands.Cog):
@@ -242,195 +218,24 @@ class BotOperations(commands.Cog):
         p = self.get_bot_presence()
         await self._apply_presence(p['activity_type'], p['activity_text'], p['activity_url'])
 
+    def presence_text(self) -> str:
+        """The bot's status the way Discord shows it, like "Playing Whiteout Survival"."""
+        p = self.get_bot_presence()
+        if p['activity_type'] == 'custom':
+            return p['activity_text']
+        return f"{_PRESENCE_VERB.get(p['activity_type'], 'Playing')} {p['activity_text']}"
+
     async def show_bot_presence(self, interaction: discord.Interaction):
-        """Open the Bot Presence settings view. Global Admin only."""
-        try:
-            _, is_global = PermissionManager.is_admin(interaction.user.id)
-            if not is_global:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Only Global Admins can change the bot's presence.",
-                    ephemeral=True,
-                )
-                return
-            view = BotPresenceView(self)
-            await safe_edit_message(interaction, embed=view.build_embed(), view=view, content=None)
-        except Exception as e:
-            logger.error(f"Error showing bot presence: {e}")
-            print(f"Error showing bot presence: {e}")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    f"{theme.warnIcon} Couldn't open Bot Presence settings. Please try again.",
-                    ephemeral=True,
-                )
+        """Open the Bot Presence settings. Global Admin only."""
+        if await _global_only(interaction, "change the bot's presence"):
+            await BotPresenceView(self).display(interaction)
 
-    @commands.Cog.listener()
-    async def on_interaction(self, interaction: discord.Interaction):
-        if not interaction.type == discord.InteractionType.component:
+    async def show_update_check(self, interaction: discord.Interaction):
+        """Compare this version with the latest release. Global Admin only."""
+        if not await _global_only(interaction, "update the bot"):
             return
-
-        custom_id = interaction.data.get("custom_id", "")
-        
-        if custom_id == "bot_operations":
-            return
-        
-        if custom_id == "alliance_control_messages":
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    f"{theme.warnIcon} The bot-wide toggle was replaced by a per-alliance "
-                    f"\"Show Sync Messages\" setting under the alliance's Settings.",
-                    ephemeral=True,
-                )
-            return
-
-        if custom_id in (
-            "assign_alliance", "add_admin", "remove_admin",
-            "view_admin_permissions", "view_administrators",
-        ):
-            # The old Permissions UI was rebuilt as a single admin-list flow
-            # (see show_permissions in bot_main_menu.py). These custom_ids
-            # only fire from stale persisted messages — point users at the
-            # new flow instead of erroring.
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    f"{theme.warnIcon} The Permissions menu was redesigned. "
-                    f"Please reopen Settings → Permissions to use the new flow.",
-                    ephemeral=True,
-                )
-            return
-
-        elif custom_id in ["main_menu", "bot_status", "bot_settings"]:
-            try:
-                if custom_id == "main_menu":
-                    try:
-                        main_menu_cog = self.bot.get_cog("MainMenu")
-                        if main_menu_cog:
-                            await main_menu_cog.show_main_menu(interaction)
-                        else:
-                            await interaction.response.send_message(
-                                f"{theme.deniedIcon} An error occurred while returning to main menu.",
-                                ephemeral=True
-                            )
-                    except Exception as e:
-                        logger.error(f"Main Menu error in bot operations: {e}")
-                        print(f"[ERROR] Main Menu error in bot operations: {e}")
-                        if not interaction.response.is_done():
-                            await interaction.response.send_message(
-                                "An error occurred while returning to main menu.",
-                                ephemeral=True
-                            )
-                        else:
-                            await interaction.followup.send(
-                                "An error occurred while returning to main menu.",
-                                ephemeral=True
-                            )
-
-            except Exception as e:
-                if not interaction.response.is_done():
-                    logger.error(f"Error processing {custom_id}: {e}")
-                    print(f"Error processing {custom_id}: {e}")
-                    await interaction.response.send_message(
-                        "An error occurred while processing your request.",
-                        ephemeral=True
-                    )
-        elif custom_id == "check_updates":
-            try:
-                is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
-
-                if not is_admin or not is_global:
-                    await interaction.response.send_message(
-                        f"{theme.deniedIcon} Only global administrators can use this command.",
-                        ephemeral=True
-                    )
-                    return
-
-                await interaction.response.defer(ephemeral=True)
-                current_version, new_version, update_notes, updates_needed = await self.check_for_updates()
-
-                if not current_version or not new_version:
-                    await interaction.followup.send(
-                        f"{theme.deniedIcon} Failed to check for updates. Please try again later.", 
-                        ephemeral=True
-                    )
-                    return
-
-                main_embed = discord.Embed(
-                    title=f"{theme.refreshIcon} Bot Update Status",
-                    color=theme.emColor1 if not updates_needed else discord.Color.yellow()
-                )
-
-                main_embed.add_field(
-                    name="Current Version",
-                    value=f"`{current_version}`",
-                    inline=True
-                )
-
-                main_embed.add_field(
-                    name="Latest Version",
-                    value=f"`{new_version}`",
-                    inline=True
-                )
-
-                if updates_needed:
-                    main_embed.add_field(
-                        name="Status",
-                        value=f"{theme.refreshIcon} **Update Available**",
-                        inline=True
-                    )
-
-                    if update_notes:
-                        notes_text = "\n".join([f"• {note.lstrip('- *•').strip()}" for note in update_notes[:10]])
-                        if len(update_notes) > 10:
-                            notes_text += f"\n• ... and more!"
-                        
-                        main_embed.add_field(
-                            name="Release Notes",
-                            value=notes_text[:1024],  # Discord field limit
-                            inline=False
-                        )
-
-                    # Windows hosts don't auto-restart — flag it so the admin
-                    # knows manual intervention will be needed after the update.
-                    update_help = (
-                        f"Click **Update & Restart** below to install the "
-                        f"update now. The bot will reconnect automatically."
-                    )
-                    if sys.platform == 'win32' and not os.path.exists('/.dockerenv'):
-                        update_help = (
-                            f"Click **Update & Restart** below to install the "
-                            f"update now.\n\n{theme.warnIcon} **Windows host "
-                            f"detected.** The bot will stop after downloading "
-                            f"the update. Someone with host access needs to "
-                            f"start it again with `python main.py` for the "
-                            f"update to finish installing."
-                        )
-                    main_embed.add_field(
-                        name="How to Update",
-                        value=update_help,
-                        inline=False
-                    )
-                else:
-                    main_embed.add_field(
-                        name="Status",
-                        value=f"{theme.verifiedIcon} **Up to Date**",
-                        inline=True
-                    )
-                    main_embed.description = "Your bot is running the latest version!"
-
-                view = _UpdateAndRestartView(self.bot) if updates_needed else discord.utils.MISSING
-                await interaction.followup.send(
-                    embed=main_embed,
-                    view=view,
-                    ephemeral=True,
-                )
-
-            except Exception as e:
-                logger.error(f"Check updates error: {e}")
-                print(f"Check updates error: {e}")
-                error_text = f"{theme.deniedIcon} An error occurred while checking for updates."
-                if not interaction.response.is_done():
-                    await interaction.response.send_message(error_text, ephemeral=True)
-                else:
-                    await interaction.followup.send(error_text, ephemeral=True)
+        await interaction.response.defer()
+        await UpdateView(self, *await self.check_for_updates()).display(interaction)
 
     @staticmethod
     def _is_stable_upgrade(current_version: str, latest_tag: str) -> bool:
@@ -514,150 +319,116 @@ _STREAM_URL_RE = re.compile(
 )
 
 
-class BotPresenceView(discord.ui.View):
+class UpdateView(ui_v2.MenuLayout):
+    """Maintenance -> Check for Updates: the installed and the latest version, with a button to install it."""
+
+    def __init__(self, cog: 'BotOperations', current: str | None, latest: str | None, notes: list[str], is_newer: bool):
+        super().__init__(timeout=menu_timeout())
+        self.cog = cog
+        blocks = [ui_v2.header(theme.refreshIcon, "Bot Update")]
+        buttons = [ui_v2.button("Back", self._back, emoji=theme.backIcon)]
+        if not current or not latest:
+            blocks.append(ui_v2.text(f"{theme.deniedIcon} The latest version couldn't be looked up. Try again later."))
+        elif not is_newer:
+            blocks.append(ui_v2.text(f"{theme.verifiedIcon} **Up to date**\n**Installed:** `{current}`"))
+        else:
+            blocks.append(ui_v2.text(f"**Installed:** `{current}`\n**Latest:** `{latest}`"))
+            if notes:
+                blocks += [ui_v2.separator(), ui_v2.subheader("What's New"),
+                           ui_v2.listing([f"• {note.lstrip('- *•').strip()}" for note in notes], "changes", 2500)]
+            blocks += [ui_v2.separator(), ui_v2.text(
+                f"{theme.warnIcon} The bot runs on Windows, so it stops after downloading the update. Someone has to "
+                f"start it again with `python main.py`." if sys.platform == 'win32' and not is_container() else
+                "The bot restarts to install the update and reconnects by itself.")]
+            buttons.append(ui_v2.button("Update and Restart", self._update, emoji=theme.refreshIcon,
+                                        style=discord.ButtonStyle.danger))
+        self.show(*blocks, ui_v2.separator(), ui_v2.row(*buttons))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await _global_only(interaction, "update the bot")
+
+    async def _update(self, interaction: discord.Interaction):
+        health_cog = self.cog.bot.get_cog("BotHealth")
+        if not health_cog:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Bot Health module not found. The bot can't restart.")
+            return
+        await interaction.response.defer()
+        await health_cog.perform_restart(interaction, allow_update=True)
+
+    async def _back(self, interaction: discord.Interaction):
+        await self.cog.bot.get_cog("MainMenu").show_maintenance(interaction)
+
+
+class BotPresenceView(ui_v2.MenuLayout):
     """Lets a Global admin pick the bot's activity type + edit its text/URL."""
 
     def __init__(self, cog: 'BotOperations'):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
-        self._build_components()
+        self._build()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        _, is_global = PermissionManager.is_admin(interaction.user.id)
-        if not is_global:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Only global admins can change bot presence.",
-                ephemeral=True,
-            )
-            return False
-        return True
+        return await _global_only(interaction, "change the bot's presence")
 
-    def build_embed(self) -> discord.Embed:
+    def _build(self):
         p = self.cog.get_bot_presence()
-        if p['activity_type'] == 'custom':
-            current = f"**{p['activity_text']}**"
-        else:
-            verb = _PRESENCE_VERB.get(p['activity_type'], 'Playing')
-            current = f"{verb} **{p['activity_text']}**"
-            if p['activity_type'] == 'streaming' and p['activity_url']:
-                current += f"\n└ {p['activity_url']}"
-        return discord.Embed(
-            title=f"{theme.robotIcon} Bot Presence",
-            description=(
-                f"Set the activity status shown next to the bot's name in "
-                f"Discord.\n\n"
-                f"{theme.upperDivider}\n"
-                f"**Currently:** {current}\n"
-                f"{theme.lowerDivider}\n"
-                f"_Streaming requires a valid Twitch or YouTube URL. Without "
-                f"it, Discord shows the activity as Playing._"
-            ),
-            color=theme.emColor1,
-        )
-
-    def _build_components(self):
-        self.clear_items()
-        current_type = self.cog.get_bot_presence()['activity_type']
-
-        select = discord.ui.Select(
-            placeholder="Activity type",
-            options=[
-                discord.SelectOption(
-                    label=label, value=code, emoji=emoji,
-                    default=(code == current_type),
-                )
-                for code, label, emoji in _PRESENCE_TYPES
-            ],
-            row=0,
-        )
-        select.callback = self._on_type_change
-        self.add_item(select)
-
-        edit_btn = discord.ui.Button(
-            label="Edit Text" + (" / URL" if current_type == 'streaming' else ''),
-            emoji=theme.editListIcon,
-            style=discord.ButtonStyle.primary, row=1,
-        )
-        edit_btn.callback = self._open_text_modal
-        self.add_item(edit_btn)
-
-        back_btn = discord.ui.Button(
-            label="Back", emoji=theme.backIcon,
-            style=discord.ButtonStyle.secondary, row=1,
-        )
-        back_btn.callback = self._on_back
-        self.add_item(back_btn)
-
-    async def _refresh(self, interaction: discord.Interaction):
-        self._build_components()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    async def _on_type_change(self, interaction: discord.Interaction):
-        new_type = interaction.data['values'][0]
-        await self.cog.set_bot_presence(activity_type=new_type)
-        await self._refresh(interaction)
-
-    async def _open_text_modal(self, interaction: discord.Interaction):
-        p = self.cog.get_bot_presence()
-        modal = BotPresenceTextModal(
-            self, current_text=p['activity_text'],
-            current_url=p['activity_url'] or '',
-            is_streaming=(p['activity_type'] == 'streaming'),
-        )
-        await interaction.response.send_modal(modal)
-
-    async def _on_back(self, interaction: discord.Interaction):
-        main_menu = self.cog.bot.get_cog("MainMenu")
-        if main_menu:
-            await main_menu.show_maintenance(interaction)
-
-
-class BotPresenceTextModal(discord.ui.Modal):
-    """Text (and URL when streaming) editor for the bot's activity status."""
-
-    def __init__(self, parent_view: BotPresenceView, *,
-                 current_text: str, current_url: str, is_streaming: bool):
-        super().__init__(title="Edit Bot Presence")
-        self.parent_view = parent_view
-        self.is_streaming = is_streaming
-
-        self.text_input = discord.ui.TextInput(
-            label="Activity text",
-            placeholder="e.g. Whiteout Survival",
-            default=current_text, required=True,
-            min_length=1, max_length=128,
-        )
-        self.add_item(self.text_input)
-
+        is_streaming = p['activity_type'] == 'streaming'
+        lines = [f"**Shown now:** {self.cog.presence_text()}"]
         if is_streaming:
+            lines.append(f"**Stream:** {p['activity_url'] or 'No link yet, so Discord shows Playing'}")
+        self.show(
+            ui_v2.header(theme.robotIcon, "Bot Presence"),
+            ui_v2.note("The status next to the bot's name in Discord."),
+            ui_v2.text("\n".join(lines)),
+            ui_v2.separator(),
+            ui_v2.select("Pick a type", [
+                discord.SelectOption(label=label, value=code, emoji=emoji, default=code == p['activity_type'])
+                for code, label, emoji in _PRESENCE_TYPES], self._on_type),
+            ui_v2.setting_row(theme.editListIcon, "Text and Link" if is_streaming else "Text", p['activity_text'],
+                              ui_v2.button("Edit", self._edit, style=discord.ButtonStyle.primary)),
+            ui_v2.separator(),
+            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
+
+    async def refresh(self, interaction: discord.Interaction):
+        self._build()
+        await self.display(interaction)
+
+    async def _on_type(self, interaction: discord.Interaction):
+        await self.cog.set_bot_presence(activity_type=interaction.data['values'][0])
+        await self.refresh(interaction)
+
+    async def _edit(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(BotPresenceTextModal(self))
+
+    async def _back(self, interaction: discord.Interaction):
+        await self.cog.bot.get_cog("MainMenu").show_maintenance(interaction)
+
+
+class BotPresenceTextModal(discord.ui.Modal, title="Edit Bot Presence"):
+    """Text (and link when streaming) of the bot's activity status."""
+
+    def __init__(self, menu: BotPresenceView):
+        super().__init__()
+        self.menu = menu
+        p = menu.cog.get_bot_presence()
+        self.text_input = discord.ui.TextInput(label="Activity text", placeholder="e.g. Whiteout Survival",
+                                               default=p['activity_text'], max_length=128)
+        self.add_item(self.text_input)
+        self.url_input = None
+        if p['activity_type'] == 'streaming':
             self.url_input = discord.ui.TextInput(
-                label="Stream URL (Twitch or YouTube)",
-                placeholder="https://twitch.tv/yourchannel",
-                default=current_url, required=True,
-                max_length=512,
-            )
+                label="Stream URL (Twitch or YouTube)", placeholder="https://twitch.tv/yourchannel",
+                default=p['activity_url'] or '', max_length=512)
             self.add_item(self.url_input)
-        else:
-            self.url_input = None
 
     async def on_submit(self, interaction: discord.Interaction):
-        text = self.text_input.value.strip()
         url = self.url_input.value.strip() if self.url_input else None
-
-        if self.is_streaming:
-            if not _STREAM_URL_RE.match(url or ''):
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Stream URL must be a Twitch or YouTube link "
-                    f"(e.g. `https://twitch.tv/yourchannel`).",
-                    ephemeral=True,
-                )
-                return
-
-        await self.parent_view.cog.set_bot_presence(activity_text=text, activity_url=url)
-        self.parent_view._build_components()
-        await interaction.response.edit_message(
-            embed=self.parent_view.build_embed(), view=self.parent_view
-        )
+        if self.url_input and not _STREAM_URL_RE.match(url):
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} The link has to be from Twitch or YouTube, "
+                                          f"like `https://twitch.tv/yourchannel`.")
+            return
+        await self.menu.cog.set_bot_presence(activity_text=self.text_input.value.strip(), activity_url=url)
+        await self.menu.refresh(interaction)
 
 
 async def setup(bot):

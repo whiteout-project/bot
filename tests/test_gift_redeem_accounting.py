@@ -12,6 +12,7 @@ import pytest
 
 import cogs.alliance_api_sync as sync
 import cogs.gift_redemption as gr
+from v2_text import v2_text
 
 
 def _run_handler(monkeypatch, use_return):
@@ -160,18 +161,7 @@ def test_used_count_excludes_persisted_failures():
         mc.execute("INSERT INTO user_giftcodes VALUES (?, 'CODE', ?)", (fid, status))
     mc.commit()
 
-    cog = types.SimpleNamespace(cursor=mc.cursor())
-    sent = []
-
-    async def send_message(*a, **k):
-        sent.append(k.get("embed") or (a[0] if a else None))
-
-    inter = types.SimpleNamespace(response=types.SimpleNamespace(send_message=send_message))
-    asyncio.run(gv.list_gift_codes(cog, inter))
-
-    embed = sent[0]
-    assert "Used by: 2 users" in embed.fields[0].value, \
-        f"failures must not inflate the count: {embed.fields[0].value}"
+    assert gv.gift_code_rows(types.SimpleNamespace(cursor=mc.cursor())) == [("CODE", "2026-07-01", "validated", 2)]
 
 
 def test_rejected_states_go_to_the_api_after_the_loop_and_before_removals(monkeypatch):
@@ -255,7 +245,7 @@ def test_preempt_without_the_api_keeps_the_immediate_removal(monkeypatch):
     assert applied == [[("5", 1, "member")]]
 
 
-# --- error breakdown in the final embed ---
+# --- error breakdown in the final post ---
 
 def _failed(count, first=1):
     return [(f"Player{n}", n) for n in range(first, first + count)]
@@ -281,15 +271,15 @@ def test_breakdown_drops_names_that_do_not_fit():
     assert "**5**" in text and "Player" not in text
 
 
-def test_failed_members_reach_the_final_embed(monkeypatch):
+def test_failed_members_reach_the_final_post(monkeypatch):
     shown = {}
 
-    async def keep_embed(cog, channel, embed, process):
-        async def edit(embed):
-            shown["text"] = embed.description
+    async def keep_post(cog, channel, layout, process):
+        async def edit(*, view, **_):
+            shown["text"] = v2_text(view)
         return types.SimpleNamespace(edit=edit)
 
-    monkeypatch.setattr(gr, "_resume_or_post_progress", keep_embed)
+    monkeypatch.setattr(gr, "_resume_or_post_progress", keep_post)
     _drive(monkeypatch, "STATE_MISMATCH", members=2)
     assert "**2** members are hiding out in the wrong state." in shown["text"]
     assert "(`1`)" in shown["text"] and "(`2`)" in shown["text"]
