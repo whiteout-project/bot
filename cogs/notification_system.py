@@ -15,7 +15,8 @@ import time
 import re
 from .notification_event_types import get_event_types, get_event_icon, get_timezone, utc_offset_zone_name
 from .permission_handler import PermissionManager
-from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout, use_guild_theme
+from .pimp_my_bot import (theme, safe_edit_message, menu_timeout, confirm_timeout, use_guild_theme,
+                          ConfirmView, count_text)
 
 logger = logging.getLogger('notification')
 
@@ -1516,6 +1517,26 @@ class NotificationSystem(commands.Cog):
             logger.error(f"Error deleting notification {notification_id}: {e}")
             print(f"[ERROR] Error deleting notification {notification_id}: {e}")
             return False
+
+    async def delete_notifications(self, guild_id: int, notification_ids: list) -> "int | None":
+        """Deletes the given notifications of one server. Returns how many, or None on a database error."""
+        placeholders = ",".join("?" * len(notification_ids))
+        try:
+            self.cursor.execute(
+                f"SELECT id, channel_id FROM bear_notifications WHERE guild_id = ? AND id IN ({placeholders})",
+                (guild_id, *notification_ids))
+            rows = self.cursor.fetchall()
+            self.cursor.executemany("DELETE FROM bear_notifications WHERE id = ?", [(row[0],) for row in rows])
+            self.conn.commit()
+        except sqlite3.Error as e:
+            self.conn.rollback()
+            logger.error(f"Error deleting notifications {notification_ids}: {e}")
+            return None
+
+        schedule_cog = self.bot.get_cog("NotificationSchedule")
+        if rows and schedule_cog:
+            await schedule_cog.on_notifications_deleted(guild_id, sorted({row[1] for row in rows}))
+        return len(rows)
 
     def get_wizard_notifications_for_channel(self, guild_id: int, channel_id: int) -> dict:
         """Get all wizard-created notifications for a channel, mapped by event type"""
@@ -3188,6 +3209,29 @@ class SettingsView(discord.ui.View):
     async def _back(self, interaction: discord.Interaction):
         await self.cog.show_notification_menu(interaction)
 
+class BulkDeleteConfirmView(ConfirmView):
+    """Asks before deleting the notifications picked in Manage Notifications."""
+
+    def __init__(self, cog, on_confirm, on_cancel):
+        super().__init__("delete confirmation")
+        self.cog = cog
+        self.on_confirm = on_confirm
+        self.on_cancel = on_cancel
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.cog.check_admin(interaction)
+
+    @discord.ui.button(label="Confirm Delete", emoji=f"{theme.trashIcon}", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await self.on_confirm(interaction)
+
+    @discord.ui.button(label="Cancel", emoji=f"{theme.backIcon}", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await self.on_cancel(interaction)
+
+
 class BearTrapView(discord.ui.View):
     def __init__(self, cog):
         super().__init__(timeout=menu_timeout())
@@ -3272,6 +3316,7 @@ class BearTrapView(discord.ui.View):
             notifications = await self.cog.get_notifications(interaction.guild_id)
             original_notifications = notifications.copy()
             search_keywords = []
+            marked_ids = set()  # picked for deletion, kept across pages and searches
             if not notifications:
                 await interaction.response.send_message(
                     f"{theme.deniedIcon} No notifications found in this server.",
@@ -3285,9 +3330,9 @@ class BearTrapView(discord.ui.View):
 
             def get_page_option(page):
                 start = page * page_size
-                end = start + page_size
-                page_notifications = notifications[start:end]
+                return options_for(notifications[start:start + page_size])
 
+            def options_for(page_notifications):
                 options = []
                 for notif in page_notifications:
                     status_emoji = "🟢" if notif[11] else "🔴"
@@ -3369,9 +3414,48 @@ class BearTrapView(discord.ui.View):
                             value=option_value
                         )
                     )
-                if len(options) > 25:
-                    options = options[:25]
                 return options
+
+            def refresh_list():
+                select.options = get_page_option(current_page)
+                select.placeholder = f"Page {current_page + 1}/{total_pages} — Select a notification to view"
+
+                delete_select.options = get_page_option(current_page)
+                for option in delete_select.options:
+                    option.default = int(option.value.split("|")[0]) in marked_ids
+                delete_select.max_values = len(delete_select.options)
+                delete_select.placeholder = f"Page {current_page + 1}/{total_pages} — Pick notifications to delete"
+
+                delete_button.label = f"Delete ({len(marked_ids)})"
+                delete_button.disabled = not marked_ids
+                reset_button.disabled = not search_keywords
+                prev_button.disabled = current_page == 0
+                next_button.disabled = current_page == total_pages - 1
+
+            def list_embed(note=""):
+                filters = " and ".join(f"`{k}`" for k in search_keywords)
+                return discord.Embed(
+                    title=f"{theme.listIcon} Manage Notifications",
+                    description=(
+                        (f"{note}\n\n" if note else "")
+                        + (f"{theme.searchIcon} Showing notifications that contain {filters}\n\n" if filters else "")
+                        + f"{theme.upperDivider}\n"
+                        f"{theme.eyesIcon} **Select a notification to view**\n"
+                        f"└ Open one to edit, preview or turn it off\n\n"
+                        f"{theme.trashIcon} **Pick notifications to delete**\n"
+                        f"└ Pick one or more, then press **Delete**\n\n"
+                        f"{theme.searchIcon} **Search**\n"
+                        f"└ Show only notifications that contain a word\n\n"
+                        f"{theme.retryIcon} **Reset Filter**\n"
+                        f"└ Show all notifications again\n"
+                        f"{theme.lowerDivider}"
+                    ),
+                    color=theme.emColor1,
+                )
+
+            async def show_list(interaction, note=""):
+                refresh_list()
+                await safe_edit_message(interaction, embed=list_embed(note), view=view, content=None)
 
             select = discord.ui.Select(
                 placeholder=f"Page {current_page + 1}/{total_pages} — Select a notification to view",
@@ -3388,17 +3472,7 @@ class BearTrapView(discord.ui.View):
                     new_page = current_page + self.page_change
                     if 0 <= new_page < total_pages:
                         current_page = new_page
-
-                        new_options = get_page_option(current_page)
-                        select.options = new_options
-                        select.placeholder = f"Page {current_page + 1}/{total_pages} — Select a notification to view"
-
-                        prev_button.disabled = current_page == 0
-                        next_button.disabled = current_page == total_pages - 1
-
-                        await interaction.response.edit_message(
-                            view=view
-                        )
+                        await show_list(interaction)
 
             prev_button = PaginationButton(label="Previous", emoji=f"{theme.prevIcon}", page_change=-1)
             prev_button.disabled = current_page == 0
@@ -3458,17 +3532,7 @@ class BearTrapView(discord.ui.View):
                                 1 if len(notifications) % page_size != 0 else 0
                             )
 
-                            select.options = get_page_option(current_page)
-                            select.placeholder = f"Page {current_page + 1}/{total_pages} — Select a notification to view"
-
-                            reset_button.disabled = not search_keywords
-                            prev_button.disabled = current_page == 0
-                            next_button.disabled = current_page == total_pages - 1
-
-                            keywords_display = " and ".join(f"`{k}`" for k in search_keywords)
-                            content_message = f"{theme.searchIcon} Showing notifications that contain the keyword(s): {keywords_display}"
-
-                            await interaction.response.edit_message(content=content_message, view=view)
+                            await show_list(interaction)
 
                     button_self = self
                     await interaction.response.send_modal(SearchModal())
@@ -3487,17 +3551,68 @@ class BearTrapView(discord.ui.View):
                     current_page = 0
                     total_pages = (len(notifications) // page_size) + (1 if len(notifications) % page_size != 0 else 0)
 
-                    select.options = get_page_option(current_page)
-                    select.placeholder = f"Page {current_page + 1}/{total_pages} — Select a notification to view"
-
-                    reset_button.disabled = not search_keywords
-                    prev_button.disabled = current_page == 0
-                    next_button.disabled = current_page == total_pages - 1
-
-                    await interaction.response.edit_message(content="Showing all notifications.", view=view)
+                    await show_list(interaction)
 
             reset_button = ResetButton(label=f"{theme.retryIcon} Reset Filter")
             reset_button.disabled = not search_keywords
+
+            delete_select = discord.ui.Select(min_values=0, options=get_page_option(current_page))
+            delete_button = discord.ui.Button(emoji=f"{theme.trashIcon}", style=discord.ButtonStyle.danger)
+
+            async def mark_callback(interaction: discord.Interaction):
+                marked_ids.difference_update(int(o.value.split("|")[0]) for o in delete_select.options)
+                marked_ids.update(int(value.split("|")[0]) for value in delete_select.values)
+                await show_list(interaction)
+
+            async def confirm_delete_callback(interaction: discord.Interaction):
+                marked = [n for n in original_notifications if n[0] in marked_ids]
+                lines = [f"• {option.label} in <#{n[2]}>" for n, option in zip(marked, options_for(marked[:25]))]
+                if len(marked) > 25:
+                    lines.append(f"... and {len(marked) - 25} more")
+                listed = "\n".join(lines)
+                confirm_view = BulkDeleteConfirmView(self.cog, delete_marked, show_list)
+                await interaction.response.edit_message(
+                    content=None,
+                    embed=discord.Embed(
+                        title=f"{theme.warnIcon} Delete {count_text(len(marked), 'Notification')}?",
+                        description=(f"This can't be undone.\n\n"
+                                     f"{theme.upperDivider}\n{listed}\n{theme.lowerDivider}"),
+                        color=theme.emColor2,
+                    ),
+                    view=confirm_view,
+                )
+                confirm_view.message = await interaction.original_response()
+
+            async def delete_marked(interaction: discord.Interaction):
+                nonlocal notifications, original_notifications, current_page, total_pages
+                await interaction.response.defer()  # refreshing schedule boards can take a while
+                deleted = await self.cog.delete_notifications(interaction.guild_id, list(marked_ids))
+                if deleted is None:
+                    await show_list(interaction, f"{theme.deniedIcon} Nothing was deleted. "
+                                                 f"The error was written to the bot log.")
+                    return
+                note = f"{theme.verifiedIcon} Deleted {count_text(deleted, 'notification')}."
+
+                shown_ids = {n[0] for n in notifications}
+                marked_ids.clear()
+                original_notifications = await self.cog.get_notifications(interaction.guild_id)
+                if not original_notifications:
+                    await safe_edit_message(interaction, content=None, view=None, embed=discord.Embed(
+                        title=f"{theme.listIcon} Manage Notifications",
+                        description=f"{note}\n\nNo notifications left in this server.",
+                        color=theme.emColor1,
+                    ))
+                    return
+                notifications = [n for n in original_notifications if n[0] in shown_ids]
+                if not notifications:
+                    notifications = original_notifications.copy()
+                    search_keywords.clear()
+                total_pages = -(-len(notifications) // page_size)
+                current_page = min(current_page, total_pages - 1)
+                await show_list(interaction, note)
+
+            delete_select.callback = mark_callback
+            delete_button.callback = confirm_delete_callback
 
             async def select_callback(select_interaction):
                 try:
@@ -4128,13 +4243,17 @@ class BearTrapView(discord.ui.View):
 
             view = discord.ui.View(timeout=menu_timeout())
             view.add_item(select)
+            view.add_item(delete_select)
             if total_pages > 1:
                 view.add_item(prev_button)
                 view.add_item(next_button)
             view.add_item(search_button)
             view.add_item(reset_button)
+            view.add_item(delete_button)
+            refresh_list()
 
             await interaction.response.send_message(
+                embed=list_embed(),
                 view=view,
                 ephemeral=True
             )

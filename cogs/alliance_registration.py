@@ -6,18 +6,93 @@ import asyncio
 import logging
 from contextlib import closing
 from datetime import datetime, timezone
-from .pimp_my_bot import theme, menu_timeout
+from .pimp_my_bot import theme, menu_timeout, ConfirmView
 from .alliance import check_alliance_state
 from .gift_state_resolver import get_alliance_kid
 from .bot_level_mapping import parse_furnace_level, parse_state
 from .alliance_member_edit import api_state_refusal, apply_member_edit
 from .alliance_api_sync import look_up_new_member, store_new_member
+from .alliance_member_operations import transfer_members
 
 logger = logging.getLogger('alliance')
 
 
+MOVES_SETTING = 'allow_alliance_moves'
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+# ── Moving yourself to another alliance (/register and ID channels) ────────
+
+def moves_allowed() -> bool:
+    try:
+        with closing(sqlite3.connect("db/settings.sqlite", timeout=30.0)) as conn:
+            row = conn.execute("SELECT setting_value FROM bot_global_settings WHERE setting_key = ?",
+                               (MOVES_SETTING,)).fetchone()
+        return row is not None and row[0] == '1'
+    except sqlite3.Error as e:
+        logger.error(f"Error reading the alliance moves setting: {e}")
+        return False
+
+
+def set_moves_allowed(allowed: bool) -> None:
+    with closing(sqlite3.connect("db/settings.sqlite", timeout=30.0)) as conn:
+        conn.execute("INSERT OR REPLACE INTO bot_global_settings (setting_key, setting_value) VALUES (?, ?)",
+                     (MOVES_SETTING, '1' if allowed else '0'))
+        conn.commit()
+
+
+def _member_row(fid: int):
+    with closing(sqlite3.connect("db/users.sqlite", timeout=30.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute("SELECT fid, nickname, kid, alliance, discord_id FROM users WHERE fid = ?",
+                            (fid,)).fetchone()
+
+
+def _alliance_name(alliance_id) -> "str | None":
+    with closing(sqlite3.connect("db/alliance.sqlite", timeout=30.0)) as conn:
+        row = conn.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,)).fetchone()
+    return row[0] if row else None
+
+
+def _alliance_of(member) -> tuple:
+    """(id, name) of a member's alliance. The name is None without one, or when it was deleted."""
+    alliance_id = int(member['alliance']) if member['alliance'] else None
+    return alliance_id, _alliance_name(alliance_id)
+
+
+def current_alliance_text(fid: int, target_id: int) -> str:
+    """Names the alliance an ID is really in, or '' when that is the target already."""
+    source_id, source_name = _alliance_of(_member_row(fid))
+    if source_id == target_id:
+        return ""
+    if source_name is None:
+        return "It isn't in an alliance."
+    return f"It's in **{source_name}**, not **{_alliance_name(target_id)}**."
+
+
+def _move_refusal(member, user_id: int, target) -> "str | None":
+    if not moves_allowed():
+        return "To move it, ask an alliance admin."
+    if member['discord_id'] is not None and member['discord_id'] != user_id:
+        return "It's linked to a different Discord user, so you can't move it."
+    lock_reason = check_alliance_state(target[0], member['kid'])
+    return f"It can't move to **{target[1]}**. {lock_reason}" if lock_reason else None
+
+
+def move_prompt(bot, fid: int, user_id: int, target_id: int, delete_after=None):
+    """(text, view) for an ID used with another alliance than its own. No view means it can't move."""
+    text = current_alliance_text(fid, target_id)
+    if not text:
+        return "", None
+    member, target = _member_row(fid), (target_id, _alliance_name(target_id))
+    refusal = _move_refusal(member, user_id, target)
+    if refusal:
+        return f"{text} {refusal}", None
+    view = AllianceMoveConfirmView(bot, fid, user_id, _alliance_of(member), target, delete_after)
+    return f"{text}\nMove it to **{target[1]}**?", view
 
 
 class AllianceRegistration(commands.Cog):
@@ -221,20 +296,24 @@ class AllianceRegistration(commands.Cog):
                 if name or furnace_lv:
                     changed = await asyncio.to_thread(apply_member_edit, fid,
                                                       nickname=name, furnace_lv=furnace_lv)
-                note = f"Updated your {' and '.join(changed)}." if changed else "Nothing to change."
-                await interaction.response.send_message(
-                    f"{theme.verifiedIcon} ID `{fid}` is already registered to you here. {note}",
-                    ephemeral=True,
-                )
+                text, view = move_prompt(self.bot, fid, caller_id, alliance)
+                notes = [f"Updated your {' and '.join(changed)}."] if changed else []
+                notes += [text] if text else []
+                note = " ".join(notes) or "Nothing to change."
+                await self._send_with_prompt(
+                    interaction,
+                    f"{theme.verifiedIcon} ID `{fid}` is already registered to you here. {note}", view)
                 return
             view = _MoveServerView(
                 cog=self, fid=fid, caller_id=caller_id,
                 old_server_id=existing_server_id, new_server_id=current_server_id,
+                alliance=alliance,
             )
             old_name = self._server_name_or_id(existing_server_id, interaction)
             new_name = self._server_name_or_id(current_server_id, interaction)
             await interaction.response.send_message(
-                f"{theme.infoIcon} ID `{fid}` is currently registered on **{old_name}**.\n"
+                f"{theme.infoIcon} ID `{fid}` is currently registered on **{old_name}**. "
+                f"{current_alliance_text(fid, alliance)}\n"
                 f"Move the registration here ({new_name})?",
                 view=view, ephemeral=True,
             )
@@ -245,7 +324,7 @@ class AllianceRegistration(commands.Cog):
             if name or furnace_lv:
                 await asyncio.to_thread(apply_member_edit, fid,
                                         nickname=name, furnace_lv=furnace_lv)
-            await self._send_register_success(interaction, fid, caller_id, action="linked")
+            await self._send_register_success(interaction, fid, caller_id, action="linked", alliance=alliance)
             return
 
         # The API lookup and the state probe are slow, so defer first.
@@ -280,7 +359,7 @@ class AllianceRegistration(commands.Cog):
         await self._send_register_success(interaction, fid, caller_id, action="registered")
 
     async def _send_register_success(self, interaction: discord.Interaction,
-                                     fid: int, caller_id: int, action: str):
+                                     fid: int, caller_id: int, action: str, alliance: "int | None" = None):
         all_linked = self._linked_fids_for(caller_id)
         if len(all_linked) > 1:
             lines = "\n".join(
@@ -291,12 +370,22 @@ class AllianceRegistration(commands.Cog):
         else:
             extra = ""
         verb = "Linked" if action == "linked" else "Registered"
+        text, view = move_prompt(self.bot, fid, caller_id, alliance) if alliance is not None else ("", None)
         msg = f"{theme.verifiedIcon} {verb} ID `{fid}` to your Discord account.{extra}"
+        if text:
+            msg += f"\n\n{theme.infoIcon} About ID `{fid}`: {text}"
         # Called from both the deferred (new-user) and non-deferred (attach) paths.
         if interaction.response.is_done():
             await interaction.followup.send(msg, ephemeral=True)
         else:
-            await interaction.response.send_message(msg, ephemeral=True)
+            await self._send_with_prompt(interaction, msg, view)
+
+    async def _send_with_prompt(self, interaction: discord.Interaction, text: str, view=None):
+        if view is None:
+            await interaction.response.send_message(text, ephemeral=True)
+            return
+        await interaction.response.send_message(text, view=view, ephemeral=True)
+        view.message = await interaction.original_response()
 
     def _server_name_or_id(self, server_id, interaction):
         if server_id is None:
@@ -375,13 +464,14 @@ class AllianceRegistration(commands.Cog):
 
 class _MoveServerView(discord.ui.View):
     def __init__(self, cog: AllianceRegistration, fid: int, caller_id: int,
-                 old_server_id, new_server_id):
+                 old_server_id, new_server_id, alliance: int):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
         self.fid = fid
         self.caller_id = caller_id
         self.old_server_id = old_server_id
         self.new_server_id = new_server_id
+        self.alliance = alliance
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.caller_id:
@@ -398,10 +488,13 @@ class _MoveServerView(discord.ui.View):
         self.cog._move_registration_to_server(self.fid, self.new_server_id)
         for child in self.children:
             child.disabled = True
+        text, prompt = move_prompt(self.cog.bot, self.fid, self.caller_id, self.alliance)
         await interaction.response.edit_message(
-            content=f"{theme.verifiedIcon} ID `{self.fid}` is now registered here.",
-            view=self,
+            content=f"{theme.verifiedIcon} ID `{self.fid}` is now registered here. {text}".rstrip(),
+            view=prompt or self,
         )
+        if prompt:
+            prompt.message = await interaction.original_response()
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary,
                        emoji=f"{theme.backIcon}")
@@ -412,6 +505,64 @@ class _MoveServerView(discord.ui.View):
             content=f"{theme.infoIcon} No change made. Registration remains on the original server.",
             view=self,
         )
+
+
+class AllianceMoveConfirmView(ConfirmView):
+    """Asks one player to confirm moving their ID. `delete_after` cleans up the reply in ID channels."""
+
+    def __init__(self, bot, fid: int, user_id: int, source, target, delete_after=None):
+        super().__init__("move confirmation")
+        self.bot = bot
+        self.fid = fid
+        self.user_id = user_id
+        self.source = source
+        self.target = target
+        self.delete_after = delete_after
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                f"{theme.deniedIcon} This prompt is for someone else.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.delete_after and self.message:
+            await self.message.delete(delay=0)
+        else:
+            await super().on_timeout()
+
+    @discord.ui.button(label="Move", style=discord.ButtonStyle.success, emoji=f"{theme.transferIcon}")
+    async def confirm(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        self.stop()
+        await interaction.response.defer()  # posting to both Activity Logs can take a while
+        await self._finish(interaction, await self._move(interaction.user))
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji=f"{theme.backIcon}")
+    async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        self.stop()
+        await interaction.response.defer()
+        await self._finish(interaction, f"{theme.infoIcon} ID `{self.fid}` wasn't moved.")
+
+    async def _move(self, user) -> str:
+        not_moved = f"{theme.deniedIcon} ID `{self.fid}` wasn't moved."
+        member = _member_row(self.fid)
+        if member is None or _alliance_of(member) != self.source or _alliance_name(self.target[0]) is None:
+            return f"{not_moved} Something changed after you were asked. Please try again."
+        refusal = _move_refusal(member, self.user_id, self.target)
+        if refusal:
+            return f"{not_moved} {refusal}"
+        source = (self.source[0], self.source[1] or "No alliance")
+        _, _, moved, _ = await transfer_members(self.bot, user, [dict(member)], source, self.target,
+                                                actor_label="Moved By")
+        if not moved:
+            return f"{not_moved} Please try again."
+        return f"{theme.verifiedIcon} ID `{self.fid}` moved from **{source[1]}** to **{self.target[1]}**."
+
+    async def _finish(self, interaction: discord.Interaction, text: str):
+        await interaction.edit_original_response(content=text, view=None)
+        if self.delete_after and self.message:
+            await self.message.delete(delay=self.delete_after)
 
 
 async def setup(bot):

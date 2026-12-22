@@ -1512,7 +1512,6 @@ class ManageMembersView(MemberListView):
         async def target_callback(target_interaction: discord.Interaction):
             try:
                 target_alliance_id = int(target_select.values[0])
-                fids = list(parent_view.pending_selections)
                 with sqlite3.connect('db/alliance.sqlite') as alliance_db:
                     cur = alliance_db.cursor()
                     cur.execute(
@@ -1520,44 +1519,17 @@ class ManageMembersView(MemberListView):
                         (target_alliance_id,),
                     )
                     target_name = cur.fetchone()[0]
-                lock_ok, locked_kid, fids, skipped = await asyncio.to_thread(
-                    _split_by_state_lock, target_alliance_id, fids)
-                if not lock_ok or not fids:
+                lock_ok, locked_kid, moved, skipped = await transfer_members(
+                    parent_view.cog.bot, target_interaction.user,
+                    [m for m in parent_view.all_members if m['fid'] in parent_view.pending_selections],
+                    (parent_view.alliance_id, parent_view.alliance_name), (target_alliance_id, target_name))
+                if not moved:
                     await target_interaction.response.edit_message(
                         embed=_no_members_moved_embed(lock_ok, target_name, locked_kid, skipped), view=None)
                     return
-                with sqlite3.connect('db/users.sqlite') as users_db:
-                    cur = users_db.cursor()
-                    placeholders = ",".join("?" * len(fids))
-                    cur.execute(
-                        f"UPDATE users SET alliance = ? WHERE fid IN ({placeholders})",
-                        [target_alliance_id, *fids],
-                    )
-                    users_db.commit()
-
-                logger.info(
-                    f"Bulk transfer: {len(fids)} members from "
-                    f"{parent_view.alliance_name} to {target_name}"
-                )
 
                 # Refresh parent view's data — drop transferred members from local cache
-                transferred = set(fids)
-                transferred_rows = [m for m in parent_view.all_members if m['fid'] in transferred]
-                title = f"{theme.allianceIcon} Member Transfer"
-                await _post_alliance_log(
-                    parent_view.cog.bot, parent_view.alliance_id,
-                    _member_action_log_embed(
-                        title, parent_view.alliance_name, target_interaction.user,
-                        transferred_rows, extra_line=f"**Transferred To:** {target_name}\n",
-                    ),
-                )
-                await _post_alliance_log(
-                    parent_view.cog.bot, target_alliance_id,
-                    _member_action_log_embed(
-                        title, target_name, target_interaction.user,
-                        transferred_rows, extra_line=f"**Transferred From:** {parent_view.alliance_name}\n",
-                    ),
-                )
+                transferred = {m['fid'] for m in moved}
                 parent_view.all_members = [
                     m for m in parent_view.all_members if m['fid'] not in transferred
                 ]
@@ -1568,7 +1540,7 @@ class ManageMembersView(MemberListView):
                     embed=discord.Embed(
                         title=f"{theme.verifiedIcon} Transfer Complete",
                         description=(
-                            f"Moved **{len(fids)}** member(s) from "
+                            f"Moved **{len(moved)}** member(s) from "
                             f"**{parent_view.alliance_name}** to **{target_name}**.\n\n"
                             + (f"{_state_skip_line(target_name, locked_kid, skipped)}\n\n" if skipped else "")
                             + "_The Manage Members list behind this dialog has been refreshed._"
@@ -1639,7 +1611,33 @@ async def _post_alliance_log(bot, alliance_id, embed) -> None:
         logger.error(f"Alliance log post failed: {e}")
 
 
-def _member_action_log_embed(title, alliance_name, admin, rows, extra_line=""):
+async def transfer_members(bot, user, members, source, target, actor_label="Administrator"):
+    """Moves member rows between two (id, name) alliances and logs it in both. Honors the target's
+    state lock. Returns (lock_ok, locked_kid, moved rows, skipped names)."""
+    (source_id, source_name), (target_id, target_name) = source, target
+    lock_ok, locked_kid, fids, skipped = await asyncio.to_thread(
+        _split_by_state_lock, target_id, [m['fid'] for m in members])
+    if not lock_ok or not fids:
+        return lock_ok, locked_kid, [], skipped
+    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as users_db:
+        placeholders = ",".join("?" * len(fids))
+        users_db.execute(f"UPDATE users SET alliance = ? WHERE fid IN ({placeholders})", [target_id, *fids])
+        users_db.commit()
+    logger.info(f"Bulk transfer: {len(fids)} members from {source_name} to {target_name}")
+
+    allowed = set(fids)
+    moved = [m for m in members if m['fid'] in allowed]
+    for alliance_id, name, extra_line in (
+        (source_id, source_name, f"**Transferred To:** {target_name}\n"),
+        (target_id, target_name, f"**Transferred From:** {source_name}\n"),
+    ):
+        await _post_alliance_log(bot, alliance_id, _member_action_log_embed(
+            f"{theme.allianceIcon} Member Transfer", name, user, moved,
+            extra_line=extra_line, actor_label=actor_label))
+    return lock_ok, locked_kid, moved, skipped
+
+
+def _member_action_log_embed(title, alliance_name, admin, rows, extra_line="", actor_label="Administrator"):
     """Audit embed for a bulk member action (remove/transfer), listing up to 20 members."""
     listed = "\n".join(f"ID{i+1}: {m['fid']} - {m['nickname']}" for i, m in enumerate(rows[:20]))
     if len(rows) > 20:
@@ -1648,7 +1646,7 @@ def _member_action_log_embed(title, alliance_name, admin, rows, extra_line=""):
         title=title,
         description=(
             f"**Alliance:** {alliance_name}\n"
-            f"**Administrator:** {admin.name} (`{admin.id}`)\n"
+            f"**{actor_label}:** {admin.name} (`{admin.id}`)\n"
             f"**Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"{extra_line}"
             f"**Total Members:** {len(rows)}\n\n"

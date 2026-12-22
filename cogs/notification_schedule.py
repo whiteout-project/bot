@@ -1107,12 +1107,17 @@ class NotificationSchedule(commands.Cog):
 
     async def update_boards_for_notification_channel(self, guild_id: int, notification_channel_id: int):
         """Updates boards that show notifications for a specific channel"""
+        await self.update_boards_for_notification_channels(guild_id, [notification_channel_id])
+
+    async def update_boards_for_notification_channels(self, guild_id: int, channel_ids: list):
+        """Updates every board that shows any of these channels, each board once"""
         try:
             # Update channel-specific boards
-            self.cursor.execute("""
+            placeholders = ",".join("?" * len(channel_ids))
+            self.cursor.execute(f"""
                 SELECT id FROM notification_schedule_boards
-                WHERE guild_id = ? AND board_type = 'channel' AND target_channel_id = ?
-            """, (guild_id, notification_channel_id))
+                WHERE guild_id = ? AND board_type = 'channel' AND target_channel_id IN ({placeholders})
+            """, (guild_id, *channel_ids))
             channel_boards = self.cursor.fetchall()
 
             for (board_id,) in channel_boards:
@@ -1129,8 +1134,8 @@ class NotificationSchedule(commands.Cog):
                 await self.update_schedule_board(board_id)
 
         except Exception as e:
-            self.logger.error(f"[ERROR] Failed to update boards for channel {notification_channel_id}: {e}")
-            print(f"[ERROR] Failed to update boards for channel {notification_channel_id}: {e}")
+            self.logger.error(f"[ERROR] Failed to update boards for channels {channel_ids}: {e}")
+            print(f"[ERROR] Failed to update boards for channels {channel_ids}: {e}")
 
     async def on_notification_sent(self, guild_id: int, channel_id: int):
         """Called when a notification is sent"""
@@ -1151,6 +1156,11 @@ class NotificationSchedule(commands.Cog):
         """Called when a notification is deleted"""
         self.logger.info(f"[SCHEDULE] Notification deleted event - Guild: {guild_id}, Channel: {channel_id}")
         await self.update_boards_for_notification_channel(guild_id, channel_id)
+
+    async def on_notifications_deleted(self, guild_id: int, channel_ids: list):
+        """Called when several notifications are deleted at once"""
+        self.logger.info(f"[SCHEDULE] Notifications deleted event - Guild: {guild_id}, Channels: {channel_ids}")
+        await self.update_boards_for_notification_channels(guild_id, channel_ids)
 
     async def on_notification_toggled(self, guild_id: int, channel_id: int):
         """Called when a notification is enabled/disabled"""

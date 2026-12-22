@@ -18,6 +18,7 @@ from . import alliance_api_sync
 from .alliance_api_sync import LookupBatch, look_up_new_member, store_new_member
 from .alliance_member_edit import api_state_refusal, parse_edit_line
 from .alliance import check_alliance_state
+from .alliance_registration import move_prompt, moves_allowed
 from .gift_state_resolver import is_multistate
 
 logger = logging.getLogger('alliance')
@@ -531,6 +532,14 @@ class AllianceIDChannel(commands.Cog):
         self._seen.add(message.id)
         await self._process_fid(message, fid, alliance_id, given_state, given_name, given_level, batch)
 
+    async def _offer_move(self, message, fid, alliance_id, delete_after):
+        text, view = move_prompt(self.bot, fid, message.author.id, alliance_id, delete_after)
+        text = f"ID `{fid}` is already registered. {text}"
+        if view is None:
+            await message.reply(text, delete_after=delete_after)
+        else:
+            view.message = await message.reply(text, view=view)
+
     async def _process_fid(self, message, fid, alliance_id, given_state, given_name, given_level, batch):
         settings = self.get_guild_settings(message.guild.id)
         delete_after = settings['delete_after']
@@ -555,6 +564,9 @@ class AllianceIDChannel(commands.Cog):
 
                     if alliance_name:
                         await message.add_reaction(theme.warnIcon)
+                        if moves_allowed():
+                            await self._offer_move(message, fid, alliance_id, delete_after)
+                            return
                         await message.reply(
                             f"This ID ({fid}) is already registered in another alliance: `{alliance_name[0]}`",
                             delete_after=delete_after

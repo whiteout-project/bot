@@ -1134,6 +1134,10 @@ class SelfRegistrationView(discord.ui.View):
         register_cog = self.cog.bot.get_cog("AllianceRegistration")
         return bool(register_cog and register_cog.is_registration_enabled())
 
+    def _moves_allowed(self) -> bool:
+        from .alliance_registration import moves_allowed
+        return moves_allowed()
+
     def build_embed(self, interaction: discord.Interaction) -> discord.Embed:
         register_enabled = self._is_register_enabled()
         settings = self._get_settings(interaction.guild_id)
@@ -1151,6 +1155,11 @@ class SelfRegistrationView(discord.ui.View):
             if register_enabled
             else f"{theme.deniedIcon} **Self-Registration:** `disabled`"
         )
+        moves_status = (
+            f"{theme.verifiedIcon} **Alliance Moves:** `enabled`"
+            if self._moves_allowed()
+            else f"{theme.deniedIcon} **Alliance Moves:** `disabled`"
+        )
         scan_status = (
             f"{theme.verifiedIcon} **Startup Scan:** `enabled`"
             if scan_enabled
@@ -1166,11 +1175,13 @@ class SelfRegistrationView(discord.ui.View):
             title=f"{theme.userIcon} Self-Registration",
             description=(
                 f"Configure how players join their alliance through the bot.\n\n"
-                f"**Slash Command**\n"
+                f"**Joining and Moving**\n"
                 f"{theme.upperDivider}\n"
                 f"{register_status}\n"
                 f"└ Players run `/register <id> <alliance>` to add themselves\n"
-                f"└ Doesn't require the bot to read messages in any channel\n"
+                f"└ Doesn't require the bot to read messages in any channel\n\n"
+                f"{moves_status}\n"
+                f"└ Players can move themselves with `/register` or an ID channel\n"
                 f"{theme.lowerDivider}\n\n"
                 f"**ID Channel Behavior** _(applies to all configured ID channels)_\n"
                 f"{theme.upperDivider}\n"
@@ -1209,21 +1220,23 @@ class SelfRegistrationView(discord.ui.View):
 
         self._add_toggle("Self-Registration", theme.userIcon, register_enabled,
                          self._toggle_register, row=0)
+        self._add_toggle("Alliance Moves", theme.transferIcon, self._moves_allowed(),
+                         self._toggle_moves, row=0)
         self._add_toggle("Startup Scan", theme.refreshIcon, scan_enabled,
-                         self._toggle_scan, row=0)
+                         self._toggle_scan, row=1)
         self._add_toggle("Reply to Invalid", theme.deniedIcon, respond_invalid,
-                         self._toggle_respond, row=0)
+                         self._toggle_respond, row=1)
 
         scan_limit_btn = discord.ui.Button(
             label="Edit Scan Limit", emoji=theme.listIcon,
-            style=discord.ButtonStyle.secondary, row=1,
+            style=discord.ButtonStyle.secondary, row=2,
         )
         scan_limit_btn.callback = self._edit_scan_limit
         self.add_item(scan_limit_btn)
 
         delete_btn = discord.ui.Button(
             label="Edit Auto-Delete", emoji=theme.editListIcon,
-            style=discord.ButtonStyle.secondary, row=1,
+            style=discord.ButtonStyle.secondary, row=2,
         )
         delete_btn.callback = self._edit_delete_after
         self.add_item(delete_btn)
@@ -1250,6 +1263,11 @@ class SelfRegistrationView(discord.ui.View):
             )
             return
         register_cog.set_registration_enabled(not register_cog.is_registration_enabled())
+        await self.show(interaction)
+
+    async def _toggle_moves(self, interaction: discord.Interaction):
+        from .alliance_registration import set_moves_allowed
+        set_moves_allowed(not self._moves_allowed())
         await self.show(interaction)
 
     async def _toggle_scan(self, interaction: discord.Interaction):
