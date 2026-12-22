@@ -14,9 +14,11 @@ LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
-    """Asyncio on Windows and the screenshot preview need loopback; everything else is blocked."""
+    """Asyncio on Windows and the screenshot preview need loopback; everything else is blocked.
+
+    The bot checks the gift code APIs by itself, so names don't resolve, as on a computer without internet."""
     attempts = []
-    real_connect = socket.socket.connect
+    real_connect, real_lookup = socket.socket.connect, socket.getaddrinfo
 
     def guarded_connect(sock, address):
         if isinstance(address, tuple) and address[0] in LOOPBACK:
@@ -24,7 +26,16 @@ def no_network(monkeypatch):
         attempts.append(address)
         raise OSError(f"network blocked in the SimCord suite: {address}")
 
+    def guarded_lookup(host, *args, **kwargs):
+        if host is None or host in LOOPBACK:
+            return real_lookup(host, *args, **kwargs)
+        raise socket.gaierror(f"no internet in the SimCord suite: {host}")
+
     monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket, "getaddrinfo", guarded_lookup)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):  # a local proxy would let requests through
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
     yield
     assert not attempts, f"code tried to reach the network: {attempts}"
 

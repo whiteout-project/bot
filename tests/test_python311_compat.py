@@ -16,9 +16,8 @@ The two forbidden-on-3.11 patterns:
      Lifted in 3.12. Workaround: switch the inner quote, or bind to a
      variable.
 
-This test runs on whatever Python interpreter pytest uses, but the
-detection is interpreter-version-independent — we parse the AST and
-inspect the source span of each FormattedValue manually.
+On Python 3.11 parsing the files is enough. On newer versions we parse the
+AST and inspect the source span of each FormattedValue manually.
 """
 from __future__ import annotations
 
@@ -80,6 +79,9 @@ def _scan_fstrings(path: Path):
     except SyntaxError as e:
         yield (e.lineno or 1, "syntax_error", f"{e.msg}")
         return
+
+    if sys.version_info < (3, 12):
+        return  # parsing already refuses these f-strings, and positions inside them are only exact from 3.12
 
     lines = [line.encode() for line in src.split("\n")]
 

@@ -302,6 +302,13 @@ def _forget_cogs() -> None:
         del sys.modules[name]
 
 
+def never_look_up_releases(bot: commands.Bot) -> None:
+    async def up_to_date():
+        return "v3.0.0", "v3.0.0", [], False
+
+    bot.get_cog("BotOperations").check_for_updates = up_to_date
+
+
 @asynccontextmanager
 async def running(scenario: str = "populated", *, bot_admin: bool = True):
     """A fresh bot with every production cog, in the current folder's db/."""
@@ -314,6 +321,7 @@ async def running(scenario: str = "populated", *, bot_admin: bool = True):
             keep_private_messages_private(env)
             for cog in production_cogs():
                 await bot.load_extension(f"cogs.{cog}")
+            never_look_up_releases(bot)
             await bot.tree.sync()
             guild = env.create_guild("WOS Test")
             sim = Sim(env, bot, guild, guild.create_text_channel("general"))
