@@ -631,7 +631,7 @@ class ThemeManager:
             if cursor.fetchone()[0] == 0:
                 # Insert default theme with proper emojis
                 cursor.execute("""
-                    INSERT INTO pimpsettings (
+                    INSERT OR IGNORE INTO pimpsettings (
                         themeName, themeCreator, is_active,
                         allianceOldIcon, avatarOldIcon, stoveOldIcon, stateOldIcon,
                         allianceIcon, avatarIcon, stoveIcon, stateIcon,

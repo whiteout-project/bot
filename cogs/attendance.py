@@ -13,7 +13,7 @@ import uuid
 from .permission_handler import PermissionManager
 from . import ui_v2
 from .pimp_my_bot import theme, menu_timeout, confirm_timeout, count_text
-from .bot_level_mapping import LEVEL_MAPPING as FC_LEVEL_MAPPING
+from .bot_level_mapping import format_furnace_level
 
 logger = logging.getLogger('bot')
 
@@ -70,7 +70,6 @@ def event_type_display(event_type: str) -> tuple:
 # Event types that support legion selection (Legion 1, Legion 2)
 LEGION_EVENT_TYPES = ["Foundry", "Canyon Clash"]
 
-LEVEL_NAME = "FC"
 
 REPORT_TYPES = {
     "text": ("Text", "A list, page by page"),
@@ -228,6 +227,11 @@ def legion_options(current: str | None) -> list[discord.SelectOption]:
 def event_text(event_type: str, legion: str | None = None) -> str:
     label, icon = event_type_display(event_type)
     return f"{icon} {label}" + (f" · {legion}" if legion else "")
+
+
+def id_text(fid) -> str:
+    """The player ID after a name. Unmatched screenshot rows have a made-up negative one, which stays hidden."""
+    return "" if str(fid).startswith("-") else f" `{fid}`"
 
 
 def date_text(value) -> str:
@@ -521,7 +525,7 @@ class PlayerSelectView(ui_v2.MenuLayout):
         picked = len(self.pending_selections)
         options = [discord.SelectOption(
             label=nickname[:100], value=str(fid), emoji=self.cog._get_status_emoji(self._status(fid)),
-            description=f"ID {fid} · {LEVEL_NAME} {FC_LEVEL_MAPPING.get(level, str(level))}",
+            description=f"ID {fid} · {format_furnace_level(level)}",
             default=fid in self.pending_selections) for fid, nickname, level, _, _ in players]
         lines = [f"**{self.session_name}** · {event_text(self.event_type, self.event_subtype)}",
                  f"{theme.verifiedIcon} {present} present · {theme.deniedIcon} {absent} absent · "

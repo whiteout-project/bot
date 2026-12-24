@@ -251,7 +251,7 @@ class ManageMembersView(ui_v2.MenuLayout):
                 extra.append(f"{theme.muteIcon} {minister_reminders.MEMBER_OFF}")
             if notes.get(fid):
                 extra.append(f"{theme.warnIcon} {count_text(notes[fid], 'active discipline note')}")
-            rows.append("\n".join([_ltr_line(f"**{number}. {_isolate_rtl(m['nickname'] or '(no name)')}**"),
+            rows.append("\n".join([_ltr_line(f"**{number}\\. {_isolate_rtl(m['nickname'] or '(no name)')}**"),
                                    f"-# {' · '.join(about)}", *([f"-# {' · '.join(extra)}"] if extra else [])]))
         return rows
 
@@ -789,7 +789,7 @@ class PowerRankingsView(ui_v2.MenuLayout):
         return await super().interaction_check(interaction) and await may_manage(interaction, self.alliance_id)
 
     def _row(self, number: int, member: dict) -> str:
-        line = f"**{number}. {_isolate_rtl(member['nickname'] or '(no name)')}** · "
+        line = f"**{number}\\. {_isolate_rtl(member['nickname'] or '(no name)')}** · "
         if member["power"] is None:
             return _ltr_line(line + "No power yet")
         change = self.changes.get(member["fid"])

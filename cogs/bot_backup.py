@@ -217,7 +217,11 @@ class BackupOperations(commands.Cog):
 
     async def show_backup_menu(self, interaction: discord.Interaction, notice: str = ""):
         if await _global_admin_check(interaction):
-            await BackupView(self, notice).display(interaction)
+            await BackupView(self, notice, interaction.user.id).display(interaction)
+
+    def has_password(self, user_id) -> bool:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return conn.execute("SELECT 1 FROM backup_passwords WHERE discord_id = ?", (str(user_id),)).fetchone() is not None
 
     def get_backup_files(self):
         """Get list of all local backup files"""
@@ -412,12 +416,13 @@ class BackupScreen(ui_v2.MenuLayout):
 class BackupView(BackupScreen):
     """Maintenance -> Backup System."""
 
-    def __init__(self, cog, notice: str = ""):
+    def __init__(self, cog, notice: str = "", user_id: int | None = None):
         super().__init__(cog)
         space, settings = cog.get_disk_space_info(), cog.get_settings()
+        has_password = cog.has_password(user_id)
         files = cog.get_backup_files()
         free = f"{space['free_mb']:,.0f} MB free on the bot's disk" if space else "Free disk space unknown"
-        lines = [notice] * bool(notice) + [f"{theme.chartIcon} A backup is about {cog.estimate_backup_size():.1f} MB. {free}."]
+        lines = [notice] * bool(notice) + [f"{theme.chartIcon} A backup is at most {cog.estimate_backup_size():.1f} MB. {free}."]
         if space and space['free_mb'] < 100:
             lines.append(f"{theme.warnIcon} **The disk is almost full.** Clean up old backups.")
         primary = discord.ButtonStyle.primary
@@ -429,8 +434,9 @@ class BackupView(BackupScreen):
                               ui_v2.button("Save", self._save, style=discord.ButtonStyle.success)),
             ui_v2.setting_row(theme.messageIcon, "Send Me a Backup", "By direct message, up to 24 MB",
                               ui_v2.button("Send", self._send, style=discord.ButtonStyle.success)),
-            ui_v2.setting_row(theme.lockIcon, "Password", "Locks the backups you make from now on",
-                              ui_v2.button("Set", self._password, style=primary)),
+            ui_v2.setting_row(theme.lockIcon, "Password",
+                              "Locks the backups you make" if has_password else "None. New backups open without one",
+                              ui_v2.button("Change" if has_password else "Set", self._password, style=primary)),
             ui_v2.separator(),
             ui_v2.open_row(theme.alarmClockIcon, "Auto Backup", f"Every {count_text(settings['auto_interval_hours'], 'hour')}"
                            if settings['auto_enabled'] else "Off", self._settings),

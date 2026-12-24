@@ -411,7 +411,7 @@ def test_applications_post_to_the_minister_log_channel(cog, monkeypatch):
     run(cog.withdraw(fake_interaction(), DAY, 1))
     assert [lines[0] for lines in sent] == [f"## Application sent for {DAY}", f"## Application changed for {DAY}",
                                             f"## Application withdrawn from {DAY}"]
-    assert sent[0][2:5] == ["Online 13:00 to 20:00 UTC", "Research speedups: 1,500", "Gems: 200"]
-    assert sent[1][2:5] == ["Online 14:00 to 22:00 UTC (was 13:00 to 20:00 UTC)", "Research speedups: 2,000 (was 1,500)",
+    assert sent[0][2:5] == ["Online 13:00 to 20:00 UTC", "Research speedups: 1,500 days", "Gems: 200"]
+    assert sent[1][2:5] == ["Online 14:00 to 22:00 UTC (was 13:00 to 20:00 UTC)", "Research speedups: 2,000 days (was 1,500 days)",
                             "Gems: 200"]
     assert sent[2][-1] == "-# Withdrawn by Admin"

@@ -21,10 +21,10 @@ from .minister_post import SIGNUP_MODES, WarnOnce, claim_id, is_private, show_pr
 from .minister_signup import (
     CYCLE_LOCK,
     DAYS,
+    answer_text,
     configured_guilds,
     book_slot,
     booked_time,
-    field_text,
     get_application,
     get_fields,
     get_player,
@@ -635,7 +635,7 @@ def _preview_line(found: dict) -> str:
         parts.append(f"{found['time']} UTC")
     if found["from"] is not None and found["until"] is not None:
         parts.append(window_text(found["from"], found["until"]))
-    parts += [f"{escape_markdown(label)} {field_text(label, value)}" for label, value in found["values"].items()]
+    parts += [f"{escape_markdown(label)} {answer_text(label, value)}" for label, value in found["values"].items()]
     return " · ".join(parts)
 
 

@@ -14,6 +14,7 @@ from .minister_points import (
 )
 from .minister_reminders import LEADS_TABLE, LINE_OFF, SENT_TABLE
 from .notification_event_types import calculate_next_occurrence
+from .pimp_my_bot import plural
 
 logger = logging.getLogger('bot')
 
@@ -666,6 +667,12 @@ def parse_field(label: str, text: str) -> float | None:
 
 def field_text(label: str, value: float) -> str:
     return troops_text(value) if label == TROOPS_LABEL else amount_text(value)
+
+
+def answer_text(label: str, value: float) -> str:
+    """An answer with its unit, for reading. field_text fills it into a form."""
+    unit = f" {plural(value, 'day')}" if preset_hint(label) == "days" else ""
+    return field_text(label, value) + unit
 
 
 def with_points(values: dict[str, float]) -> dict[str, float]:

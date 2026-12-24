@@ -2543,14 +2543,12 @@ def render_bear_info_message() -> str:
         f"{theme.importIcon} **Upload your Bear Hunt results here**",
         "",
         f"{theme.listIcon} **What to upload**",
-        f"{theme.upperDivider}",
         "• The **Bear Hunt result mail**, the one headed **\"Battle Overview\"** "
         "with **Rallies** and **Total Alliance Damage**, followed by the "
         "**Damage Ranking** list.",
         "• The **Damage Ranking** reward pages, to add everyone below the mail's "
         "top ranks. Open **Bear Trap → Rewards → Damage Ranking**, or "
         "**Events → Bear Hunt → Damage Rewards → Damage Ranking**.",
-        f"{theme.lowerDivider}",
         "",
         f"{theme.infoIcon} **Tips**",
         "• Post the **rewards mail plus a few ranking pages** together to capture every participant.",
@@ -3698,8 +3696,8 @@ class RetryOcrLanguagePicker(discord.ui.View):
         new_primary = interaction.data['values'][0]
         await interaction.response.edit_message(
             content=(
-                f"{theme.hourglassIcon} Re-running OCR with `{new_primary}`… "
-                f"this can take a few seconds per screenshot."
+                f"{theme.hourglassIcon} Reading the screenshots again with the "
+                f"{_ocr_lang_short(new_primary)} engine. This takes a few seconds per screenshot."
             ),
             view=None,
         )
@@ -3738,9 +3736,8 @@ class RetryOcrPreviewView(discord.ui.View):
         summary = " · ".join(parts) or "no rows changed"
         await interaction.response.edit_message(
             content=(
-                f"{theme.verifiedIcon} Applied Re-OCR with "
-                f"`{self.new_primary_lang}`: {summary}. Existing confirmed "
-                f"rows left untouched."
+                f"{theme.verifiedIcon} Results of the {_ocr_lang_short(self.new_primary_lang)} engine "
+                f"applied: {summary}."
             ),
             view=None,
         )
@@ -3752,8 +3749,8 @@ class RetryOcrPreviewView(discord.ui.View):
             return
         await interaction.response.edit_message(
             content=(
-                f"{theme.infoIcon} Re-OCR with `{self.new_primary_lang}` "
-                f"discarded. The review below is unchanged."
+                f"{theme.infoIcon} Results of the {_ocr_lang_short(self.new_primary_lang)} engine "
+                f"discarded. The review is unchanged."
             ),
             view=None,
         )
@@ -4210,13 +4207,9 @@ class BearHuntReviewView(ui_v2.MenuLayout):
         picker = RetryOcrLanguagePicker(self, current_primary)
         await interaction.response.send_message(
             content=(
-                f"Pick an OCR engine to retry with. New rows the chosen "
-                f"engine finds are **added or used to upgrade weak matches** "
-                f"in the review below. Your existing confirmed rows stay "
-                f"intact.\n"
-                f"Your alliance's permanent OCR setting is not changed; "
-                f"adjust it under **Bear Channel Setup > Character Recognition** "
-                f"if a different engine works better."
+                "Pick an engine to read the screenshots with again. It can add missing players and "
+                "improve weak matches. Confirmed rows stay as they are.\n"
+                "-# To always use another engine, go to **Bear Channel Setup > Character Recognition**."
             ),
             view=picker,
             ephemeral=True,
@@ -4305,9 +4298,8 @@ class BearHuntReviewView(ui_v2.MenuLayout):
                 or proposal['hunt_meta_updates']):
             await interaction.edit_original_response(
                 content=(
-                    f"{theme.warnIcon} Re-OCR with `{new_primary_lang}` "
-                    f"didn't add or improve any rows. Try a different engine "
-                    f"or edit unmatched rows manually."
+                    f"{theme.warnIcon} The {_ocr_lang_short(new_primary_lang)} engine found nothing "
+                    f"new. Try another engine or edit the unmatched rows yourself."
                 ),
                 view=None,
             )
@@ -4378,7 +4370,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
         n_up = len(proposal['rows_to_upgrade'])
         meta = proposal['hunt_meta_updates']
         lines = [
-            f"{theme.infoIcon} **Re-OCR with `{new_primary_lang}` — preview**",
+            f"{theme.infoIcon} **Found by the {_ocr_lang_short(new_primary_lang)} engine**",
             "",
         ]
         if n_add:
@@ -5292,6 +5284,13 @@ class BearDamageEditView(ui_v2.MenuLayout):
                            if matched else f"{theme.warnIcon} No new matches found. You can edit players one by one.")
 
     async def _on_delete(self, interaction: discord.Interaction):
+        await ui_v2.ConfirmPage(
+            "Delete this hunt?",
+            f"**{self.date} · Trap {self.hunting_trap}** and its {count_text(len(self.players), 'player')} "
+            "will be deleted.\nThis can't be undone.",
+            "Delete Hunt", self._delete_hunt, self.refresh, user_id=self.original_user_id).display(interaction)
+
+    async def _delete_hunt(self, interaction: discord.Interaction):
         try:
             # FK cascade is off (pragma never set), so clear child rows explicitly.
             self.cog.bear_cursor.execute(

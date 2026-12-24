@@ -284,7 +284,7 @@ class Alliance(commands.Cog):
 
         await ui_v2.ConfirmPage(
             f"Delete {name}?",
-            f"This deletes the alliance, its {count_text(members, 'member')}, its channels, its gift code settings "
+            f"This deletes the alliance, its {count_text(members, 'member')}, its channel settings, its gift code settings "
             "and its admin assignments.\nIt can't be undone.",
             "Delete", confirm, back, user_id=interaction.user.id).display(interaction)
 
@@ -369,6 +369,9 @@ class EditNameModal(discord.ui.Modal, title="Rename Alliance"):
             await ui_v2.tell(interaction, f"{theme.deniedIcon} An alliance named **{name}** already exists.")
             return
         await self.cog.show_alliance(interaction, self.alliance_id, f"{theme.verifiedIcon} Alliance renamed.")
+        id_channel_cog = interaction.client.get_cog("AllianceIDChannel")
+        if id_channel_cog:
+            await id_channel_cog.refresh_alliance_info_message(interaction.guild_id, self.alliance_id)
 
 
 class EditStateModal(discord.ui.Modal, title="Home State"):

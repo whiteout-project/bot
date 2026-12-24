@@ -34,7 +34,7 @@ class ThemePreviewView(ui_v2.MenuLayout):
 
     def _menu(self):
         icon = self.editor.icon
-        entries = [("castleBattleIcon", "Alliances", "Members, channels and settings"),
+        entries = [("allianceIcon", "Alliances", "Members, channels and settings"),
                    ("giftIcon", "Gift Codes", "Redeem and manage gift codes"),
                    ("bellIcon", "Notifications", "Reminders for events"),
                    ("ministerIcon", "Minister Scheduling", "Appointments of every day"),

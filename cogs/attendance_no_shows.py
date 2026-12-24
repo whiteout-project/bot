@@ -9,6 +9,7 @@ import discord
 
 from . import ui_v2
 from .alliance_discipline import DisciplineLogView, active_counts
+from .attendance import id_text
 from .attendance_ocr_parsers import MANUAL_EVENT_KEYS
 from .bear_track import _isolate_rtl, _ltr_line
 from .pimp_my_bot import theme, menu_timeout, count_text
@@ -36,7 +37,7 @@ def _format_rank_line(rank, r):
     name = _isolate_rtl(r.get("display_name") or r["name"])
     marker = " · former" if r.get("left_alliance") else ""
     return _ltr_line(
-        f"**{rank}.** {name}{marker} `{r['fid']}` · **{count_text(r['no_shows'], 'no-show')}** "
+        f"**{rank}.** {name}{marker}{id_text(r['fid'])} · **{count_text(r['no_shows'], 'no-show')}** "
         f"({int(r['rate'] * 100)}%) · {r['attended']} attended · {r['excused']} excused"
     )
 

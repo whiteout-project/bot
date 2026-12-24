@@ -357,6 +357,7 @@ async def test_backup_password(sim):
     menu = await sim.walk("Maintenance", "Backup System")
     menu = await _ok(sim.submit_modal(await sim.click(menu, "Password"), {"Password": "frost"}))
     assert _read("backup", "SELECT backup_password FROM backup_passwords") == [("frost",)]
+    assert setting_button(menu, "Password").label == "Change"
     menu = await _ok(sim.click(menu, "Save a Backup"))
     assert _manual_backups("_encrypted.zip") == 1
     await _ok(sim.submit_modal(await sim.click(menu, "Password"), {"Password": ""}))

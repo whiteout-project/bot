@@ -1145,6 +1145,7 @@ if __name__ == "__main__":
             if event_name == "on_interaction":
                 error = sys.exc_info()[1]
                 if isinstance(error, discord.NotFound) and error.code == 10062:
+                    logging.getLogger("bot").warning("A click or command reached the bot too late for Discord to accept an answer.")
                     return
             
             await super().on_error(event_name, *args, **kwargs)

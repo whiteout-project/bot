@@ -254,7 +254,7 @@ def _failed(count, first=1):
 def test_breakdown_names_the_members_of_a_short_group():
     text = gr.error_breakdown({"STATE_MISMATCH": [("Snow_Fox_", 111)], "TOO_SMALL_SPEND_MORE": _failed(2)}, 4000)
     lines = text.splitlines()
-    assert lines[3].endswith("**1** members are hiding out in the wrong state.")
+    assert lines[3].endswith("**1** member is hiding out in the wrong state.")
     assert "Snow\\_Fox\\_" in lines[4] and "(`111`)" in lines[4]
     assert "Player1" in lines[1] and "Player2" in lines[2]
 

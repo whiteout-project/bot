@@ -239,7 +239,10 @@ async def test_rematch_reports_and_delete_returns_to_the_list(hunts):
     sim = hunts
     hunt = await _ok(sim.click(await _open_hunt(sim), "Re-match Names"))
     assert "No new matches found" in text(hunt)
-    listed = await _ok(sim.click(hunt, "Delete Hunt"))
+    confirm = await _ok(sim.click(hunt, "Delete Hunt"))
+    assert "can't be undone" in text(confirm)
+    hunt = await _ok(sim.click(confirm, "Back"))
+    listed = await _ok(sim.click(await _ok(sim.click(hunt, "Delete Hunt")), "Delete Hunt"))
     assert title(listed).endswith("Hunts · Test Alliance")
     assert f"{_day(1)} · Trap 1" not in [o.label for o in _options(listed, "Pick a hunt…")]
 

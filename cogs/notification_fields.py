@@ -232,11 +232,15 @@ def repeat_picker(repeat_minutes: int, weekdays, on_pick) -> discord.ui.ActionRo
         {"days": "On certain weekdays…", "other": "Another interval…"}), picked)
 
 
+_member_names: dict[int, str] = {}  # picked members, because the bot can't look them up by ID
+
+
 def mention_picker(mention: str, guild: discord.Guild, on_pick) -> discord.ui.ActionRow:
     """Who gets pinged. Calls `on_pick(interaction, mention)`."""
     kind, _, target = mention.partition("_")
     who = (guild.get_role if kind == "role" else guild.get_member)(int(target)) if target else None
-    name = f"@{who.name if kind == 'role' else who.display_name}" if who else f"A {kind} ({target})"
+    name = f"@{who.name if kind == 'role' else who.display_name}" if who else (
+        f"@{_member_names[int(target)]}" if target and int(target) in _member_names else f"A {kind}")
 
     async def picked(interaction: discord.Interaction):
         value = interaction.data["values"][0]
@@ -245,6 +249,8 @@ def mention_picker(mention: str, guild: discord.Guild, on_pick) -> discord.ui.Ac
             return
 
         async def save(interaction, chosen):
+            if not isinstance(chosen[0], discord.Role):
+                _member_names[chosen[0].id] = chosen[0].display_name
             await on_pick(interaction, f"{'role' if isinstance(chosen[0], discord.Role) else 'member'}_{chosen[0].id}")
         await interaction.response.send_modal(FieldForm("Mention", save, who=discord.ui.Label(
             text="Role or member", component=discord.ui.MentionableSelect(placeholder="Pick a role or a member"))))

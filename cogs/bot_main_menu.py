@@ -158,9 +158,10 @@ def menu_facts(user_id: int, guild_id: int | None) -> dict[str, str]:
         return count_text(codes, "active code") if codes else ""
 
     def attendance_fact():
+        from .attendance import event_type_display
         last = _query("attendance", "SELECT event_type, event_date FROM attendance_records WHERE event_date IS NOT NULL "
                       f"AND alliance_id IN ({marks}) ORDER BY event_date DESC LIMIT 1", alliances)
-        return f"Last event: {last[0][0]}, {str(last[0][1])[:10]}" if last else ""
+        return f"Last event: {event_type_display(last[0][0])[0]}, {str(last[0][1])[:10]}" if last else ""
 
     def bear_fact():
         last = _query("bear_data", f"SELECT total_damage, date FROM bear_hunts WHERE alliance_id IN ({marks}) "

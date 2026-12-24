@@ -326,7 +326,7 @@ class MemberEditModal(discord.ui.Modal):
         # The refreshed list shows what changed; only speak up when it can't.
         note = "" if changed else f"{theme.infoIcon} Nothing changed for `{self.fid}`."
         if "state" in changed and enqueue_catchups(self.parent_view.cog.bot, [self.fid]):
-            note = f"{theme.giftIcon} Redeeming the codes `{self.fid}` missed while their state was wrong."
+            note = f"{theme.giftIcon} New state saved. Now redeeming the gift codes this member missed."
         await self.parent_view.refresh(interaction, note)
 
 

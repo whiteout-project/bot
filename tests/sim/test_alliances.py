@@ -127,9 +127,15 @@ async def test_auto_remove_transfers_is_a_switch(sim):
 
 
 async def test_rename(sim):
-    page = await alliance_page(sim)
+    page = await _ok(sim.click(await alliance_page(sim), "Channel Setup"))
+    page = await _ok(_pick_channel(sim, page, 0, sim.channel))
+    page = await _ok(sim.click(page, "Info Message"))
+    (message_id,), = _stored("SELECT info_message_id FROM id_channels", db="id_channel")
+    page = await _ok(sim.click(page, "Back"))
     page = await _ok(sim.submit_modal(await sim.click(page, "Rename"), {"Alliance Name": "Renamed"}))
     assert title(page).endswith("Renamed")
+    posted = await sim.bot.get_channel(sim.channel.id).fetch_message(message_id)
+    assert "Renamed" in posted.content
 
 
 async def test_switching_goes_straight_to_another_alliance(sim):
@@ -437,10 +443,10 @@ async def test_power_rankings(big_sim):
     _change("UPDATE users SET power = fid * 100000, power_updated_at = '2026-12-01T10:00:00+00:00', "
             "combat_power = 123456789 WHERE alliance = '100'")
     page = await _ok(sim.click(await alliance_page(sim, name="Alliance 00 With A Long Name"), "Power Rankings"))
-    assert "**1. Player0099LongName** · 2,009,900,000" in text(page) and "Page 1/5" in labels(page)
-    assert "**20. " in text(page)
+    assert "**1\\. Player0099LongName** · 2,009,900,000" in text(page) and "Page 1/5" in labels(page)
+    assert "**20\\. " in text(page)
     page = await _ok(sim.click(page, "Next"))
-    assert "**21. " in text(page)
+    assert "**21\\. " in text(page)
 
 
 async def test_power_rankings_without_power(sim):

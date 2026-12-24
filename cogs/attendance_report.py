@@ -12,7 +12,7 @@ import io
 from io import BytesIO
 import os
 from . import ui_v2
-from .attendance import SORT_ORDERS, SessionSelectView, event_text, event_type_display, list_sessions
+from .attendance import SORT_ORDERS, SessionSelectView, event_text, event_type_display, id_text, list_sessions
 from .bear_track import _reshape_for_chart
 from .pimp_my_bot import theme, menu_timeout
 
@@ -553,11 +553,11 @@ class AttendanceReport(commands.Cog):
 
     def _player_line(self, record) -> str:
         fid, name, status, points, last, _, _ = record
-        line = f"{self._get_status_emoji(status)} **{self._fix_arabic_text(name or 'Unknown')}** `{fid}`"
+        line = f"{self._get_status_emoji(status)} **{self._fix_arabic_text(name or 'Unknown')}**{id_text(fid)}"
         if points:
             line += f" · {points:,} points"
         if last and last != "N/A":
-            line += f" · last time {self._format_last_attendance(last)}"
+            line += f" · last time {self._format_last_attendance(last)}" if "(" in last else f" · {last.lower()}"
         return line
 
     async def show_attendance_report(self, interaction: discord.Interaction, alliance_id: int, session_name: str,

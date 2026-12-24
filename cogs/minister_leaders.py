@@ -28,6 +28,7 @@ from .minister_signup import (
     _table_columns,
     advanced_scoring,
     amount_text,
+    answer_text,
     application_count,
     archive_due,
     battle_started,
@@ -39,7 +40,6 @@ from .minister_signup import (
     date_text,
     day_date,
     day_number,
-    field_text,
     following_cycle,
     guild_for_reference,
     reference_ids,
@@ -201,7 +201,7 @@ def ranked_applications(conn: sqlite3.Connection, guild_id: int, users_conn: sql
 
 def application_line(rank: int, app: dict, fields: list[dict]) -> str:
     details = [f"{app['window_from']:02d}:00-{app['window_until']:02d}:00"]
-    details += [f"{escape_markdown(field['label'])} {field_text(field['label'], app['values'][field['label']])}"
+    details += [f"{escape_markdown(field['label'])} {answer_text(field['label'], app['values'][field['label']])}"
                 for field in fields if field["label"] in app["values"]]
     if POINTS_LABEL in app["values"]:
         details.append(f"{POINTS_LABEL} {amount_text(app['values'][POINTS_LABEL])}")

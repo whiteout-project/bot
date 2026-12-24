@@ -480,7 +480,7 @@ class BotHealth(commands.Cog):
             'total_mb': total_mb,
             'wal_mb': wal_mb,
             'last_cleanup': last_cleanup,
-            'message': f'{total_mb:.1f} MB'
+            'message': f'{total_mb:.1f} MB' + ('' if status == STATUS_HEALTHY else '. Run Cleanup can shrink them')
         }
 
     @staticmethod
@@ -1051,7 +1051,7 @@ class BotHealth(commands.Cog):
         # Developer-only `tests/` dir: export-ignored from releases, so it should
         # never be in a production install. Remove it there, but leave it alone
         # in a git checkout (presence of `.git`) so developers keep their tests.
-        if os.path.isdir("tests") and not os.path.isdir(".git"):
+        if os.path.isdir("tests") and not os.path.exists(".git"):  # a file in a git worktree
             try:
                 shutil.rmtree("tests", onerror=self._on_rmtree_error)
                 removed.append("tests")

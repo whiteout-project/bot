@@ -1786,21 +1786,22 @@ async def finish_removals(cog, api_checks, removals, *, confirm):
 
 
 def _error_line(status, count):
+    who = f"**{count}** {plural(count, 'member')}"
     descriptions = {
-        "TOO_POOR_SPEND_MORE": f"{theme.warnIcon} **{count}** members failed to spend enough to reach VIP12.",
-        "TOO_SMALL_SPEND_MORE": f"{theme.warnIcon} **{count}** members failed due to insufficient furnace level.",
-        "TIMEOUT_RETRY": f"{theme.timeIcon} **{count}** members were staring into the void, until the void finally timed out on them.",
-        "LOGIN_EXPIRED_MID_PROCESS": f"{theme.lockIcon} **{count}** members login failed mid-process. How'd that even happen?",
-        "ROLE_NOT_EXIST": f"{theme.membersIcon} **{count}** members no longer exist in the game. Ghosts don't redeem codes. Remove them from the alliance!",
-        "NO_STATE": f"{theme.globeIcon} **{count}** members have no state on file. Point them at their state so the codes can redeem themselves!",
-        "STATE_MISMATCH": f"{theme.globeIcon} **{count}** members are hiding out in the wrong state.",
-        "SIGN_ERROR": f"{theme.lockIcon} **{count}** members failed due to a signature error. Something went wrong.",
-        "ERROR": f"{theme.deniedIcon} **{count}** members failed due to a general error. Might want to check the logs.",
-        "UNKNOWN_API_RESPONSE": f"{theme.infoIcon} **{count}** members failed with an unknown API response. Say what?",
-        "CONNECTION_ERROR": f"{theme.globeIcon} **{count}** members failed due to bot connection issues. Did the admin trip over the cable again?",
-        "DB_UNAVAILABLE": f"{theme.warnIcon} **{count}** members couldn't be checked because the bot couldn't open its database. This is a limit on this computer, not a missing state. Restart the bot and re-run; if it keeps happening, raise the host's open-file limit (macOS: ulimit -n 4096)."
+        "TOO_POOR_SPEND_MORE": f"{theme.warnIcon} {who} failed to spend enough to reach VIP12.",
+        "TOO_SMALL_SPEND_MORE": f"{theme.warnIcon} {who} failed due to insufficient furnace level.",
+        "TIMEOUT_RETRY": f"{theme.timeIcon} {who} {'was' if count == 1 else 'were'} staring into the void, until the void finally timed out on them.",
+        "LOGIN_EXPIRED_MID_PROCESS": f"{theme.lockIcon} {who} login failed mid-process. How'd that even happen?",
+        "ROLE_NOT_EXIST": f"{theme.membersIcon} {who} no longer {'exists' if count == 1 else 'exist'} in the game. Ghosts don't redeem codes. Remove them from the alliance!",
+        "NO_STATE": f"{theme.globeIcon} {who} {'has' if count == 1 else 'have'} no state on file. Point them at their state so the codes can redeem themselves!",
+        "STATE_MISMATCH": f"{theme.globeIcon} {who} {'is' if count == 1 else 'are'} hiding out in the wrong state.",
+        "SIGN_ERROR": f"{theme.lockIcon} {who} failed due to a signature error. Something went wrong.",
+        "ERROR": f"{theme.deniedIcon} {who} failed due to a general error. Might want to check the logs.",
+        "UNKNOWN_API_RESPONSE": f"{theme.infoIcon} {who} failed with an unknown API response. Say what?",
+        "CONNECTION_ERROR": f"{theme.globeIcon} {who} failed due to bot connection issues. Did the admin trip over the cable again?",
+        "DB_UNAVAILABLE": f"{theme.warnIcon} {who} couldn't be checked because the bot couldn't open its database. This is a limit on this computer, not a missing state. Restart the bot and re-run; if it keeps happening, raise the host's open-file limit (macOS: ulimit -n 4096)."
     }
-    return descriptions.get(status, f"❗ **{count}** members failed with status: {status}")
+    return descriptions.get(status, f"❗ {who} failed with status: {status}")
 
 
 def error_breakdown(failed_by_status, room):

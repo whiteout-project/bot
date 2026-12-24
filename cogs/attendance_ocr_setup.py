@@ -246,7 +246,6 @@ def render_info_message(channel_id: int) -> str:
         f"{theme.importIcon} **Upload event screenshots here**",
         "",
         f"{theme.listIcon} **Supported screenshots**",
-        f"{theme.upperDivider}",
     ]
     for et in enabled:
         cfg = EVENT_TYPES.get(et)
@@ -256,10 +255,8 @@ def render_info_message(channel_id: int) -> str:
             lines.append(f"• **{label}**  ·  {location}")
         else:
             lines.append(f"• **{label}**")
-    lines.append(f"{theme.lowerDivider}")
     lines.append("")
     lines.append(f"{theme.warnIcon} **Before you upload**")
-    lines.append(f"{theme.upperDivider}")
     lines.append(
         "• One event at a time. Upload all screenshots for a single event together. "
         "For Foundry/Canyon, include BOTH the registration mail AND the result mail "
@@ -276,7 +273,6 @@ def render_info_message(channel_id: int) -> str:
         f"• Set your in-game interface language to **English** before "
         f"taking screenshots. Other languages aren't supported yet."
     )
-    lines.append(f"{theme.lowerDivider}")
     lines.append("")
     lines.append(
         f"{theme.lockIcon} **Upload permission:** "

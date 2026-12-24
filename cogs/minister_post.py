@@ -18,6 +18,7 @@ from .minister_signup import (
     alliance_name,
     alliance_names,
     amount_text,
+    answer_text,
     application_count,
     block_lines,
     block_of,
@@ -909,7 +910,7 @@ class MinisterPost(commands.Cog):
         for field in get_fields(self.svs_conn, guild_id, appointment_type):
             value = application["values"].get(field["label"])
             if value is not None:
-                lines.append(f"**{escape_markdown(field['label'])}:** {field_text(field['label'], value)}")
+                lines.append(f"**{escape_markdown(field['label'])}:** {answer_text(field['label'], value)}")
         if POINTS_LABEL in application["values"]:
             lines.append(f"**{POINTS_LABEL}:** {amount_text(application['values'][POINTS_LABEL])}")
         time = booked_time(self.svs_conn, guild_id, fid, appointment_type)
@@ -1015,9 +1016,9 @@ class MinisterPost(commands.Cog):
         lines = [self.log_line(fid), with_old_value(f"Online {window}", window, old_window)]
         for label, value in application["values"].items():
             old_value = before and before["values"].get(label)
-            amount = field_text(label, value)
+            amount = answer_text(label, value)
             lines.append(with_old_value(f"{escape_markdown(label)}: {amount}", amount,
-                                        None if old_value is None else field_text(label, old_value)))
+                                        None if old_value is None else answer_text(label, old_value)))
         return "\n".join(lines)
 
     async def log_application(self, guild_id: int, user, appointment_type: str, fid: int, action: str,
