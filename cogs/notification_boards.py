@@ -125,7 +125,8 @@ class BoardView(ui_v2.MenuLayout):
         channel = guild.get_channel(board.get("channel_id") or 0)
         source = guild.get_channel(board.get("target_channel_id") or 0) if board["board_type"] == "channel" else None
         sources = discord.ui.ChannelSelect(
-            placeholder="Every channel" if board["board_type"] == "server" else "That channel was deleted", min_values=0, max_values=1, default_values=[source] if source else [],
+            placeholder="Every channel" if board["board_type"] == "server" else "That channel was deleted",
+            min_values=0, max_values=1, default_values=[source] if source else [],
             channel_types=[discord.ChannelType.text, discord.ChannelType.news])
         sources.callback = self._source
         self.show(

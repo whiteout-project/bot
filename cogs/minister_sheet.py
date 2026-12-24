@@ -378,16 +378,12 @@ class SlotChange:
     new_time: str | None
 
 
-def _never_closed(day: str) -> bool:
-    return False
-
-
 @dataclass
 class ImportRun:
     users_conn: sqlite3.Connection
     guild_id: int
     slots: list[str] = field(default_factory=list)
-    closed: Callable[[str], bool] = _never_closed
+    closed: Callable[[str], bool] = lambda day: False
     problems: list[tuple[str, str]] = field(default_factory=list)
     changes: list[SlotChange] = field(default_factory=list)
     applications: list[tuple[int, str, str]] = field(default_factory=list)
@@ -546,9 +542,7 @@ def import_log_lines(run: ImportRun, player) -> list[str]:
 
 def stored_problems(conn: sqlite3.Connection, guild_id: int, keys: set[str], names: dict[str, str]
                     ) -> list[tuple[str, str]]:
-    stored = {key: (reason, name) for key, reason, name in
-              conn.execute("SELECT row_key, reason, raw FROM minister_sheet_problems WHERE guild_id = ?",
-                           (guild_id,)).fetchall()}
+    stored = {key: (reason, name) for key, reason, name in problem_rows(conn, guild_id)}
     carried = [key for key in sorted(keys) if key in stored]
     names.update((key, stored[key][1]) for key in carried if stored[key][1])
     return [(key, stored[key][0]) for key in carried]
@@ -557,10 +551,7 @@ def stored_problems(conn: sqlite3.Connection, guild_id: int, keys: set[str], nam
 def replace_problems(conn: sqlite3.Connection, guild_id: int, problems: list[tuple[str, str]],
                      names: dict[str, str]) -> None:
     wanted = {key: (reason, names.get(key, "")) for key, reason in problems}
-    stored = {key: (reason, raw) for key, reason, raw in
-              conn.execute("SELECT row_key, reason, raw FROM minister_sheet_problems WHERE guild_id = ?",
-                           (guild_id,)).fetchall()}
-    if wanted == stored:
+    if wanted == {key: (reason, raw) for key, reason, raw in problem_rows(conn, guild_id)}:
         return
     seen_at = utc_now().isoformat()
     with conn:
@@ -697,11 +688,10 @@ class ImportReport:
         if self.error:
             return self.error
         text = f"Imported {self.count}, {count_text(self.problems, 'problem')}."
-        if self.before_cycle:
-            if self.before_cycle == 1:
-                text += " 1 answer was sent before this cycle started, so it was skipped."
-            else:
-                text += f" {self.before_cycle} answers were sent before this cycle started, so they were skipped."
+        if self.before_cycle == 1:
+            text += " 1 answer was sent before this cycle started, so it was skipped."
+        elif self.before_cycle:
+            text += f" {self.before_cycle} answers were sent before this cycle started, so they were skipped."
         return text
 
 
@@ -755,9 +745,6 @@ class SheetSettings(LeaderPage):
     async def reopen(self, interaction: discord.Interaction, notice: str = "", picked: str | None = None, page: int = 0):
         await SheetSettings(self.cog, self.guild_id, self.back, notice, picked, page).display(interaction)
 
-    async def back_here(self, interaction: discord.Interaction):
-        await self.reopen(interaction)
-
     async def show_page(self, interaction: discord.Interaction, page: int):
         await self.reopen(interaction, picked=self.picked, page=page)
 
@@ -780,7 +767,7 @@ class SheetSettings(LeaderPage):
             await self.reopen(interaction, SHEET_REMOVED)
         await LeaderConfirmPage(
             self.cog, "Remove the sheet?", "The bot stops reading the Google Sheet and forgets the column choices. "
-            "Sign-ups that were already imported stay.", "Remove Sheet", remove, self.back_here,
+            "Sign-ups that were already imported stay.", "Remove Sheet", remove, self.reopen,
             theme.trashIcon).display(interaction)
 
 
@@ -926,12 +913,8 @@ class MinisterSheet(commands.Cog):
             await self.ask_link(interaction, back)
             return
         await defer_screen(interaction, back)
-        await self.show_settings_after_defer(interaction, back)
-
-    async def show_settings_after_defer(self, interaction: discord.Interaction, back):
-        guild_id = interaction.guild.id
-        notice = await self.load_sheet(guild_id)
-        await SheetSettings(self, guild_id, back, notice or "").display(interaction)
+        notice = await self.load_sheet(interaction.guild.id)
+        await SheetSettings(self, interaction.guild.id, back, notice or "").display(interaction)
 
     async def link_entered(self, interaction: discord.Interaction, text: str, back):
         guild_id = interaction.guild.id
@@ -939,8 +922,7 @@ class MinisterSheet(commands.Cog):
             raise ValueError(LINK_REFUSED)
         had_sheet = bool(get_setting(self.svs_conn, guild_id, "sheet_url"))
         set_setting(self.svs_conn, guild_id, "sheet_url", text.strip())
-        await defer_screen(interaction, back)
-        await self.show_settings_after_defer(interaction, back)
+        await self.open_settings(interaction, back)
         if not had_sheet:
             await self.leaders().refresh_panel(guild_id)
 

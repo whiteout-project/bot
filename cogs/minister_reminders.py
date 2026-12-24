@@ -89,8 +89,7 @@ def read_day_unix(conn, guild_id: int, appointment_type: str):
 def slot_unix(day_unix: int, time_slot: str) -> int:
     """UTC instant: that day's stored 00:00:00 plus the slot HH:MM."""
     hour_text, minute_text = str(time_slot).split(":")
-    hour = int(hour_text)
-    minute = int(minute_text)
+    hour, minute = int(hour_text), int(minute_text)
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError(time_slot)
     return int(day_unix) + hour * 3600 + minute * 60
@@ -107,8 +106,7 @@ def dm_text(day: str, time_slot: str, slot_unix_value: int, server: str | None =
 
 
 def closed_message(nickname, fid, day: str, time_slot: str) -> str:
-    name = nickname if nickname else str(fid)
-    return (f"**{name}** ({fid}) has private messages closed, so the reminder for "
+    return (f"**{nickname or fid}** ({fid}) has private messages closed, so the reminder for "
             f"**{day}** at `{time_slot}` UTC wasn't delivered.")
 
 
@@ -135,9 +133,7 @@ def list_leads(conn, guild_id: int) -> list[int]:
 
 
 def _valid_lead(minutes) -> bool:
-    if isinstance(minutes, bool) or not isinstance(minutes, int):
-        return False
-    return MIN_LEAD <= minutes <= MAX_LEAD
+    return type(minutes) is int and MIN_LEAD <= minutes <= MAX_LEAD
 
 
 def add_lead(conn, guild_id: int, minutes: int):
@@ -219,9 +215,7 @@ def _users_discord_id(users, fid: int):
         ).fetchone()
     except sqlite3.Error:
         return None
-    if row is None or not row[0]:
-        return None
-    return int(row[0])
+    return int(row[0]) if row and row[0] else None
 
 
 def discord_user(svs, users, fid: int):
@@ -244,7 +238,7 @@ def _nickname(svs, users, fid: int):
         ).fetchone()
     except sqlite3.Error:
         row = None
-    if row is not None and row[0]:
+    if row and row[0]:
         return row[0]
     try:
         row = svs.execute(
@@ -253,9 +247,20 @@ def _nickname(svs, users, fid: int):
         ).fetchone()
     except sqlite3.Error:
         return None
-    if row is None or not row[0]:
-        return None
-    return row[0]
+    return row[0] or None if row else None
+
+
+def _stopped_fids(svs, users, fids) -> set[int]:
+    """The players whose Discord user has stopped reminders."""
+    stopped = set()
+    for fid in fids:
+        try:
+            owner = discord_user(svs, users, fid)
+        except sqlite3.Error:
+            continue
+        if owner is not None and _is_opted_out(svs, owner):
+            stopped.add(fid)
+    return stopped
 
 
 def stopped_member_fids(fids) -> set[int]:
@@ -269,23 +274,11 @@ def stopped_member_fids(fids) -> set[int]:
     if not ids or not os.path.isfile(SVS_PATH) or not os.path.isfile(USERS_PATH):
         return set()
     try:
-        svs = sqlite3.connect(SVS_PATH, timeout=30.0)
-        users = sqlite3.connect(USERS_PATH, timeout=30.0)
+        with (closing(sqlite3.connect(SVS_PATH, timeout=30.0)) as svs,
+              closing(sqlite3.connect(USERS_PATH, timeout=30.0)) as users):
+            return _stopped_fids(svs, users, ids)
     except sqlite3.Error:
         return set()
-    try:
-        stopped = set()
-        for fid in ids:
-            try:
-                owner = discord_user(svs, users, fid)
-            except sqlite3.Error:
-                continue
-            if owner is not None and _is_opted_out(svs, owner):
-                stopped.add(fid)
-        return stopped
-    finally:
-        svs.close()
-        users.close()
 
 
 def off_times(svs, users, guild_id: int, appointment_type: str) -> set[str]:
@@ -297,15 +290,8 @@ def off_times(svs, users, guild_id: int, appointment_type: str) -> set[str]:
         ).fetchall()
     except sqlite3.Error:
         return set()
-    stopped = set()
-    for time_slot, fid in rows:
-        try:
-            owner = discord_user(svs, users, fid)
-        except sqlite3.Error:
-            continue
-        if owner is not None and _is_opted_out(svs, owner):
-            stopped.add(str(time_slot))
-    return stopped
+    stopped = _stopped_fids(svs, users, [fid for _, fid in rows])
+    return {str(time_slot) for time_slot, fid in rows if fid in stopped}
 
 
 def _utc_midnight(now: int) -> int:
@@ -316,24 +302,14 @@ def _utc_midnight(now: int) -> int:
 
 def drop_stale(conn) -> None:
     """Drop reminder rows whose slot instant is no longer this player's slot."""
-    try:
-        names = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-    except sqlite3.Error:
-        return
-    if "minister_reminder_sent" not in names or "appointments" not in names:
-        return
-    cursor = conn.cursor()
-    sent = cursor.execute(
+    sent = conn.execute(
         """SELECT guild_id, appointment_type, fid, slot_unix, lead_minutes
            FROM minister_reminder_sent"""
     ).fetchall()
     if not sent:
         return
     try:
-        booked = cursor.execute(
+        booked = conn.execute(
             "SELECT guild_id, fid, appointment_type, time FROM appointments"
         ).fetchall()
         starts = _day_starts(conn, booked)
@@ -355,7 +331,7 @@ def drop_stale(conn) -> None:
     ]
     if not stale:
         return
-    cursor.executemany(
+    conn.executemany(
         """DELETE FROM minister_reminder_sent
            WHERE guild_id=? AND appointment_type=? AND fid=? AND slot_unix=? AND lead_minutes=?""",
         stale,
@@ -369,15 +345,6 @@ def drop_before_today(conn, now: int) -> None:
     A slot at that midnight stays. The delete runs in the database. The due
     query uses this same midnight, so a removed row is not written back.
     """
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            ("minister_reminder_sent",),
-        ).fetchone()
-    except sqlite3.Error:
-        return
-    if row is None:
-        return
     cur = conn.execute(
         "DELETE FROM minister_reminder_sent WHERE slot_unix < ?",
         (_utc_midnight(now),),
@@ -439,34 +406,19 @@ def _record(conn, item: dict, outcome: str) -> bool:
 
 def _owned_fids(svs, users, discord_id: int) -> list[int]:
     candidates = set()
-    try:
-        rows = svs.execute(
-            "SELECT fid FROM minister_players WHERE discord_id=?",
-            (int(discord_id),),
-        ).fetchall()
+    for conn, table in ((svs, "minister_players"), (users, "users")):
+        try:
+            rows = conn.execute(f"SELECT fid FROM {table} WHERE discord_id=?", (int(discord_id),)).fetchall()
+        except sqlite3.Error:
+            continue
         candidates.update(int(row[0]) for row in rows)
-    except sqlite3.Error:
-        pass
-    try:
-        rows = users.execute(
-            "SELECT fid FROM users WHERE discord_id=?",
-            (int(discord_id),),
-        ).fetchall()
-        candidates.update(int(row[0]) for row in rows)
-    except sqlite3.Error:
-        pass
-    return [
-        fid for fid in candidates
-        if discord_user(svs, users, fid) == int(discord_id)
-    ]
+    return [fid for fid in candidates if discord_user(svs, users, fid) == int(discord_id)]
 
 
 def _already_closed(svs, users, discord_id, item: dict) -> bool:
     """True when this Discord user already has a closed row for this server, day and slot."""
-    fids = _owned_fids(svs, users, discord_id)
-    current = int(item["fid"])
-    if current not in fids:
-        fids.append(current)
+    current = item["fid"]
+    fids = {current, *_owned_fids(svs, users, discord_id)}
     marks = ",".join("?" for _ in fids)
     row = svs.execute(
         f"""SELECT 1 FROM minister_reminder_sent
@@ -477,37 +429,22 @@ def _already_closed(svs, users, discord_id, item: dict) -> bool:
               AND fid IN ({marks})
               AND NOT (fid=? AND lead_minutes=?)
             LIMIT 1""",
-        (
-            CLOSED,
-            item["guild"],
-            item["day"],
-            item["instant"],
-            *fids,
-            current,
-            int(item["lead"]),
-        ),
+        (CLOSED, item["guild"], item["day"], item["instant"], *fids, current, item["lead"]),
     ).fetchone()
     return row is not None
 
 
-async def _log_closed(bot, person, item: dict) -> None:
+async def _log_closed(bot, nickname, item: dict) -> None:
     post = bot.get_cog("MinisterPost")
     if post is None:
         return
-    nickname = None if person is None else person[1]
     await post.send_log(item["guild"], f"{theme.muteIcon} Reminder not delivered",
                         closed_message(nickname, item["fid"], item["day"], item["time"]), color="emColor4")
 
 
 async def _deliver(bot, svs, users, item: dict, person, opted: set[int]) -> None:
-    if item["started"]:
-        _record(svs, item, SKIP)
-        return
-    discord_id = None if person is None else person[0]
-    if discord_id is None:
-        _record(svs, item, SKIP)
-        return
-    if discord_id in opted:
+    discord_id, nickname = person
+    if item["started"] or discord_id is None or discord_id in opted:
         _record(svs, item, SKIP)
         return
     try:
@@ -517,7 +454,7 @@ async def _deliver(bot, svs, users, item: dict, person, opted: set[int]) -> None
         await user.send(view=ReminderDm(False, text))
     except discord.Forbidden:
         if _record(svs, item, CLOSED) and not _already_closed(svs, users, discord_id, item):
-            await _log_closed(bot, person, item)
+            await _log_closed(bot, nickname, item)
         return
     except discord.NotFound:
         _record(svs, item, SKIP)
@@ -558,12 +495,11 @@ async def run_once(bot, *, now=None, svs=None, users=None) -> None:
         drop_before_today(svs, moment)
         drop_stale(svs)
         due = _due(svs, moment)
-        roster = {}
-        for fid in {item["fid"] for item in due}:
-            roster[fid] = (discord_user(svs, users, fid), _nickname(svs, users, fid))
+        roster = {fid: (discord_user(svs, users, fid), _nickname(svs, users, fid))
+                  for fid in {item["fid"] for item in due}}
         opted = _opted(svs, [person[0] for person in roster.values()])
         for item in due:
-            await _deliver(bot, svs, users, item, roster.get(item["fid"]), opted)
+            await _deliver(bot, svs, users, item, roster[item["fid"]], opted)
     finally:
         if own_svs:
             svs.close()

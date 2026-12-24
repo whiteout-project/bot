@@ -102,8 +102,8 @@ def test_bear_saved_row_prefills_the_screenshot_name_for_an_unmatched_row():
 
 
 @pytest.mark.parametrize("modal_factory", [
-    lambda: bt.AddRowModal(_bear_review([])),
-    lambda: bt.AddSavedPlayerModal(SimpleNamespace()),
+    lambda: bt.AddRowModal(_bear_review([]), "Add Player Row"),
+    lambda: bt.AddRowModal(SimpleNamespace(), "Add Player"),
 ])
 def test_bear_add_forms_offer_a_blank_name_field(modal_factory):
     modal = _run(modal_factory)
@@ -140,7 +140,7 @@ def test_bear_add_saved_player_passes_the_typed_name_to_the_resolver(monkeypatch
     calls = _capture_bear_resolve(monkeypatch)
 
     async def go():
-        modal = bt.AddSavedPlayerModal(SimpleNamespace())
+        modal = bt.AddRowModal(SimpleNamespace(), "Add Player")
         _type(modal.player_input, "123456789")
         _type(modal.damage_input, "1000")
         _type(_name_field(modal), "VAL")

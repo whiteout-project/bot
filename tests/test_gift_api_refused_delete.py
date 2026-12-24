@@ -71,16 +71,16 @@ def _client(monkeypatch):
 def test_refused_delete_is_remembered(monkeypatch):
     api = _client(monkeypatch)
 
-    assert asyncio.run(api.remove_giftcode("STILLVALID", from_validation=True)) is False
+    asyncio.run(api.remove_giftcode("STILLVALID"))
 
     assert api.delete_recently_refused("STILLVALID")
 
 
 def test_refused_delete_is_not_sent_again(monkeypatch):
     api = _client(monkeypatch)
-    asyncio.run(api.remove_giftcode("STILLVALID", from_validation=True))
+    asyncio.run(api.remove_giftcode("STILLVALID"))
 
-    asyncio.run(api.remove_giftcode("STILLVALID", from_validation=True))
+    asyncio.run(api.remove_giftcode("STILLVALID"))
 
     assert FakeSession.deletes == ["STILLVALID"]
     assert api.checks == ["STILLVALID"]
@@ -89,13 +89,13 @@ def test_refused_delete_is_not_sent_again(monkeypatch):
 def test_refusal_expires(monkeypatch):
     api = _client(monkeypatch)
     monkeypatch.setattr(api_mod, "REFUSED_DELETE_RETRY_SECONDS", 0)
-    asyncio.run(api.remove_giftcode("STILLVALID", from_validation=True))
+    asyncio.run(api.remove_giftcode("STILLVALID"))
 
     assert not api.delete_recently_refused("STILLVALID")
 
 
 def test_other_codes_are_unaffected(monkeypatch):
     api = _client(monkeypatch)
-    asyncio.run(api.remove_giftcode("STILLVALID", from_validation=True))
+    asyncio.run(api.remove_giftcode("STILLVALID"))
 
     assert not api.delete_recently_refused("OTHERCODE")

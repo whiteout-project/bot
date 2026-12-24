@@ -5,6 +5,7 @@ high-priority work interrupts lower-priority work and queued operations
 survive bot restarts.
 """
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
@@ -56,8 +57,6 @@ class ProcessQueue(commands.Cog):
         self.conn = sqlite3.connect('db/settings.sqlite', timeout=30.0, check_same_thread=False)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.commit()
-        self.cursor = self.conn.cursor()
 
         self._handlers: Dict[str, Callable] = {}
         self._processor_task: Optional[asyncio.Task] = None
@@ -83,16 +82,11 @@ class ProcessQueue(commands.Cog):
             except asyncio.TimeoutError:
                 logger.warning("ProcessQueue: handler exceeded 30s drain timeout, cancelling")
                 self._processor_task.cancel()
-                try:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._processor_task
-                except (asyncio.CancelledError, Exception):
-                    pass
             except (asyncio.CancelledError, Exception):
                 pass
-        try:
-            self.conn.close()
-        except Exception:
-            pass
+        self.conn.close()
 
     # ── Handler registration ──────────────────────────────────────────
 
@@ -125,120 +119,63 @@ class ProcessQueue(commands.Cog):
 
     # ── Queue operations ─────────────────────────────────────────────
 
+    def _write(self, sql: str, args: tuple = ()) -> sqlite3.Cursor:
+        with self.conn:
+            return self.conn.execute(sql, args)
+
     def enqueue(self, action: str, priority: int, alliance_id: Optional[int] = None,
                 details: Optional[Dict] = None) -> int:
-        """Insert a new process into the queue.
-
-        Returns the new process ID.
-        """
-        details_json = json.dumps(details or {})
-        created_at = datetime.now().isoformat()
-
-        self.cursor.execute("""
+        """Insert a new process into the queue. Returns the new process ID."""
+        process_id = self._write("""
             INSERT INTO process_queue (action, status, priority, alliance_id, details, created_at)
             VALUES (?, 'queued', ?, ?, ?, ?)
-        """, (action, priority, alliance_id, details_json, created_at))
-        self.conn.commit()
-        process_id = self.cursor.lastrowid
+        """, (action, priority, alliance_id, json.dumps(details or {}), datetime.now().isoformat())).lastrowid
 
         logger.info(f"ProcessQueue: Enqueued {action} (id={process_id}, priority={priority}, alliance={alliance_id})")
-
-        # Wake the processor
         self._wake_event.set()
-
         return process_id
 
     def get_next_queued(self) -> Optional[Dict]:
         """Get the highest-priority queued process that has a handler, or None."""
         action_filter, actions = self._handled_actions_filter()
-        self.cursor.execute(f"""
+        row = self.conn.execute(f"""
             SELECT id, action, status, priority, alliance_id, details, created_at
             FROM process_queue
             WHERE status = 'queued'{action_filter}
             ORDER BY priority ASC, id ASC
             LIMIT 1
-        """, actions)
-        row = self.cursor.fetchone()
-        if not row:
-            return None
-        return self._row_to_dict(row)
+        """, actions).fetchone()
+        return self._row_to_dict(row) if row else None
 
     def _row_to_dict(self, row) -> Dict:
-        return {
-            'id': row[0],
-            'action': row[1],
-            'status': row[2],
-            'priority': row[3],
-            'alliance_id': row[4],
-            'details': json.loads(row[5]) if row[5] else {},
-            'created_at': row[6],
-        }
+        process = dict(zip(('id', 'action', 'status', 'priority', 'alliance_id', 'details', 'created_at'), row))
+        process['details'] = json.loads(process['details'] or '{}')
+        return process
 
-    def mark_active(self, process_id: int):
-        self.cursor.execute(
-            "UPDATE process_queue SET status = 'active' WHERE id = ?",
-            (process_id,)
-        )
-        self.conn.commit()
+    def _set_status(self, process_id: int, status: str):
+        self._write("UPDATE process_queue SET status = ? WHERE id = ?", (status, process_id))
 
-    def mark_completed(self, process_id: int):
-        self.cursor.execute(
-            "UPDATE process_queue SET status = 'completed', completed_at = ? WHERE id = ?",
-            (datetime.now().isoformat(), process_id)
-        )
-        self.conn.commit()
-
-    def mark_failed(self, process_id: int):
-        self.cursor.execute(
-            "UPDATE process_queue SET status = 'failed', completed_at = ? WHERE id = ?",
-            (datetime.now().isoformat(), process_id)
-        )
-        self.conn.commit()
-
-    def mark_cancelled(self, process_id: int):
-        self.cursor.execute(
-            "UPDATE process_queue SET status = 'cancelled', completed_at = ? WHERE id = ?",
-            (datetime.now().isoformat(), process_id)
-        )
-        self.conn.commit()
-
-    def requeue(self, process_id: int):
-        """Set a process back to 'queued' (used when preempted by higher priority work)."""
-        self.cursor.execute(
-            "UPDATE process_queue SET status = 'queued' WHERE id = ?",
-            (process_id,)
-        )
-        self.conn.commit()
+    def _finish(self, process_id: int, status: str):
+        """Marks a process 'completed', 'failed' or 'cancelled'."""
+        self._write("UPDATE process_queue SET status = ?, completed_at = ? WHERE id = ?",
+                    (status, datetime.now().isoformat(), process_id))
 
     def update_details(self, process_id: int, details: Dict):
         # Overwrites the full details blob — callers checkpointing before a
         # PreemptedException must include every original field.
-        self.cursor.execute(
-            "UPDATE process_queue SET details = ? WHERE id = ?",
-            (json.dumps(details or {}), process_id),
-        )
-        self.conn.commit()
+        self._write("UPDATE process_queue SET details = ? WHERE id = ?", (json.dumps(details or {}), process_id))
 
     def queue_counts(self) -> Dict[str, int]:
         """Count of processes by status. Missing statuses default to 0."""
-        counts = {'queued': 0, 'active': 0, 'completed': 0, 'failed': 0}
-        self.cursor.execute("SELECT status, COUNT(*) FROM process_queue GROUP BY status")
-        for status, n in self.cursor.fetchall():
-            counts[status] = n
-        return counts
+        return {'queued': 0, 'active': 0, 'completed': 0, 'failed': 0,
+                **dict(self.conn.execute("SELECT status, COUNT(*) FROM process_queue GROUP BY status"))}
 
-    def clear_processes(self, statuses=('queued', 'failed')) -> int:
+    def clear_processes(self, statuses: tuple = ('queued', 'failed')) -> int:
         """Delete backlog rows whose status is in `statuses`. Defaults to the
         queued/failed backlog and never touches a running 'active' job. Returns
         the number of rows removed."""
-        statuses = tuple(statuses)
-        if not statuses:
-            return 0
-        placeholders = ",".join("?" for _ in statuses)
-        self.cursor.execute(
-            f"DELETE FROM process_queue WHERE status IN ({placeholders})", statuses)
-        removed = self.cursor.rowcount
-        self.conn.commit()
+        placeholders = ",".join("?" * len(statuses))
+        removed = self._write(f"DELETE FROM process_queue WHERE status IN ({placeholders})", statuses).rowcount
         if removed:
             logger.info(f"ProcessQueue: Cleared {removed} process(es) with status in {statuses}")
         return removed
@@ -246,12 +183,11 @@ class ProcessQueue(commands.Cog):
     def has_higher_priority_waiting(self, current_priority: int) -> bool:
         """Check if a higher-priority process is queued (for cooperative preemption)."""
         action_filter, actions = self._handled_actions_filter()
-        self.cursor.execute(f"""
+        return self.conn.execute(f"""
             SELECT 1 FROM process_queue
             WHERE status = 'queued' AND priority < ?{action_filter}
             LIMIT 1
-        """, (current_priority, *actions))
-        return self.cursor.fetchone() is not None
+        """, (current_priority, *actions)).fetchone() is not None
 
     def should_preempt(self) -> bool:
         """Check if the currently-running process should yield to higher-priority work.
@@ -261,7 +197,7 @@ class ProcessQueue(commands.Cog):
         """
         if not self._current_process:
             return False
-        if self._current_process['id'] in self._cancel_requested:
+        if self.stop_requested():
             return True
         return self.has_higher_priority_waiting(self._current_process['priority'])
 
@@ -273,8 +209,7 @@ class ProcessQueue(commands.Cog):
         """The running job with its start time, or None when the queue is idle."""
         if not self._current_process:
             return None
-        return {**self._current_process, 'started': self._current_started,
-                'stopping': self._current_process['id'] in self._cancel_requested}
+        return {**self._current_process, 'started': self._current_started, 'stopping': self.stop_requested()}
 
     def cancel_process(self, process_id: int) -> str:
         """'removed' for a queued job, 'stopping' for the running one (it finishes up early at its
@@ -285,10 +220,7 @@ class ProcessQueue(commands.Cog):
             self._cancel_requested.add(process_id)
             logger.info(f"ProcessQueue: stop requested for running process id={process_id}")
             return 'stopping'
-        self.cursor.execute("DELETE FROM process_queue WHERE id = ? AND status = 'queued'", (process_id,))
-        removed = self.cursor.rowcount
-        self.conn.commit()
-        if removed:
+        if self._write("DELETE FROM process_queue WHERE id = ? AND status = 'queued'", (process_id,)).rowcount:
             self.clear_runtime_context(process_id)
             logger.info(f"ProcessQueue: removed queued process id={process_id}")
             return 'removed'
@@ -296,10 +228,8 @@ class ProcessQueue(commands.Cog):
 
     def get_queue_info(self) -> Dict:
         """Get queue size and processing state for UI display."""
-        self.cursor.execute("SELECT COUNT(*) FROM process_queue WHERE status = 'queued'")
-        queue_size = self.cursor.fetchone()[0]
         return {
-            'queue_size': queue_size,
+            'queue_size': self.queue_counts()['queued'],
             'is_processing': self._current_process is not None,
         }
 
@@ -307,40 +237,33 @@ class ProcessQueue(commands.Cog):
         """Every waiting job, in the order the processor will run them."""
         return self.get_queued_processes_by_action(None)
 
-    def get_queued_processes_by_action(self, action: Optional[str], statuses=('queued',)) -> list:
+    def get_queued_processes_by_action(self, action: Optional[str], statuses: tuple = ('queued',)) -> list:
         """Get processes for a given action type (None = every action). Pass
         statuses=('queued','active') to include the running one - its details carry live progress."""
-        statuses = tuple(statuses)
-        placeholders = ",".join("?" for _ in statuses)
+        placeholders = ",".join("?" * len(statuses))
         action_filter = " AND action = ?" if action else ""
-        self.cursor.execute(f"""
+        rows = self.conn.execute(f"""
             SELECT id, action, status, priority, alliance_id, details, created_at
             FROM process_queue
             WHERE status IN ({placeholders}){action_filter}
             ORDER BY priority ASC, id ASC
         """, (*statuses, *([action] if action else [])))
-        return [self._row_to_dict(row) for row in self.cursor.fetchall()]
+        return [self._row_to_dict(row) for row in rows]
 
     def get_position(self, process_id: int) -> Optional[int]:
         """Return the 1-based queue position of `process_id` (1 = next to run,
         counting any active jobs as position 1). Returns None if the process
         is no longer in the queue (already completed/cancelled)."""
-        self.cursor.execute(
-            "SELECT priority, status FROM process_queue WHERE id = ?",
-            (process_id,),
-        )
-        row = self.cursor.fetchone()
+        row = self.conn.execute(
+            "SELECT priority FROM process_queue WHERE id = ? AND status IN ('queued','active')", (process_id,)
+        ).fetchone()
         if not row:
             return None
-        priority, status = row
-        if status not in ('queued', 'active'):
-            return None
-        self.cursor.execute("""
+        ahead = self.conn.execute("""
             SELECT COUNT(*) FROM process_queue
             WHERE status IN ('queued','active')
               AND (priority < ? OR (priority = ? AND id < ?))
-        """, (priority, priority, process_id))
-        ahead = self.cursor.fetchone()[0] or 0
+        """, (row[0], row[0], process_id)).fetchone()[0]
         return ahead + 1
 
     # ── Runtime context (non-serializable references) ────────────────
@@ -362,12 +285,6 @@ class ProcessQueue(commands.Cog):
 
     # ── Processor loop ───────────────────────────────────────────────
 
-    async def start_processor(self):
-        """Start the background processor task if not already running."""
-        if self._processor_task is None or self._processor_task.done():
-            self._processor_task = asyncio.create_task(self._processor_loop())
-            logger.info("ProcessQueue: Processor task started")
-
     async def _processor_loop(self):
         """Main processor loop. Picks highest-priority queued process and executes it."""
         while not self._shutting_down:
@@ -378,52 +295,50 @@ class ProcessQueue(commands.Cog):
                     self._warn_unhandled()
                     # No work — wait for wake signal
                     self._wake_event.clear()
-                    try:
+                    with contextlib.suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(self._wake_event.wait(), timeout=30)
-                    except asyncio.TimeoutError:
-                        pass
                     continue
 
                 if self._shutting_down:
                     break
 
-                action = process['action']
+                action, process_id = process['action'], process['id']
                 handler = self._handlers[action]
 
                 self._current_process = process
                 self._current_started = datetime.now()
-                self.mark_active(process['id'])
+                self._set_status(process_id, 'active')
 
                 preempted = False
                 try:
-                    logger.info(f"ProcessQueue: Executing {action} (id={process['id']}, alliance={process['alliance_id']})")
+                    logger.info(f"ProcessQueue: Executing {action} (id={process_id}, alliance={process['alliance_id']})")
                     if action in HANDLER_TIMEOUT_EXEMPT:
                         await handler(process)
                     else:
                         await asyncio.wait_for(handler(process), timeout=HANDLER_TIMEOUT_SECONDS)
-                    self.mark_completed(process['id'])
-                    logger.info(f"ProcessQueue: Completed {action} (id={process['id']})")
+                    self._finish(process_id, 'completed')
+                    logger.info(f"ProcessQueue: Completed {action} (id={process_id})")
                 except asyncio.TimeoutError:
-                    msg = (f"ProcessQueue: {action} (id={process['id']}, alliance={process['alliance_id']}) "
+                    msg = (f"ProcessQueue: {action} (id={process_id}, alliance={process['alliance_id']}) "
                            f"exceeded {HANDLER_TIMEOUT_SECONDS}s and was abandoned so the queue can continue")
                     logger.error(msg)
                     print(msg)
-                    self.mark_failed(process['id'])
+                    self._finish(process_id, 'failed')
                 except PreemptedException:
-                    if process['id'] in self._cancel_requested:
-                        self.mark_cancelled(process['id'])
-                        logger.info(f"ProcessQueue: Stopped {action} (id={process['id']}) on admin request")
+                    if self.stop_requested():
+                        self._finish(process_id, 'cancelled')
+                        logger.info(f"ProcessQueue: Stopped {action} (id={process_id}) on admin request")
                     else:
                         preempted = True
-                        self.requeue(process['id'])
-                        logger.info(f"ProcessQueue: Preempted {action} (id={process['id']}); re-queued for later")
+                        self._set_status(process_id, 'queued')
+                        logger.info(f"ProcessQueue: Preempted {action} (id={process_id}); re-queued for later")
                 except Exception as e:
-                    logger.exception(f"ProcessQueue: Handler for {action} failed (id={process['id']}): {e}")
-                    self.mark_failed(process['id'])
+                    logger.exception(f"ProcessQueue: Handler for {action} failed (id={process_id}): {e}")
+                    self._finish(process_id, 'failed')
                 finally:
                     if not preempted:
-                        self.clear_runtime_context(process['id'])
-                    self._cancel_requested.discard(process['id'])
+                        self.clear_runtime_context(process_id)
+                    self._cancel_requested.discard(process_id)
                     self._current_process = None
                     self._current_started = None
 
@@ -435,8 +350,7 @@ class ProcessQueue(commands.Cog):
                 await asyncio.sleep(1)
 
     def _warn_unhandled(self):
-        self.cursor.execute("SELECT id, action FROM process_queue WHERE status = 'queued'")
-        for process_id, action in self.cursor.fetchall():
+        for process_id, action in self.conn.execute("SELECT id, action FROM process_queue WHERE status = 'queued'"):
             if action not in self._handlers and process_id not in self._unhandled_warned:
                 self._unhandled_warned.add(process_id)
                 logger.warning(f"ProcessQueue: No handler registered for action '{action}' "
@@ -449,28 +363,21 @@ class ProcessQueue(commands.Cog):
 
         Called from on_ready. The processor will pick them up automatically.
         """
-        self.cursor.execute("""
-            UPDATE process_queue
-            SET status = 'queued'
-            WHERE status = 'active'
-        """)
-        recovered = self.cursor.rowcount
-        self.conn.commit()
-
+        recovered = self._write("UPDATE process_queue SET status = 'queued' WHERE status = 'active'").rowcount
         if recovered > 0:
             logger.info(f"ProcessQueue: Recovered {recovered} interrupted process(es)")
-
-        return recovered
 
     async def _ensure_processor_started(self):
         """Recover interrupted work and start the processor if it isn't running.
         Idempotent — safe to call from both on_ready and cog_load."""
         if self._processor_task and not self._processor_task.done():
-            return  # Already started
+            return
         self.recover_interrupted()
         # Give other cogs a few seconds to (re-)register handlers before processing.
         await asyncio.sleep(self.HANDLER_GRACE_SECONDS)
-        await self.start_processor()
+        if self._processor_task is None or self._processor_task.done():
+            self._processor_task = asyncio.create_task(self._processor_loop())
+            logger.info("ProcessQueue: Processor task started")
 
     async def cog_load(self):
         # A hot reload (reload_extension) reruns setup() but never re-fires

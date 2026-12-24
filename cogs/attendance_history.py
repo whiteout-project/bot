@@ -19,13 +19,12 @@ logger = logging.getLogger(__name__)
 ATTENDANCE_DB = "db/attendance.sqlite"
 USERS_DB = "db/users.sqlite"
 
-# Status -> (icon, label). Mirrors the review legend.
-_STATUS = {
-    "present": ("verifiedIcon", "Present"),
-    "absent": ("deniedIcon", "Absent"),
-    "registered": ("hourglassIcon", "Registered"),
-    "needs_review": ("warnIcon", "Needs review"),
-    "no_match": ("warnIcon", "Unmatched"),
+_STATUS_ICONS = {
+    "present": "verifiedIcon",
+    "absent": "deniedIcon",
+    "registered": "hourglassIcon",
+    "needs_review": "warnIcon",
+    "no_match": "warnIcon",
 }
 # Event types that have a sign-up phase, so present/(present+absent) is a
 # meaningful attendance ratio. Others (Showdown) are plain participation counts.
@@ -77,6 +76,18 @@ def _relative(ts_iso) -> str:
 
 # ── queries ────────────────────────────────────────────────────────────────
 
+def roster_names(fids: list[int], alliance_id) -> tuple[dict[int, str], set[int]]:
+    """The current nicknames of these players, and which of them are in the alliance now."""
+    try:
+        with sqlite3.connect(USERS_DB, timeout=30.0) as conn:
+            rows = conn.execute(f"SELECT fid, nickname, alliance FROM users WHERE fid IN ({','.join('?' * len(fids))})",
+                                fids).fetchall()
+    except sqlite3.OperationalError:
+        return {}, set()
+    return ({fid: nickname for fid, nickname, _ in rows},
+            {fid for fid, _, alliance in rows if str(alliance) == str(alliance_id)})
+
+
 def history_players(alliance_id: int) -> list[dict]:
     """Players with at least one matched attendance record under this alliance
     (lookup by ID, so former/transferred members are included). Returns dicts
@@ -93,31 +104,13 @@ def history_players(alliance_id: int) -> list[dict]:
             ).fetchall()
     except sqlite3.OperationalError:
         return []
-    if not rows:
-        return []
-
-    fids = [int(r[0]) for r in rows]
-    nick_by_fid: dict[int, str] = {}
-    current: set[int] = set()
-    try:
-        with sqlite3.connect(USERS_DB, timeout=30.0) as conn:
-            placeholders = ",".join("?" * len(fids))
-            for fid, nick, alliance in conn.execute(
-                f"SELECT fid, nickname, alliance FROM users WHERE fid IN ({placeholders})",
-                fids,
-            ).fetchall():
-                nick_by_fid[fid] = nick or ""
-                if str(alliance) == str(alliance_id):
-                    current.add(fid)
-    except sqlite3.OperationalError:
-        pass
-
+    nicknames, current = roster_names([int(r[0]) for r in rows], alliance_id)
     players = []
     for pid, count, last, last_name in rows:
         fid = int(pid)
         players.append({
             "fid": fid,
-            "nickname": nick_by_fid.get(fid) or last_name or f"ID {fid}",
+            "nickname": nicknames.get(fid) or last_name or f"ID {fid}",
             "current": fid in current,
             "events": count,
             "last": last,
@@ -149,21 +142,13 @@ def player_timeline(alliance_id: int, fid: int) -> list[dict]:
 
 
 def player_power(fid: int) -> dict:
-    out = {"nickname": None, "alliance": None, "power": None, "power_at": None,
-           "combat_power": None, "combat_power_at": None}
+    columns = ("nickname", "alliance", "power", "power_updated_at", "combat_power", "combat_power_updated_at")
     try:
         with sqlite3.connect(USERS_DB, timeout=30.0) as conn:
-            row = conn.execute(
-                "SELECT nickname, alliance, power, power_updated_at, combat_power, "
-                "combat_power_updated_at FROM users WHERE fid = ?",
-                (fid,),
-            ).fetchone()
+            row = conn.execute(f"SELECT {', '.join(columns)} FROM users WHERE fid = ?", (fid,)).fetchone()
     except sqlite3.OperationalError:
-        return out
-    if row:
-        (out["nickname"], out["alliance"], out["power"], out["power_at"],
-         out["combat_power"], out["combat_power_at"]) = row
-    return out
+        row = None
+    return dict(zip(columns, row)) if row else {}
 
 
 def summarize(timeline: list[dict]) -> dict:
@@ -171,17 +156,11 @@ def summarize(timeline: list[dict]) -> dict:
     others report a participation count."""
     by_type: dict[str, dict] = {}
     for r in timeline:
-        et = r["event_type"]
-        d = by_type.setdefault(et, {"present": 0, "absent": 0, "other": 0,
-                                    "points": 0, "count": 0})
+        d = by_type.setdefault(r["event_type"], {"present": 0, "absent": 0, "points": 0, "count": 0})
         d["count"] += 1
-        d["points"] += r["points"] or 0
-        if r["status"] == "present":
-            d["present"] += 1
-        elif r["status"] == "absent":
-            d["absent"] += 1
-        else:
-            d["other"] += 1
+        d["points"] += r["points"]
+        if r["status"] in ("present", "absent"):
+            d[r["status"]] += 1
     return by_type
 
 
@@ -226,9 +205,8 @@ class HistoryPlayerSelectView(ui_v2.MenuLayout):
                   ui_v2.separator(), ui_v2.row(*buttons))
 
     async def search(self, interaction: discord.Interaction, wanted: str):
-        self.filter_text, self.page = wanted, 0
-        self._build()
-        await self.display(interaction)
+        self.filter_text = wanted
+        await self._on_page(interaction, 0)
 
     async def _on_page(self, interaction: discord.Interaction, page: int):
         self.page = page
@@ -281,9 +259,6 @@ class PlayerHistoryView(ui_v2.MenuLayout):
         return self.power.get("nickname") or (
             self.timeline[0]["player_name"] if self.timeline else f"ID {self.fid}")
 
-    def _event_types(self) -> list[str]:
-        return list(dict.fromkeys(r["event_type"] for r in self.timeline))
-
     def _summary_lines(self) -> list[str]:
         summary = summarize(self.timeline)
         lines = []
@@ -299,7 +274,7 @@ class PlayerHistoryView(ui_v2.MenuLayout):
         return lines or ["No attendance yet."]
 
     def _record_line(self, r: dict) -> str:
-        icon = getattr(theme, _STATUS.get(r["status"], ("listIcon", ""))[0], "")
+        icon = getattr(theme, _STATUS_ICONS.get(r["status"], "listIcon"))
         line = (f"`{_fmt_date(r['event_date'])}` {icon} "
                 f"{_event_label(r['event_type'], r['event_subtype'], r.get('session_name'))}")
         if r["points"]:
@@ -314,7 +289,7 @@ class PlayerHistoryView(ui_v2.MenuLayout):
         for icon, name, key in ((theme.chartIcon, "Power", "power"), (theme.shieldIcon, "Combat Power", "combat_power")):
             if self.power.get(key) is not None:
                 about.append(f"{icon} **{name}:** {_compact_power(self.power[key])}"
-                             f"{_relative(self.power[f'{key}_at'])}")
+                             f"{_relative(self.power[f'{key}_updated_at'])}")
 
         records = [r for r in self.timeline if self.event_filter in (None, r["event_type"])]
         pages = max(1, -(-len(records) // self.PAGE_SIZE))
@@ -325,7 +300,7 @@ class PlayerHistoryView(ui_v2.MenuLayout):
             ui_v2.separator(),
             ui_v2.text("\n".join(self._summary_lines())),
         ]
-        types = self._event_types()
+        types = list(dict.fromkeys(r["event_type"] for r in self.timeline))
         if shown:
             blocks += [ui_v2.separator(), ui_v2.listing([self._record_line(r) for r in shown], "more", 2000),
                        ui_v2.note(f"{theme.verifiedIcon} present · {theme.deniedIcon} absent · "
@@ -335,24 +310,17 @@ class PlayerHistoryView(ui_v2.MenuLayout):
                 discord.SelectOption(label="All events", value="__all__", default=self.event_filter is None),
                 *(discord.SelectOption(label=_event_label(t, None)[:100], value=t, default=t == self.event_filter)
                   for t in types[:24])], self._on_filter))
-        self.show(*blocks, *ui_v2.pager(self.page, pages, self._prev, self._next), ui_v2.separator(),
-                  ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
+        blocks += ui_v2.pager(self.page, pages, lambda i: self._go(i, self.page - 1),
+                              lambda i: self._go(i, self.page + 1))
+        self.show(*blocks, ui_v2.separator(),
+                  ui_v2.row(ui_v2.button("Back", self.parent.display, emoji=theme.backIcon)))
 
     async def _on_filter(self, interaction: discord.Interaction):
         value = interaction.data["values"][0]
-        self.event_filter, self.page = None if value == "__all__" else value, 0
+        self.event_filter = None if value == "__all__" else value
+        await self._go(interaction, 0)
+
+    async def _go(self, interaction: discord.Interaction, page: int):
+        self.page = page
         self._build()
         await self.display(interaction)
-
-    async def _prev(self, interaction: discord.Interaction):
-        self.page -= 1
-        self._build()
-        await self.display(interaction)
-
-    async def _next(self, interaction: discord.Interaction):
-        self.page += 1
-        self._build()
-        await self.display(interaction)
-
-    async def _back(self, interaction: discord.Interaction):
-        await self.parent.display(interaction)

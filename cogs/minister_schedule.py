@@ -5,14 +5,15 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import asyncio
+import functools
 import sqlite3
 import logging
 from datetime import datetime
 from .pimp_my_bot import count_text, require_global_admin, theme
 from . import minister_reminders, ui_v2
 from .minister_signup import (
-    DAY_CHANNEL_CONTEXTS, DAYS, alliance_name, apply_new_setup_defaults, book_slot, booking_text, ensure_signup_schema,
-    free_day, free_slot, get_reference, list_booked_line, list_style, member_alliance, normalise_tag, player_name,
+    DAY_CHANNEL_CONTEXTS, DAYS, alliance_name, apply_new_setup_defaults, book_slot, booked_time, booking_text,
+    ensure_signup_schema, free_day, free_slot, get_reference, list_booked_line, list_style, member_alliance, normalise_tag, player_name,
     player_tag, remove_reference, scope_minister_tables, set_reference, upsert_player,
 )
 from .permission_handler import PermissionManager
@@ -35,6 +36,14 @@ LOG_CHANNEL_TYPES = [
     discord.ChannelType.private_thread,
     discord.ChannelType.stage_voice,
 ]
+
+
+def connect(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=30.0, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
 
 def time_slots(slot_mode: int) -> list[str]:
     if slot_mode == 0:
@@ -62,6 +71,49 @@ def booking_tag(conn: sqlite3.Connection, fid: int, typed: str | None) -> str | 
     return player_tag(conn, fid)
 
 
+async def in_server(interaction: discord.Interaction) -> bool:
+    if interaction.guild is None:
+        await ui_v2.tell(interaction, f"{theme.deniedIcon} This command must be used in a server, not in DMs.")
+        return False
+    return True
+
+
+async def may_use(interaction: discord.Interaction) -> bool:
+    if not await in_server(interaction):
+        return False
+    if not PermissionManager.is_admin(interaction.user.id)[0]:
+        await ui_v2.tell(interaction, "You do not have permission to use this command.")
+        return False
+    return True
+
+
+def suggests(problem: str):
+    """An autocomplete whose method returns (label, value) options. An error is logged as `problem`."""
+    def decorate(method):
+        @functools.wraps(method)
+        async def autocomplete(self, interaction: discord.Interaction, current: str):
+            try:
+                return [app_commands.Choice(name=label, value=value)
+                        for label, value in method(self, interaction, current)[:25]]
+            except Exception as e:
+                logger.error(f"{problem}: {e}")
+                print(f"{problem}: {e}")
+                return []
+        return autocomplete
+    return decorate
+
+
+def matching(options, current: str) -> list[tuple]:
+    return [option for option in options if current.lower() in option[0].lower()]
+
+
+def picked_day(interaction: discord.Interaction) -> str | None:
+    """The day filled in for the command so far. None in DMs."""
+    if interaction.guild is None:
+        return None
+    return next((option["value"] for option in interaction.data.get("options", [])
+                 if option["name"] == "appointment_type"), None)
+
 
 async def send_text(interaction: discord.Interaction, text: str):
     await send_page(interaction, ui_v2.page(ui_v2.text(text)))
@@ -83,23 +135,11 @@ def clear_page(conn: sqlite3.Connection, interaction: discord.Interaction, day: 
 class MinisterSchedule(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.users_conn = sqlite3.connect('db/users.sqlite', timeout=30.0, check_same_thread=False)
-        self.users_cursor = self.users_conn.cursor()
-        self.settings_conn = sqlite3.connect('db/settings.sqlite', timeout=30.0, check_same_thread=False)
-        self.settings_cursor = self.settings_conn.cursor()
-        self.alliance_conn = sqlite3.connect('db/alliance.sqlite', timeout=30.0, check_same_thread=False)
-        self.svs_conn = sqlite3.connect("db/svs.sqlite", timeout=30.0, check_same_thread=False)
-        self.svs_cursor = self.svs_conn.cursor()
-
-        # Enable WAL mode for better concurrent access
-        self.users_conn.execute("PRAGMA journal_mode=WAL")
-        self.users_conn.execute("PRAGMA synchronous=NORMAL")
-        self.settings_conn.execute("PRAGMA journal_mode=WAL")
-        self.settings_conn.execute("PRAGMA synchronous=NORMAL")
-        self.alliance_conn.execute("PRAGMA journal_mode=WAL")
-        self.alliance_conn.execute("PRAGMA synchronous=NORMAL")
-        self.svs_conn.execute("PRAGMA journal_mode=WAL")
-        self.svs_conn.execute("PRAGMA synchronous=NORMAL")
+        self.users_conn = connect('db/users.sqlite')
+        self.alliance_conn = connect('db/alliance.sqlite')
+        self.svs_conn = connect('db/svs.sqlite')
+        # Nothing else turns on WAL for the settings, and the file remembers it
+        connect('db/settings.sqlite').close()
 
         self.scope_waits_for_guilds = not scope_minister_tables(self.svs_conn)
         if not self.scope_waits_for_guilds:
@@ -133,233 +173,70 @@ class MinisterSchedule(commands.Cog):
     async def cog_unload(self):
         """Close database connections when cog is unloaded."""
         minister_reminders.stop()
-        try:
-            self.users_conn.close()
-            self.settings_conn.close()
-            self.alliance_conn.close()
-            self.svs_conn.close()
-        except Exception:
-            pass
+        for conn in (self.users_conn, self.alliance_conn, self.svs_conn):
+            conn.close()
 
     def post(self):
         return self.bot.get_cog("MinisterPost")
 
-    async def is_admin(self, user_id: int) -> bool:
-        is_admin, _ = PermissionManager.is_admin(user_id)
-        return is_admin
-
     async def log_change(self, guild_id: int, action_type: str, user, appointment_type: str = None, fid: int = None,
                         nickname: str = None, old_time: str = None, new_time: str = None,
                         alliance_name: str = None, additional_data: str = None, archive_id: int = None):
-        """
-        Log a change to the minister change history table.
-
-        Args:
-            action_type: Type of action (add, remove, reschedule, clear_all, time_slot_mode_change, archive_created)
-            user: Discord user object who made the change
-            appointment_type: Type of appointment (Construction Day, Research Day, etc.)
-            fid: User FID
-            nickname: User nickname
-            old_time: Previous time slot (for reschedule)
-            new_time: New time slot (for add/reschedule)
-            alliance_name: Alliance name
-            additional_data: JSON string with extra context
-            archive_id: Archive ID if this change is associated with an archive
-        """
+        """Saves a change for the change history. `additional_data` is JSON."""
         try:
-            timestamp = datetime.now().isoformat()
-            discord_user_id = user.id
-            discord_username = user.display_name
-
-            self.svs_cursor.execute("""
+            self.svs_conn.execute("""
                 INSERT INTO minister_change_history
                 (guild_id, archive_id, timestamp, discord_user_id, discord_username, action_type,
                  appointment_type, fid, nickname, old_time, new_time, alliance_name, additional_data)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (guild_id, archive_id, timestamp, discord_user_id, discord_username, action_type,
+            """, (guild_id, archive_id, datetime.now().isoformat(), user.id, user.display_name, action_type,
                   appointment_type, fid, nickname, old_time, new_time, alliance_name, additional_data))
-
             self.svs_conn.commit()
         except Exception as e:
             logger.error(f"Error logging change: {e}")
             print(f"Error logging change: {e}")
 
-    # Autocomplete handler for appointment type
-    async def appointment_autocomplete(self, interaction: discord.Interaction, current: str):
-        try:
-            choices = [discord.app_commands.Choice(name=day, value=day) for day in DAYS]
-            if current:
-                filtered_choices = [choice for choice in choices if current.lower() in choice.name.lower()]
-            else:
-                filtered_choices = choices
+    @suggests("Error in appointment type autocomplete")
+    def appointment_autocomplete(self, interaction: discord.Interaction, current: str):
+        return matching([(day, day) for day in DAYS], current)
 
-            return filtered_choices
-        except Exception as e:
-            logger.error(f"Error in appointment type autocomplete: {e}")
-            print(f"Error in appointment type autocomplete: {e}")
+    def _booked_fids(self, interaction: discord.Interaction) -> list[int]:
+        return [row[0] for row in self.svs_conn.execute(
+            "SELECT fid FROM appointments WHERE guild_id = ? AND appointment_type = ?",
+            (interaction.guild.id, picked_day(interaction)))]
+
+    @suggests("Autocomplete for fid failed")
+    def fid_autocomplete(self, interaction: discord.Interaction, current: str):
+        if not picked_day(interaction):
             return []
+        booked = set(self._booked_fids(interaction))
+        users = self.users_conn.execute("SELECT fid, nickname FROM users")
+        return matching([(f"{nickname} ({fid})", str(fid)) for fid, nickname in users if fid not in booked], current)
 
-    # Autocomplete handler for names
-    async def fid_autocomplete(self, interaction: discord.Interaction, current: str):
-        try:
-            # Fetch selected appointment type from interaction
-            appointment_type = next(
-                (option["value"] for option in interaction.data.get("options", []) if option["name"] == "appointment_type"),
-                None
-            )
-
-            if not appointment_type:
-                return []  # If no appointment type is selected, return an empty list
-
-            # Fetch all registered users
-            self.users_cursor.execute("SELECT fid, nickname FROM users")
-            users = self.users_cursor.fetchall()
-
-            if interaction.guild is None:
-                return []
-            guild_id = interaction.guild.id
-
-            # Fetch users already booked for the selected appointment type
-            self.svs_cursor.execute(
-                "SELECT fid FROM appointments WHERE guild_id = ? AND appointment_type=?",
-                (guild_id, appointment_type),
-            )
-            booked_fids = {row[0] for row in self.svs_cursor.fetchall()}  # Convert to a set for quick lookup
-
-            # Filter out booked users
-            available_choices = [
-                discord.app_commands.Choice(name=f"{nickname} ({fid})", value=str(fid))
-                for fid, nickname in users if fid not in booked_fids
-            ]
-
-            # Apply search filtering if the user is typing
-            if current:
-                filtered_choices = [choice for choice in available_choices if current.lower() in choice.name.lower()][:25]
-            else:
-                filtered_choices = available_choices[:25]
-
-            return filtered_choices
-        except Exception as e:
-            logger.error(f"Autocomplete for fid failed: {e}")
-            print(f"Autocomplete for fid failed: {e}")
+    @suggests("Autocomplete for registered fid failed")
+    def registered_fid_autocomplete(self, interaction: discord.Interaction, current: str):
+        if not picked_day(interaction):
             return []
+        return matching([(f"{self.booked_name(fid)} ({fid})", str(fid)) for fid in self._booked_fids(interaction)], current)
 
-    # Autocomplete handler for registered names
-    async def registered_fid_autocomplete(self, interaction: discord.Interaction, current: str):
-        try:
-            # Fetch selected appointment type from interaction
-            appointment_type = next(
-                (option["value"] for option in interaction.data.get("options", []) if option["name"] == "appointment_type"),
-                None
-            )
-
-            if not appointment_type:
-                return []
-
-            if interaction.guild is None:
-                return []
-            guild_id = interaction.guild.id
-
-            # Fetch users already booked for the selected appointment type
-            self.svs_cursor.execute(
-                "SELECT fid FROM appointments WHERE guild_id = ? AND appointment_type = ?",
-                (guild_id, appointment_type),
-            )
-            fids = [row[0] for row in self.svs_cursor.fetchall()]
-            if not fids:
-                return []
-
-            choices = [
-                discord.app_commands.Choice(name=f"{self.booked_name(fid)} ({fid})", value=str(fid))
-                for fid in fids
-            ]
-
-            # Apply search filtering if the user is typing
-            if current:
-                filtered_choices = [choice for choice in choices if current.lower() in choice.name.lower()][:25]
-            else:
-                filtered_choices = choices[:25]
-
-            return filtered_choices
-        except Exception as e:
-            logger.error(f"Autocomplete for registered fid failed: {e}")
-            print(f"Autocomplete for registered fid failed: {e}")
+    @suggests("Error in time autocomplete")
+    def time_autocomplete(self, interaction: discord.Interaction, current: str):
+        day = picked_day(interaction)
+        if not day:
             return []
-
-    # Autocomplete handler for time
-    async def time_autocomplete(self, interaction: discord.Interaction, current: str):
-        try:
-            appointment_type = next(
-                (option["value"] for option in interaction.data.get("options", []) if option["name"] == "appointment_type"),
-                None
-            )
-
-            if not appointment_type:
+        booked = self.booked_times(interaction.guild.id, day)
+        free = [time for time in day_slots(self.svs_conn, interaction.guild.id) if time not in booked]
+        if current:
+            hour, _, minute = current.partition(":")
+            if not (hour.isdigit() and minute.isdigit()):
                 return []
+            typed = f"{int(hour):02}:{int(minute):02}"
+            free = [time for time in free if time == typed]
+        return [(time, time) for time in free]
 
-            if interaction.guild is None:
-                return []
-            guild_id = interaction.guild.id
-
-            # Get booked times
-            self.svs_cursor.execute(
-                "SELECT time FROM appointments WHERE guild_id = ? AND appointment_type=?",
-                (guild_id, appointment_type),
-            )
-            booked_times = {row[0] for row in self.svs_cursor.fetchall()}
-
-            slots = day_slots(self.svs_conn, guild_id)
-            available_times = [time_slot for time_slot in slots if time_slot not in booked_times]
-
-            # Ensure user input is properly formatted (normalize input)
-            if current:
-                # Normalize single-digit hours (e.g., "1:00" -> "01:00")
-                parts = current.split(":")
-                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    formatted_input = f"{int(parts[0]):02}:{int(parts[1]):02}"
-                else:
-                    return []  # Invalid format
-
-                # Ensure input is valid for current slot mode
-                valid_times = set(slots)
-                if formatted_input not in valid_times:
-                    return []
-
-                # Filter choices based on input
-                filtered_choices = [
-                    discord.app_commands.Choice(name=time, value=time)
-                    for time in available_times if formatted_input in time
-                ][:25]
-            else:
-                filtered_choices = [
-                    discord.app_commands.Choice(name=time, value=time)
-                    for time in available_times
-                ][:25]
-
-            return filtered_choices
-        except Exception as e:
-            logger.error(f"Error in time autocomplete: {e}")
-            print(f"Error in time autocomplete: {e}")
-            return []
-
-    # Autocomplete handler for choices of what to show
-    async def choice_autocomplete(self, interaction: discord.Interaction, current: str):
-        try:
-            choices = [
-                discord.app_commands.Choice(name="Show full minister list", value="all"),
-                discord.app_commands.Choice(name="Show available slots only", value="available only")
-            ]
-
-            if current:
-                filtered_choices = [choice for choice in choices if current.lower() in choice.name.lower()]
-            else:
-                filtered_choices = choices
-
-            return filtered_choices
-        except Exception as e:
-            logger.error(f"Error in all_or_available autocomplete: {e}")
-            print(f"Error in all_or_available autocomplete: {e}")
-            return []
+    @suggests("Error in all_or_available autocomplete")
+    def choice_autocomplete(self, interaction: discord.Interaction, current: str):
+        return matching([("Show full minister list", "all"), ("Show available slots only", "available only")], current)
 
     def booked_times(self, guild_id: int, appointment_type: str) -> dict[str, tuple]:
         rows = self.svs_conn.execute(
@@ -369,26 +246,19 @@ class MinisterSchedule(commands.Cog):
         )
         return {time: (fid, alliance, tag) for time, fid, alliance, tag in rows}
 
-    # handler for looping through all times, reading current nicknames from the database
-    def generate_time_list(self, guild_id: int, booked_times):
-        """
-        Generates a list of time slots with their booking details.
-        """
+    def generate_time_list(self, guild_id: int, booked_times: dict[str, tuple]) -> list[str]:
+        """Every slot of the day with its booking."""
         time_list = []
-        booked_fids = {}
         style = list_style(self.svs_conn, guild_id)
-
         for time_slot in day_slots(self.svs_conn, guild_id):
-            booked_fid, booked_alliance, booked_tag = booked_times.get(time_slot, ("", "", None))
-            if booked_fid:
-                booked_nickname = player_name(self.svs_conn, self.users_conn, booked_fid) or f"ID: {booked_fid}"
-                label = booking_text(self.svs_conn, self.alliance_conn, booked_fid, booked_alliance, booked_tag)
-                time_list.append(list_booked_line(time_slot, label, booked_nickname, booked_fid, style))
-            else:
+            if time_slot not in booked_times:
                 time_list.append(f"`{time_slot}` - ")
-            booked_fids[time_slot] = booked_fid
-
-        return time_list, booked_fids
+                continue
+            fid, alliance, tag = booked_times[time_slot]
+            nickname = player_name(self.svs_conn, self.users_conn, fid) or f"ID: {fid}"
+            label = booking_text(self.svs_conn, self.alliance_conn, fid, alliance, tag)
+            time_list.append(list_booked_line(time_slot, label, nickname, fid, style))
+        return time_list
 
     def book_for_leader(self, guild_id: int, fid: int, appointment_type: str, time: str, alliance_id,
                         tag: str | None) -> None:
@@ -398,52 +268,15 @@ class MinisterSchedule(commands.Cog):
     def booked_name(self, fid: int) -> str:
         return player_name(self.svs_conn, self.users_conn, fid) or "Unknown"
 
-    # handler for looping through available times
-    def generate_available_time_list(self, guild_id: int, booked_times):
-        """
-        Generates a list of only available (non-booked) time slots.
-        """
-        time_list = []
-
-        for time_slot in day_slots(self.svs_conn, guild_id):
-            if time_slot not in booked_times:  # Only add unbooked slots
-                time_list.append(f"`{time_slot}` - ")
-
-        return time_list
-
-    def split_message_content(self, header: str, time_list: list, max_length: int = 1900) -> list:
-        """
-        Splits message content into chunks that fit within Discord's character limit.
-        Returns a list of message strings.
-        """
-        if not time_list:
-            return [header]
-
-        messages = []
-        current_lines = []
-        current_length = len(header) + 1  # for newline after header
-
+    def split_message_content(self, header: str, time_list: list[str], max_length: int = PART_LIMIT) -> list[str]:
+        """Messages of at most `max_length` characters that each start with the header."""
+        messages, message = [], header
         for line in time_list:
-            line_length = len(line) + 1
-            if current_length + line_length > max_length:
-                # Save current chunk
-                if current_lines:
-                    messages.append(header + "\n" + "\n".join(current_lines))
-                else:
-                    messages.append(header)
-                current_lines = [line]
-                current_length = len(header) + 1 + line_length
-            else:
-                current_lines.append(line)
-                current_length += line_length
-
-        # Add remaining lines
-        if current_lines:
-            messages.append(header + "\n" + "\n".join(current_lines))
-        elif not messages:
-            messages.append(header)
-
-        return messages
+            if len(message) + len(line) + 2 > max_length:
+                messages.append(message)
+                message = header
+            message += f"\n{line}"
+        return [*messages, message]
 
     async def save_channel(self, guild: discord.Guild, context: str, channel_id: int | None):
         """Moves a day's post or the log to another channel, or removes it. Bookings always stay."""
@@ -482,15 +315,59 @@ class MinisterSchedule(commands.Cog):
 
     async def log_and_clear_day(self, guild_id: int, appointment_type: str) -> int:
         booked = self.booked_times(guild_id, appointment_type)
-        time_list, _ = self.generate_time_list(guild_id, booked)
+        time_list = self.generate_time_list(guild_id, booked)
         header = f"**Previous {appointment_type} schedule** (before clearing):"
         post = self.post()
         if post is not None:
-            for index, chunk in enumerate(self.split_message_content(header, time_list, max_length=PART_LIMIT)):
-                title = f"Cleared {appointment_type}" if index == 0 else f"Cleared {appointment_type} (continued)"
+            for index, chunk in enumerate(self.split_message_content(header, time_list)):
+                title = f"Cleared {appointment_type}" + (" (continued)" if index else "")
                 await post.send_log(guild_id, title, chunk, color="emColor4")
         free_day(self.svs_conn, guild_id, appointment_type)
         return len(booked)
+
+    def check_new_booking(self, guild_id: int, appointment_type: str, fid: str, time: str, tag: str | None
+                          ) -> tuple[str, int, str, str | None]:
+        """The slot, alliance, name and tag for a new booking. Raises ValueError with what is wrong."""
+        slot_mode = get_reference(self.svs_conn, guild_id, "slot_mode") or 0
+        try:
+            hours, minutes = map(int, time.split(":"))
+        except ValueError:
+            raise ValueError("Invalid time format. Please use HH:MM (e.g., 08:00, 14:30).") from None
+        slot = f"{hours:02}:{minutes:02}"
+        if slot_mode == 0 and minutes not in {0, 30}:
+            raise ValueError("Invalid time. In Standard mode, appointments can only be booked at :00 or :30 (e.g., 08:00, 08:30).")
+        if slot_mode != 0 and minutes not in {0, 15, 45}:
+            raise ValueError("Invalid time. In Offset mode, appointments can only be booked at :00, :15, or :45 (e.g., 08:00, 08:15, 08:45).")
+        if slot not in time_slots(slot_mode):
+            raise ValueError(f"Invalid time slot `{slot}` for current slot mode.")
+
+        user = self.users_conn.execute("SELECT alliance, nickname FROM users WHERE fid=?", (fid,)).fetchone()
+        if not user:
+            raise ValueError(f"This ID {fid} is not registered.")
+        alliance_id, nickname = user
+        if not alliance_name(self.alliance_conn, alliance_id):
+            raise ValueError("Alliance not found for this user.")
+        tag = booking_tag(self.svs_conn, int(fid), tag)
+
+        booked_at = booked_time(self.svs_conn, guild_id, int(fid), appointment_type)
+        if booked_at:
+            raise ValueError(f"{nickname} already has an appointment for {appointment_type} at {booked_at}.")
+        booking = self.booked_times(guild_id, appointment_type).get(slot)
+        if booking:
+            other = self.users_conn.execute("SELECT nickname FROM users WHERE fid=?", (booking[0],)).fetchone()
+            raise ValueError(f"The time {slot} for {appointment_type} is already taken by {other[0] if other else 'Unknown'}.")
+        return slot, alliance_id, nickname, tag
+
+    async def answer_change(self, interaction: discord.Interaction, appointment_type: str, fid: int, alliance_id: int,
+                            old_time: str | None, new_time: str | None, tag: str | None, text: str):
+        """Logs a change that a command made, answers, then updates the day post."""
+        post = self.post()
+        if post is not None:
+            await post.record_change(interaction.guild.id, interaction.user, appointment_type, fid, alliance_id, old_time,
+                                     new_time, alliance_tag=tag, refresh=False)
+        await send_text(interaction, f"{theme.verifiedIcon} {text}")
+        if post is not None:
+            await post.refresh_days(interaction.guild.id, [appointment_type])
 
     @discord.app_commands.command(name='minister_add', description='Book an appointment slot for a user.')
     @app_commands.rename(fid='id')
@@ -498,102 +375,22 @@ class MinisterSchedule(commands.Cog):
     @app_commands.describe(tag="Alliance tag, 3 letters or digits. Leave empty to keep the player's last tag")
     async def minister_add(self, interaction: discord.Interaction, appointment_type: str, fid: str, time: str,
                            tag: str | None = None):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
+        if not await may_use(interaction):
             return
-        if not await self.is_admin(interaction.user.id):
-            await interaction.response.send_message("You do not have permission to use this command.", ephemeral=True)
-            return
-
         await interaction.response.defer(ephemeral=True)
         guild_id = interaction.guild.id
 
         try:
             if not await self.has_channels(interaction, f"{appointment_type} channel", LOG_CHANNEL):
                 return
-
-            slot_mode = get_reference(self.svs_conn, guild_id, "slot_mode") or 0
-
-            # Normalize time input to always be HH:MM format
             try:
-                hours, minutes = map(int, time.split(":"))
-                normalized_time = f"{hours:02}:{minutes:02}"
-            except ValueError:
-                await send_text(interaction, "Invalid time format. Please use HH:MM (e.g., 08:00, 14:30).")
+                slot, alliance_id, nickname, booked_tag = self.check_new_booking(guild_id, appointment_type, fid, time, tag)
+            except ValueError as problem:
+                await send_text(interaction, str(problem))
                 return
-
-            # Validate time based on slot mode
-            if slot_mode == 0:
-                # Standard mode: only 0 and 30 minutes
-                if minutes not in {0, 30}:
-                    await send_text(interaction, "Invalid time. In Standard mode, appointments can only be booked at :00 or :30 (e.g., 08:00, 08:30).")
-                    return
-            else:
-                # Offset mode: 0, 15, and 45 minutes
-                if minutes not in {0, 15, 45}:
-                    await send_text(interaction, "Invalid time. In Offset mode, appointments can only be booked at :00, :15, or :45 (e.g., 08:00, 08:15, 08:45).")
-                    return
-
-            # Validate time is in valid slot list for current mode
-            valid_slots = time_slots(slot_mode)
-            if normalized_time not in valid_slots:
-                await send_text(interaction, f"Invalid time slot `{normalized_time}` for current slot mode.")
-                return
-
-            # Retrieve alliance_id based on fid
-            self.users_cursor.execute("SELECT alliance, nickname FROM users WHERE fid=?", (fid,))
-            user_data = self.users_cursor.fetchone()
-
-            if not user_data:
-                await send_text(interaction, f"This ID {fid} is not registered.")
-                return
-
-            alliance_id, nickname = user_data
-
-            booked_alliance = alliance_name(self.alliance_conn, alliance_id)
-            if not booked_alliance:
-                await send_text(interaction, "Alliance not found for this user.")
-                return
-
-            try:
-                booked_tag = booking_tag(self.svs_conn, int(fid), tag)
-            except ValueError as error:
-                await send_text(interaction, str(error))
-                return
-
-            # Check if the user is already booked for the same appointment type
-            self.svs_cursor.execute(
-                "SELECT time FROM appointments WHERE guild_id=? AND fid=? AND appointment_type=?",
-                (guild_id, fid, appointment_type),
-            )
-            existing_booking = self.svs_cursor.fetchone()
-            if existing_booking:
-                await send_text(interaction, f"{nickname} already has an appointment for {appointment_type} at {existing_booking[0]}.")
-                return
-
-            # Check if the time is already booked for this appointment type
-            self.svs_cursor.execute(
-                "SELECT fid FROM appointments WHERE guild_id=? AND appointment_type=? AND time=?",
-                (guild_id, appointment_type, normalized_time),
-            )
-            conflicting_booking = self.svs_cursor.fetchone()
-            if conflicting_booking:
-                booked_fid = conflicting_booking[0]
-                self.users_cursor.execute("SELECT nickname FROM users WHERE fid=?", (booked_fid,))
-                booked_user = self.users_cursor.fetchone()
-                booked_nickname = booked_user[0] if booked_user else "Unknown"
-                await send_text(interaction, f"The time {normalized_time} for {appointment_type} is already taken by {booked_nickname}.")
-                return
-
-            self.book_for_leader(guild_id, int(fid), appointment_type, normalized_time, alliance_id, booked_tag)
-            post = self.post()
-            if post is not None:
-                await post.record_change(guild_id, interaction.user, appointment_type, int(fid), alliance_id, None,
-                                         normalized_time, alliance_tag=booked_tag, refresh=False)
-            await send_text(interaction, f"{theme.verifiedIcon} Added {nickname} to {appointment_type} at {normalized_time}.")
-            if post is not None:
-                await post.refresh_days(guild_id, [appointment_type])
+            self.book_for_leader(guild_id, int(fid), appointment_type, slot, alliance_id, booked_tag)
+            await self.answer_change(interaction, appointment_type, int(fid), alliance_id, None, slot, booked_tag,
+                                     f"Added {nickname} to {appointment_type} at {slot}.")
 
         except Exception as e:
             logger.error(f"minister_add unexpected error: {e}")
@@ -604,12 +401,7 @@ class MinisterSchedule(commands.Cog):
     @app_commands.rename(fid='id')
     @app_commands.autocomplete(appointment_type=appointment_autocomplete, fid=registered_fid_autocomplete)
     async def minister_remove(self, interaction: discord.Interaction, appointment_type: str, fid: str):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
-            return
-        if not await self.is_admin(interaction.user.id):
-            await interaction.response.send_message("You do not have permission to use this command.", ephemeral=True)
+        if not await may_use(interaction):
             return
         await interaction.response.defer(ephemeral=True)
         guild_id = interaction.guild.id
@@ -628,14 +420,8 @@ class MinisterSchedule(commands.Cog):
                 return
             old_time, booked_tag = booking
             free_slot(self.svs_conn, guild_id, int(fid), appointment_type)
-            post = self.post()
-            if post is not None:
-                await post.record_change(guild_id, interaction.user, appointment_type, int(fid),
-                                         member_alliance(self.users_conn, int(fid)), old_time, None,
-                                         alliance_tag=booked_tag, refresh=False)
-            await send_text(interaction, f"{theme.verifiedIcon} Removed {nickname} from {appointment_type}.")
-            if post is not None:
-                await post.refresh_days(guild_id, [appointment_type])
+            await self.answer_change(interaction, appointment_type, int(fid), member_alliance(self.users_conn, int(fid)),
+                                     old_time, None, booked_tag, f"Removed {nickname} from {appointment_type}.")
 
         except Exception as e:
             logger.error(f"minister_remove error: {e}")
@@ -645,12 +431,7 @@ class MinisterSchedule(commands.Cog):
     @discord.app_commands.command(name='minister_clear_all', description='Cancel all appointments for a selected appointment type.')
     @app_commands.autocomplete(appointment_type=appointment_autocomplete)
     async def minister_clear_all(self, interaction: discord.Interaction, appointment_type: str):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
-            return
-        if not await self.is_admin(interaction.user.id):
-            await interaction.response.send_message("You do not have permission to use this command.", ephemeral=True)
+        if not await may_use(interaction):
             return
         await interaction.response.defer(ephemeral=True)
         if not await self.has_channels(interaction, LOG_CHANNEL):
@@ -684,26 +465,22 @@ class MinisterSchedule(commands.Cog):
         all_or_available="Show full schedule or only available slots.",
     )
     async def minister_list(self, interaction: discord.Interaction, appointment_type: str, all_or_available: str):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
+        if not await in_server(interaction):
             return
         try:
             await interaction.response.defer()
             guild_id = interaction.guild.id
 
-            # Fetch the booked times for the specific appointment type
             booked_times = self.booked_times(guild_id, appointment_type)
 
             if all_or_available == "all":
-                time_list, _ = self.generate_time_list(guild_id, booked_times)
-
-                for index, chunk in enumerate(self.split_message_content("", time_list, max_length=PART_LIMIT)):
+                time_list = self.generate_time_list(guild_id, booked_times)
+                for index, chunk in enumerate(self.split_message_content("", time_list)):
                     title = f"Schedule for {appointment_type}" + (" (continued)" if index else "")
                     await send_page(interaction, ui_v2.post(title, chunk.removeprefix("\n")))
 
             elif all_or_available == "available only":
-                available_slots = self.generate_available_time_list(guild_id, booked_times)
+                available_slots = [f"`{slot}` - " for slot in day_slots(self.svs_conn, guild_id) if slot not in booked_times]
                 if available_slots:
                     await send_page(interaction, ui_v2.post(f"Free slots on {appointment_type}", "\n".join(available_slots)))
                 else:
@@ -717,9 +494,7 @@ class MinisterSchedule(commands.Cog):
     @discord.app_commands.command(name='minister_archive_save', description='Save current minister schedule to an archive (Global Admin only)')
     @app_commands.describe(name="Optional name for the archive (defaults to current date)")
     async def minister_archive_save(self, interaction: discord.Interaction, name: str = None):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
+        if not await in_server(interaction):
             return
         if not await require_global_admin(interaction, "Only Global Admins can save archives."):
             return
@@ -729,43 +504,25 @@ class MinisterSchedule(commands.Cog):
 
     @discord.app_commands.command(name='minister_archive_list', description='View all saved minister archives (Global Admin only)')
     async def minister_archive_list(self, interaction: discord.Interaction):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
+        if not await in_server(interaction):
             return
         await interaction.response.defer(ephemeral=True)
         await self.bot.get_cog("MinisterArchive").show_archive_menu(interaction)
 
-    async def archive_id_autocomplete(self, interaction: discord.Interaction, current: str):
-        """Autocomplete for archive IDs"""
-        try:
-            if interaction.guild is None:
-                return []
-            # Get all archives
-            self.svs_cursor.execute("""
-                SELECT archive_id, archive_name, created_at
-                FROM minister_archives
-                WHERE guild_id = ?
-                ORDER BY created_at DESC
-                LIMIT 25
-            """, (interaction.guild.id,))
-            archives = self.svs_cursor.fetchall()
-
-            choices = []
-            for archive_id, archive_name, created_at in archives:
-                created_date = datetime.fromisoformat(created_at).strftime("%Y-%m-%d")
-                label = f"{archive_name} ({created_date})"
-
-                if current and current.lower() not in label.lower():
-                    continue
-
-                choices.append(discord.app_commands.Choice(name=label[:100], value=archive_id))
-
-            return choices[:25]
-        except Exception as e:
-            logger.error(f"Error in archive autocomplete: {e}")
-            print(f"Error in archive autocomplete: {e}")
+    @suggests("Error in archive autocomplete")
+    def archive_id_autocomplete(self, interaction: discord.Interaction, current: str):
+        if interaction.guild is None:
             return []
+        archives = self.svs_conn.execute("""
+            SELECT archive_id, archive_name, created_at
+            FROM minister_archives
+            WHERE guild_id = ?
+            ORDER BY created_at DESC
+            LIMIT 25
+        """, (interaction.guild.id,))
+        options = [(f"{name} ({datetime.fromisoformat(created_at):%Y-%m-%d})", archive_id)
+                   for archive_id, name, created_at in archives]
+        return [(label[:100], archive_id) for label, archive_id in matching(options, current)]
 
     @discord.app_commands.command(name='minister_archive_history', description='View change history for minister appointments (Global Admin only)')
     @app_commands.describe(
@@ -781,9 +538,7 @@ class MinisterSchedule(commands.Cog):
         appointment_type: str = None,
         discord_user: discord.User = None
     ):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} This command must be used in a server, not in DMs.", ephemeral=True)
+        if not await in_server(interaction):
             return
         if not await require_global_admin(interaction, "Only Global Admins can view the change history."):
             return

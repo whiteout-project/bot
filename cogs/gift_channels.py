@@ -3,10 +3,10 @@
 import discord
 
 from . import ui_v2
+from .gift_redemption import HISTORY_SCAN_LIMIT, get_summary_settings, set_summary_settings
 from .gift_views import member_counts
 from .pimp_my_bot import theme, menu_timeout, count_text
 
-SCAN_LIMIT = 75  # messages, see gift_redemption.scan_historical_messages
 RESULTS = (("success", "Redeemed", "verifiedIcon"), ("already", "Already Redeemed", "giftIcon"),
            ("failed", "Failed", "deniedIcon"))
 
@@ -64,7 +64,6 @@ class AllianceGiftSettingsView(ui_v2.MenuLayout):
         return dict(self.cog.cursor.fetchall())
 
     def _results(self) -> dict:
-        from .gift_redemption import get_summary_settings
         return get_summary_settings(self.cog, self.alliance_id)
 
     # --- Screens ---
@@ -84,7 +83,7 @@ class AllianceGiftSettingsView(ui_v2.MenuLayout):
             *(self._overview() if self.alliance_id is None else self._settings()),
             *([ui_v2.text(notice)] if notice else []),
             ui_v2.separator(),
-            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
+            ui_v2.row(ui_v2.button("Back", self.cog.show_settings_menu, emoji=theme.backIcon)))
 
     def _overview(self) -> list:
         if not self.alliances:
@@ -119,7 +118,7 @@ class AllianceGiftSettingsView(ui_v2.MenuLayout):
             ui_v2.row(channel_picker),
             ui_v2.note("Follow the official WOS #giftcodes channel there to get new codes quickly"),
             ui_v2.setting_row(theme.searchIcon, "Channel History",
-                              f"Look for codes in the last {SCAN_LIMIT} messages",
+                              f"Look for codes in the last {HISTORY_SCAN_LIMIT} messages",
                               ui_v2.button("Scan", self._confirm_scan, style=discord.ButtonStyle.primary,
                                            disabled=not channel)),
             ui_v2.separator(),
@@ -147,9 +146,6 @@ class AllianceGiftSettingsView(ui_v2.MenuLayout):
         self.page = page
         await self.refresh(interaction)
 
-    async def _back(self, interaction: discord.Interaction):
-        await self.cog.show_settings_menu(interaction)
-
     # --- Changes ---
 
     async def _all_on(self, interaction: discord.Interaction):
@@ -176,7 +172,6 @@ class AllianceGiftSettingsView(ui_v2.MenuLayout):
         await self.refresh(interaction)
 
     async def _toggle_results(self, interaction: discord.Interaction):
-        from .gift_redemption import set_summary_settings
         results = self._results()
         changes = {"enabled": not results["enabled"]}
         # Sensible default on first enable: list the failed players (the ones that need action).
@@ -186,7 +181,6 @@ class AllianceGiftSettingsView(ui_v2.MenuLayout):
         await self.refresh(interaction)
 
     async def _pick_results(self, interaction: discord.Interaction):
-        from .gift_redemption import set_summary_settings
         picked = interaction.data["values"]
         set_summary_settings(self.cog, self.alliance_id, **{key: key in picked for key, _, _ in RESULTS})
         await self.refresh(interaction)
@@ -196,17 +190,14 @@ class AllianceGiftSettingsView(ui_v2.MenuLayout):
     async def _confirm_scan(self, interaction: discord.Interaction):
         self.show(
             ui_v2.header(theme.searchIcon, "Scan Channel History"),
-            ui_v2.text(f"The bot looks for gift codes in the last {SCAN_LIMIT} messages of "
+            ui_v2.text(f"The bot looks for gift codes in the last {HISTORY_SCAN_LIMIT} messages of "
                        f"<#{self._channels()[self.alliance_id]}>, checks them, and posts the results there."),
             ui_v2.note("Works best in a channel that is only used for gift codes"),
             ui_v2.separator(),
-            ui_v2.row(ui_v2.button("Back", self._cancel_scan, emoji=theme.backIcon),
+            ui_v2.row(ui_v2.button("Back", self.refresh, emoji=theme.backIcon),
                       ui_v2.button("Start Scan", self._scan, emoji=theme.searchIcon,
                                    style=discord.ButtonStyle.success)))
         await self.display(interaction)
-
-    async def _cancel_scan(self, interaction: discord.Interaction):
-        await self.refresh(interaction)
 
     async def _scan(self, interaction: discord.Interaction):
         channel = self.cog.bot.get_channel(self._channels().get(self.alliance_id))
@@ -218,23 +209,23 @@ class AllianceGiftSettingsView(ui_v2.MenuLayout):
         await self.display(interaction)
 
         found = await self.cog.scan_historical_messages(channel, self.alliance_id)
-        checked = list(found.get("validation_results", {}).values())
+        checked = list(found['validation_results'].values())
         counts = [
             (theme.verifiedIcon, "New and working", checked.count(True)),
             (theme.deniedIcon, "New but invalid", checked.count(False)),
-            (theme.verifiedIcon, "Already known, working", len(found.get("existing_valid", []))),
-            (theme.deniedIcon, "Already known, invalid", len(found.get("existing_invalid", []))),
-            (theme.warnIcon, "Still being checked", checked.count(None) + len(found.get("existing_pending", []))),
+            (theme.verifiedIcon, "Already known, working", len(found['existing_valid'])),
+            (theme.deniedIcon, "Already known, invalid", len(found['existing_invalid'])),
+            (theme.warnIcon, "Still being checked", checked.count(None) + len(found['existing_pending'])),
         ]
-        total = found.get("total_codes_found", 0)
+        total = found['total_codes_found']
         self.show(
             ui_v2.header(theme.verifiedIcon, "Scan Complete"),
             ui_v2.text(f"Found **{count_text(total, 'gift code')}** in "
-                       f"{count_text(found.get('messages_scanned', 0), 'message')} in {channel.mention}."),
+                       f"{count_text(found['messages_scanned'], 'message')} in {channel.mention}."),
             *([ui_v2.separator(),
                ui_v2.text("\n".join(f"{icon} **{label}:** {count}" for icon, label, count in counts if count)),
                ui_v2.note("The channel has the full results")] if total else []),
             ui_v2.separator(),
-            ui_v2.row(ui_v2.button("Back", self._cancel_scan, emoji=theme.backIcon)),
+            ui_v2.row(ui_v2.button("Back", self.refresh, emoji=theme.backIcon)),
             color=theme.emColor3)
         await self.display(interaction)

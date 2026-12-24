@@ -26,6 +26,34 @@ TIER_GLOBAL = 'global'
 TIER_SERVER = 'server'
 TIER_ALLIANCE = 'alliance'
 TIER_NONE = 'none'
+TIER_NAMES = {TIER_OWNER: "Bot Owner", TIER_GLOBAL: "Global Admin", TIER_SERVER: "Server Admin",
+              TIER_ALLIANCE: "Alliance Admin", TIER_NONE: "No access"}
+
+
+def _tier_of(is_initial, is_owner, alliance_count) -> str:
+    if is_owner:
+        return TIER_OWNER
+    if is_initial:
+        return TIER_GLOBAL
+    return TIER_ALLIANCE if alliance_count else TIER_SERVER
+
+
+def _check_tier(tier: str, alliance_ids, unknown_text: str):
+    if tier not in (TIER_GLOBAL, TIER_SERVER, TIER_ALLIANCE):
+        raise ValueError(f"{unknown_text}: {tier}")
+    if tier == TIER_ALLIANCE and not alliance_ids:
+        raise ValueError("Alliance tier requires at least one alliance_id")
+
+
+def _alliance_count_text(count: int) -> str:
+    return f"{count} alliance{'s' if count != 1 else ''}"
+
+
+def tier_text(grant: dict) -> str:
+    """'Global Admin' or 'Alliance Admin (2 alliances)' for a grant of list_admins() or list_role_grants()."""
+    scope = f" ({_alliance_count_text(grant['alliance_count'])})" if grant['tier'] == TIER_ALLIANCE else ""
+    return TIER_NAMES[grant['tier']] + scope
+
 
 class PermissionManager:
     """Centralized permission handler"""
@@ -61,13 +89,14 @@ class PermissionManager:
         Returns:
             (is_admin, is_global) - is_global True means access to all alliances
         """
+        return PermissionManager._merge_grants(user_id, PermissionManager._cached_role_grant(user_id) or {})
+
+    @staticmethod
+    def _merge_grants(user_id: int, role_grant: dict) -> Tuple[bool, bool]:
+        """(is_admin, is_global) from the user's own permission and their roles."""
         admin_map = PermissionManager._admin_map()
-        user_admin = user_id in admin_map
-        user_global = user_admin and admin_map[user_id] == 1
-        rg = PermissionManager._cached_role_grant(user_id)
-        is_admin = user_admin or bool(rg and rg["is_admin"])
-        is_global = user_global or bool(rg and rg["is_global"])
-        return is_admin, is_global
+        return (user_id in admin_map or role_grant.get("is_admin", False),
+                admin_map.get(user_id) == 1 or role_grant.get("is_global", False))
 
     @staticmethod
     def get_admin_alliance_ids(user_id: int, guild_id: int) -> Tuple[List[int], bool]:
@@ -86,12 +115,10 @@ class PermissionManager:
             return [], True
 
         rg = PermissionManager._cached_role_grant(user_id) or {"server": False, "alliance_ids": [], "guild_id": None}
-        with closing(sqlite3.connect(PermissionManager.SETTINGS_DB)) as db:
-            user_assigned = [r[0] for r in db.execute(
-                "SELECT alliances_id FROM adminserver WHERE admin = ?", (user_id,)).fetchall()]
+        user_assigned = PermissionManager.get_admin_alliance_assignments(user_id)
         user_is_server_tier = (user_id in PermissionManager._admin_map()) and not user_assigned
         # Role server-tier is guild-scoped: only when the cached grant came from this guild.
-        role_server = rg["server"] and rg.get("guild_id") == guild_id
+        role_server = rg["server"] and rg["guild_id"] == guild_id
         if role_server or user_is_server_tier:
             with closing(sqlite3.connect(PermissionManager.ALLIANCE_DB)) as adb:
                 return [r[0] for r in adb.execute(
@@ -132,35 +159,13 @@ class PermissionManager:
         Returns:
             list of (fid, nickname, alliance) tuples
         """
-        is_admin, is_global = PermissionManager.is_admin(user_id)
-
-        if not is_admin:
+        alliance_ids, is_global = PermissionManager.get_admin_alliance_ids(user_id, guild_id)
+        if not is_global and not alliance_ids:
             return []
-
-        if is_global:
-            # Global admin - return ALL users
-            with sqlite3.connect(PermissionManager.USERS_DB) as db:
-                cursor = db.cursor()
-                cursor.execute("SELECT fid, nickname, alliance FROM users ORDER BY LOWER(nickname)")
-                return cursor.fetchall()
-
-        # Server admin - get alliance IDs they can access
-        alliance_ids, _ = PermissionManager.get_admin_alliance_ids(user_id, guild_id)
-
-        if not alliance_ids:
-            return []
-
-        # Get users from those alliances
+        scope = "" if is_global else f"WHERE alliance IN ({','.join('?' * len(alliance_ids))}) "
         with sqlite3.connect(PermissionManager.USERS_DB) as db:
-            cursor = db.cursor()
-            placeholders = ','.join('?' * len(alliance_ids))
-            cursor.execute(f"""
-                SELECT fid, nickname, alliance
-                FROM users
-                WHERE alliance IN ({placeholders})
-                ORDER BY LOWER(nickname)
-            """, alliance_ids)
-            return cursor.fetchall()
+            return db.execute(f"SELECT fid, nickname, alliance FROM users {scope}ORDER BY LOWER(nickname)",
+                              alliance_ids).fetchall()
 
     # ---------------------------------------------------------------
     # Owner / tier helpers
@@ -170,9 +175,7 @@ class PermissionManager:
     def list_alliances() -> List[Tuple[int, str]]:
         """Return [(alliance_id, name), ...] sorted by name."""
         with sqlite3.connect(PermissionManager.ALLIANCE_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT alliance_id, name FROM alliance_list ORDER BY LOWER(name)")
-            return cur.fetchall()
+            return db.execute("SELECT alliance_id, name FROM alliance_list ORDER BY LOWER(name)").fetchall()
 
     @staticmethod
     def get_admin_alliance_assignments(user_id: int) -> List[int]:
@@ -180,24 +183,19 @@ class PermissionManager:
         to this admin. Empty list when the admin has no specific assignments
         (Server-tier or Global)."""
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT alliances_id FROM adminserver WHERE admin = ?", (user_id,))
-            return [int(row[0]) for row in cur.fetchall()]
+            return [int(row[0]) for row in db.execute(
+                "SELECT alliances_id FROM adminserver WHERE admin = ?", (user_id,))]
 
     @staticmethod
     def is_owner(user_id: int) -> bool:
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT is_owner FROM admin WHERE id = ?", (user_id,))
-            row = cur.fetchone()
+            row = db.execute("SELECT is_owner FROM admin WHERE id = ?", (user_id,)).fetchone()
         return bool(row and row[0])
 
     @staticmethod
     def count_globals() -> int:
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT COUNT(*) FROM admin WHERE is_initial = 1")
-            return int(cur.fetchone()[0])
+            return db.execute("SELECT COUNT(*) FROM admin WHERE is_initial = 1").fetchone()[0]
 
     @staticmethod
     def list_admins() -> List[dict]:
@@ -207,86 +205,51 @@ class PermissionManager:
         or absence of `adminserver` rows distinguishes 'alliance' from 'server'.
         """
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("""
+            rows = db.execute("""
                 SELECT a.id, a.is_initial, a.is_owner,
                        (SELECT COUNT(*) FROM adminserver s WHERE s.admin = a.id) AS alliance_count
                 FROM admin a
                 ORDER BY a.is_owner DESC, a.is_initial DESC, a.id
-            """)
-            rows = cur.fetchall()
-        out = []
-        for uid, is_initial, is_owner, alliance_count in rows:
-            if is_owner:
-                tier = TIER_OWNER
-            elif is_initial:
-                tier = TIER_GLOBAL
-            elif alliance_count:
-                tier = TIER_ALLIANCE
-            else:
-                tier = TIER_SERVER
-            out.append({
-                'id': int(uid),
-                'tier': tier,
-                'is_initial': bool(is_initial),
-                'is_owner': bool(is_owner),
-                'alliance_count': int(alliance_count),
-            })
-        return out
+            """).fetchall()
+        return [{'id': int(uid), 'tier': _tier_of(is_initial, is_owner, alliance_count),
+                 'alliance_count': alliance_count} for uid, is_initial, is_owner, alliance_count in rows]
+
+    @staticmethod
+    def _find_admin(user_id: int) -> Optional[dict]:
+        return next((admin for admin in PermissionManager.list_admins() if admin['id'] == user_id), None)
 
     @staticmethod
     def get_tier(user_id: int) -> str:
-        with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute(
-                "SELECT a.is_initial, a.is_owner, "
-                "(SELECT COUNT(*) FROM adminserver s WHERE s.admin = a.id) "
-                "FROM admin a WHERE a.id = ?",
-                (user_id,),
-            )
-            row = cur.fetchone()
-        if not row:
-            return TIER_NONE
-        is_initial, is_owner, alliance_count = row
-        if is_owner:
-            return TIER_OWNER
-        if is_initial:
-            return TIER_GLOBAL
-        return TIER_ALLIANCE if alliance_count else TIER_SERVER
+        admin = PermissionManager._find_admin(user_id)
+        return admin['tier'] if admin else TIER_NONE
+
+    @staticmethod
+    def _assign_alliances(db: sqlite3.Connection, user_id: int, tier: str, alliance_ids) -> None:
+        if tier == TIER_ALLIANCE:
+            db.executemany("INSERT OR IGNORE INTO adminserver (admin, alliances_id) VALUES (?, ?)",
+                           [(user_id, aid) for aid in alliance_ids])
 
     @staticmethod
     def add_admin(user_id: int, *, tier: str, alliance_ids: Optional[List[int]] = None) -> None:
         """Insert a new admin at the given tier. If no owner exists yet
         (brand-new install), the first admin gets is_owner=1 automatically."""
-        if tier not in (TIER_OWNER, TIER_GLOBAL, TIER_SERVER, TIER_ALLIANCE):
-            raise ValueError(f"Unknown tier: {tier}")
-        if tier == TIER_ALLIANCE and not alliance_ids:
-            raise ValueError("Alliance tier requires at least one alliance_id")
+        if tier != TIER_OWNER:
+            _check_tier(tier, alliance_ids, "Unknown tier")
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT COUNT(*) FROM admin")
-            total_admins = int(cur.fetchone()[0])
+            total_admins = db.execute("SELECT COUNT(*) FROM admin").fetchone()[0]
             # Brand-new install: the very first admin added auto-becomes
             # owner (and Global) regardless of the tier the caller picked,
             # because the bot can't be useful without an owner.
             # If admins already exist but ownership is unclaimed (the
             # multi-global migration case), the new admin does NOT become
             # owner — Claim Owner is the only path for those installs.
-            is_initial = 1 if tier in (TIER_OWNER, TIER_GLOBAL) else 0
-            is_owner = 1 if (tier == TIER_OWNER or total_admins == 0) else 0
-            if is_owner:
-                is_initial = 1
-            cur.execute(
+            is_owner = tier == TIER_OWNER or total_admins == 0
+            is_initial = is_owner or tier == TIER_GLOBAL
+            db.execute(
                 "INSERT OR REPLACE INTO admin (id, is_initial, is_owner) VALUES (?, ?, ?)",
-                (user_id, is_initial, is_owner),
+                (user_id, int(is_initial), int(is_owner)),
             )
-            if tier == TIER_ALLIANCE:
-                for aid in alliance_ids or []:
-                    cur.execute(
-                        "INSERT OR IGNORE INTO adminserver (admin, alliances_id) VALUES (?, ?)",
-                        (user_id, aid),
-                    )
-            db.commit()
+            PermissionManager._assign_alliances(db, user_id, tier, alliance_ids)
 
     @staticmethod
     def set_tier(user_id: int, tier: str, *, alliance_ids: Optional[List[int]] = None) -> None:
@@ -294,43 +257,27 @@ class PermissionManager:
         through this method — use `transfer_owner` instead."""
         if tier == TIER_OWNER:
             raise ValueError("Use transfer_owner() to change the bot owner")
-        if tier not in (TIER_GLOBAL, TIER_SERVER, TIER_ALLIANCE):
-            raise ValueError(f"Unknown tier: {tier}")
-        if tier == TIER_ALLIANCE and not alliance_ids:
-            raise ValueError("Alliance tier requires at least one alliance_id")
+        _check_tier(tier, alliance_ids, "Unknown tier")
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT is_owner FROM admin WHERE id = ?", (user_id,))
-            row = cur.fetchone()
+            row = db.execute("SELECT is_owner FROM admin WHERE id = ?", (user_id,)).fetchone()
             if not row:
                 raise ValueError(f"User {user_id} is not an admin")
             if row[0]:
                 raise ValueError("Cannot demote the bot owner; transfer ownership first")
-            is_initial = 1 if tier == TIER_GLOBAL else 0
-            cur.execute("UPDATE admin SET is_initial = ? WHERE id = ?", (is_initial, user_id))
+            db.execute("UPDATE admin SET is_initial = ? WHERE id = ?", (int(tier == TIER_GLOBAL), user_id))
             # Replace alliance assignments wholesale to match the new tier.
-            cur.execute("DELETE FROM adminserver WHERE admin = ?", (user_id,))
-            if tier == TIER_ALLIANCE:
-                for aid in alliance_ids or []:
-                    cur.execute(
-                        "INSERT OR IGNORE INTO adminserver (admin, alliances_id) VALUES (?, ?)",
-                        (user_id, aid),
-                    )
-            db.commit()
+            db.execute("DELETE FROM adminserver WHERE admin = ?", (user_id,))
+            PermissionManager._assign_alliances(db, user_id, tier, alliance_ids)
 
     @staticmethod
     def remove_admin(user_id: int) -> None:
         """Delete an admin and all their alliance assignments. Owner is
         guarded — caller must ensure the target isn't the owner."""
+        if PermissionManager.is_owner(user_id):
+            raise ValueError("Cannot remove the bot owner; transfer ownership first")
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT is_owner FROM admin WHERE id = ?", (user_id,))
-            row = cur.fetchone()
-            if row and row[0]:
-                raise ValueError("Cannot remove the bot owner; transfer ownership first")
-            cur.execute("DELETE FROM adminserver WHERE admin = ?", (user_id,))
-            cur.execute("DELETE FROM admin WHERE id = ?", (user_id,))
-            db.commit()
+            db.execute("DELETE FROM adminserver WHERE admin = ?", (user_id,))
+            db.execute("DELETE FROM admin WHERE id = ?", (user_id,))
 
     @staticmethod
     def claim_owner(user_id: int) -> bool:
@@ -339,58 +286,33 @@ class PermissionManager:
         True if this user just became the owner, False if someone else
         already had it."""
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT 1 FROM admin WHERE is_owner = 1 LIMIT 1")
-            if cur.fetchone():
+            if db.execute("SELECT 1 FROM admin WHERE is_owner = 1 LIMIT 1").fetchone():
                 return False
-            cur.execute(
+            return db.execute(
                 "UPDATE admin SET is_owner = 1, is_initial = 1 WHERE id = ? AND is_initial = 1",
                 (user_id,),
-            )
-            changed = cur.rowcount > 0
-            db.commit()
-            return changed
+            ).rowcount > 0
 
     @staticmethod
     def transfer_owner(from_user_id: int, to_user_id: int) -> None:
         """Move the is_owner flag atomically. Both must be admins; the
         recipient must already be Global tier (caller guards this in UI)."""
+        if not PermissionManager.is_owner(from_user_id):
+            raise ValueError("Source user is not the current owner")
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT is_owner FROM admin WHERE id = ?", (from_user_id,))
-            row = cur.fetchone()
-            if not row or not row[0]:
-                raise ValueError("Source user is not the current owner")
-            cur.execute("SELECT is_initial FROM admin WHERE id = ?", (to_user_id,))
-            row = cur.fetchone()
+            row = db.execute("SELECT is_initial FROM admin WHERE id = ?", (to_user_id,)).fetchone()
             if not row:
                 raise ValueError("Target user is not an admin")
             if not row[0]:
                 raise ValueError("Target user must be Global tier before receiving ownership")
-            cur.execute("UPDATE admin SET is_owner = 0 WHERE id = ?", (from_user_id,))
-            cur.execute("UPDATE admin SET is_owner = 1 WHERE id = ?", (to_user_id,))
-            db.commit()
+            db.execute("UPDATE admin SET is_owner = 0 WHERE id = ?", (from_user_id,))
+            db.execute("UPDATE admin SET is_owner = 1 WHERE id = ?", (to_user_id,))
 
     @staticmethod
     def describe_state(user_id: int) -> str:
         """Human-readable admin state for the audit log (e.g. 'Alliance Admin (2 alliances)')."""
-        with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT is_initial, is_owner FROM admin WHERE id = ?", (user_id,))
-            row = cur.fetchone()
-            if not row:
-                return "Not an admin"
-            is_initial, is_owner = row
-            cur.execute("SELECT alliances_id FROM adminserver WHERE admin = ? ORDER BY alliances_id", (user_id,))
-            alliances = [r[0] for r in cur.fetchall()]
-        if is_owner:
-            return "Bot Owner"
-        if is_initial:
-            return "Global Admin"
-        if alliances:
-            count = len(alliances)
-            return f"Alliance Admin ({count} alliance{'s' if count != 1 else ''})"
-        return "Server Admin"
+        admin = PermissionManager._find_admin(user_id)
+        return tier_text(admin) if admin else "Not an admin"
 
     @staticmethod
     def log_change(actor_id: int, action: str, target_id: int,
@@ -405,7 +327,6 @@ class PermissionManager:
                     (actor_id, action, target_id, before_state, after_state,
                      datetime.now(timezone.utc).isoformat()),
                 )
-                db.commit()
         except Exception as e:
             logger.error(f"Failed to write permission audit log: {e}")
             print(f"Failed to write permission audit log: {e}")
@@ -414,22 +335,14 @@ class PermissionManager:
     def get_audit_log_page(offset: int = 0, limit: int = 10) -> Tuple[List[dict], int]:
         """Return (rows, total_count) for the audit log, newest first."""
         with sqlite3.connect(PermissionManager.SETTINGS_DB) as db:
-            cur = db.cursor()
-            cur.execute("SELECT COUNT(*) FROM permission_audit_log")
-            total = int(cur.fetchone()[0])
-            cur.execute(
+            db.row_factory = sqlite3.Row
+            total = db.execute("SELECT COUNT(*) FROM permission_audit_log").fetchone()[0]
+            rows = db.execute(
                 "SELECT actor_id, action, target_id, before_state, after_state, timestamp "
                 "FROM permission_audit_log ORDER BY id DESC LIMIT ? OFFSET ?",
                 (limit, offset),
-            )
-            rows = [
-                {
-                    'actor_id': r[0], 'action': r[1], 'target_id': r[2],
-                    'before_state': r[3], 'after_state': r[4], 'timestamp': r[5],
-                }
-                for r in cur.fetchall()
-            ]
-        return rows, total
+            ).fetchall()
+        return [dict(row) for row in rows], total
 
     # ---------------------------------------------------------------
     # Role-grant CRUD (a Discord role holding a tier, mirroring admin/adminserver)
@@ -437,18 +350,14 @@ class PermissionManager:
 
     @staticmethod
     def add_role_grant(role_id: int, guild_id: int, *, tier: str, alliance_ids: Optional[List[int]] = None) -> None:
-        if tier not in (TIER_GLOBAL, TIER_SERVER, TIER_ALLIANCE):
-            raise ValueError(f"Roles cannot be granted tier: {tier}")
-        if tier == TIER_ALLIANCE and not alliance_ids:
-            raise ValueError("Alliance tier requires at least one alliance_id")
-        is_initial = 1 if tier == TIER_GLOBAL else 0
+        _check_tier(tier, alliance_ids, "Roles cannot be granted tier")
         with closing(sqlite3.connect(PermissionManager.SETTINGS_DB)) as db, db:
             db.execute("INSERT OR REPLACE INTO admin_role (role_id, guild_id, is_initial) VALUES (?, ?, ?)",
-                       (role_id, guild_id, is_initial))
+                       (role_id, guild_id, int(tier == TIER_GLOBAL)))
             db.execute("DELETE FROM adminserver_role WHERE role_id = ?", (role_id,))
             if tier == TIER_ALLIANCE:
-                for aid in alliance_ids or []:
-                    db.execute("INSERT OR IGNORE INTO adminserver_role (role_id, alliances_id) VALUES (?, ?)", (role_id, aid))
+                db.executemany("INSERT OR IGNORE INTO adminserver_role (role_id, alliances_id) VALUES (?, ?)",
+                               [(role_id, aid) for aid in alliance_ids])
         PermissionManager._bust_role_cache()
 
     @staticmethod
@@ -473,15 +382,13 @@ class PermissionManager:
                 "SELECT alliances_id FROM adminserver_role WHERE role_id = ?", (role_id,)).fetchall()]
 
     @staticmethod
+    def _find_role_grant(role_id: int) -> Optional[dict]:
+        return next((grant for grant in PermissionManager.list_role_grants() if grant['role_id'] == role_id), None)
+
+    @staticmethod
     def get_role_tier(role_id: int) -> str:
-        with closing(sqlite3.connect(PermissionManager.SETTINGS_DB)) as db:
-            row = db.execute("SELECT is_initial FROM admin_role WHERE role_id = ?", (role_id,)).fetchone()
-            if not row:
-                return TIER_NONE
-            if row[0]:
-                return TIER_GLOBAL
-            n = db.execute("SELECT COUNT(*) FROM adminserver_role WHERE role_id = ?", (role_id,)).fetchone()[0]
-        return TIER_ALLIANCE if n else TIER_SERVER
+        grant = PermissionManager._find_role_grant(role_id)
+        return grant['tier'] if grant else TIER_NONE
 
     @staticmethod
     def list_role_grants() -> List[dict]:
@@ -490,23 +397,16 @@ class PermissionManager:
                 "SELECT r.role_id, r.guild_id, r.is_initial, "
                 "(SELECT COUNT(*) FROM adminserver_role s WHERE s.role_id = r.role_id) "
                 "FROM admin_role r ORDER BY r.is_initial DESC, r.role_id").fetchall()
-        out = []
-        for role_id, guild_id, is_initial, count in rows:
-            tier = TIER_GLOBAL if is_initial else (TIER_ALLIANCE if count else TIER_SERVER)
-            out.append({'role_id': int(role_id), 'guild_id': guild_id, 'tier': tier, 'alliance_count': int(count)})
-        return out
+        return [{'role_id': int(role_id), 'guild_id': guild_id, 'tier': _tier_of(is_initial, False, count),
+                 'alliance_count': count} for role_id, guild_id, is_initial, count in rows]
 
     @staticmethod
     def describe_role_state(role_id: int) -> str:
-        tier = PermissionManager.get_role_tier(role_id)
-        if tier == TIER_GLOBAL:
-            return "Global Admin (role)"
-        if tier == TIER_ALLIANCE:
-            n = len(PermissionManager.get_role_alliance_assignments(role_id))
-            return f"Alliance Admin (role, {n} alliance{'s' if n != 1 else ''})"
-        if tier == TIER_SERVER:
-            return "Server Admin (role)"
-        return "Not a granted role"
+        grant = PermissionManager._find_role_grant(role_id)
+        if not grant:
+            return "Not a granted role"
+        scope = f", {_alliance_count_text(grant['alliance_count'])}" if grant['tier'] == TIER_ALLIANCE else ""
+        return f"{TIER_NAMES[grant['tier']]} (role{scope})"
 
     # 5s TTL cache of the role-grant tables ({role_id: (tier, [alliance_ids])}).
     _role_map_cache = None
@@ -517,14 +417,14 @@ class PermissionManager:
     def _role_admin_map(cls) -> dict:
         now = time.monotonic()
         if cls._role_map_cache is None or (now - cls._role_map_cache_at) > cls._ROLE_MAP_TTL:
-            out = {}
+            assigned = {}
             with closing(sqlite3.connect(cls.SETTINGS_DB)) as db:
-                for role_id, is_initial in db.execute("SELECT role_id, is_initial FROM admin_role").fetchall():
-                    aids = [int(r[0]) for r in db.execute(
-                        "SELECT alliances_id FROM adminserver_role WHERE role_id = ?", (role_id,)).fetchall()]
-                    tier = TIER_GLOBAL if is_initial else (TIER_ALLIANCE if aids else TIER_SERVER)
-                    out[int(role_id)] = (tier, aids)
-            cls._role_map_cache = out
+                roles = db.execute("SELECT role_id, is_initial FROM admin_role").fetchall()
+                for role_id, aid in db.execute("SELECT role_id, alliances_id FROM adminserver_role"):
+                    assigned.setdefault(role_id, []).append(int(aid))
+            cls._role_map_cache = {
+                int(role_id): (_tier_of(is_initial, False, role_id in assigned), assigned.get(role_id, []))
+                for role_id, is_initial in roles}
             cls._role_map_cache_at = now
         return cls._role_map_cache
 
@@ -532,51 +432,36 @@ class PermissionManager:
     def resolve_member_roles(role_ids: List[int]) -> dict:
         """Resolve a member's Discord role ids to their effective role-only grant."""
         role_map = PermissionManager._role_admin_map()
-        is_global = server = is_admin = False
-        alliance_ids = set()
-        for rid in role_ids:
-            grant = role_map.get(int(rid))
-            if not grant:
-                continue
-            is_admin = True
-            tier, aids = grant
-            if tier == TIER_GLOBAL:
-                is_global = True
-            elif tier == TIER_SERVER:
-                server = True
-            else:
-                alliance_ids.update(aids)
-        return {"is_admin": is_admin, "is_global": is_global, "server": server, "alliance_ids": sorted(alliance_ids)}
+        grants = [role_map[int(rid)] for rid in role_ids if int(rid) in role_map]
+        tiers = {tier for tier, _ in grants}
+        return {"is_admin": bool(grants), "is_global": TIER_GLOBAL in tiers, "server": TIER_SERVER in tiers,
+                "alliance_ids": sorted({aid for tier, aids in grants if tier == TIER_ALLIANCE for aid in aids})}
 
     # Per-user cache of the resolved role grant, populated by the interaction boundary hook so `is_admin` et al. don't re-resolve roles every call.
-    _role_grant_by_user = {}   # {user_id: (RoleGrant, guild_id, expiry_monotonic)}
+    _role_grant_by_user = {}   # {user_id: (grant, expiry_monotonic)}
     _ROLE_GRANT_TTL = 30.0
 
     @classmethod
     def cache_member_role_grant(cls, user_id: int, role_ids: List[int], guild_id: int | None = None) -> None:
-        grant = cls.resolve_member_roles(role_ids)
-        cls._role_grant_by_user[int(user_id)] = (grant, guild_id, time.monotonic() + cls._ROLE_GRANT_TTL)
+        grant = {**cls.resolve_member_roles(role_ids), "guild_id": guild_id}
+        cls._role_grant_by_user[int(user_id)] = (grant, time.monotonic() + cls._ROLE_GRANT_TTL)
 
     @classmethod
     def _cached_role_grant(cls, user_id: int) -> Optional[dict]:
         entry = cls._role_grant_by_user.get(int(user_id))
         if not entry:
             return None
-        grant, guild_id, expiry = entry
+        grant, expiry = entry
         if time.monotonic() > expiry:
             cls._role_grant_by_user.pop(int(user_id), None)
             return None
-        return {**grant, "guild_id": guild_id}
+        return grant
 
     @staticmethod
     def is_member_admin(user_id: int, role_ids: List[int]) -> Tuple[bool, bool]:
         """Direct merge of a user's personal grant with their role grant, bypassing
         the per-user cache. For the message-path site that has roles inline."""
-        admin_map = PermissionManager._admin_map()
-        user_admin = user_id in admin_map
-        user_global = user_admin and admin_map[user_id] == 1
-        rg = PermissionManager.resolve_member_roles(role_ids)
-        return (user_admin or rg["is_admin"], user_global or rg["is_global"])
+        return PermissionManager._merge_grants(user_id, PermissionManager.resolve_member_roles(role_ids))
 
     @classmethod
     def _bust_role_cache(cls):

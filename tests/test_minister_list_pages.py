@@ -93,7 +93,7 @@ def _name_that_crosses_4000(cog, slots):
     for length in range(40, 160):
         nickname = "N" * length
         cog.users_conn.execute("UPDATE users SET nickname=?", (nickname,))
-        lines, _ = cog.generate_time_list(GUILD, booked)
+        lines = cog.generate_time_list(GUILD, booked)
         joined = "\n".join(lines)
         if len(joined) <= 4000 or joined[:4000].endswith("\n"):
             continue
@@ -110,7 +110,7 @@ def test_long_minister_list_sends_the_remainder_on_whole_lines():
     _name_that_crosses_4000(cog, slots)
     _book_all(svs, slots)
     before = _rows(svs)
-    lines, _ = cog.generate_time_list(GUILD, _booked(slots))
+    lines = cog.generate_time_list(GUILD, _booked(slots))
     joined = "\n".join(lines)
     assert len(lines) == len(slots)
     assert len(joined) > 4000
@@ -134,10 +134,10 @@ def test_minister_list_day_that_fits_stays_one_message():
     cog, svs, slots = _world("Alice")
     _book_all(svs, slots)
     before = _rows(svs)
-    lines, _ = cog.generate_time_list(GUILD, _booked(slots))
+    lines = cog.generate_time_list(GUILD, _booked(slots))
     assert len(lines) == len(slots)
-    assert len(cog.split_message_content("", lines)) > 1
-    assert len(cog.split_message_content("", lines, max_length=ms.PART_LIMIT)) == 1
+    assert len(cog.split_message_content("", lines, max_length=1900)) > 1
+    assert len(cog.split_message_content("", lines)) == 1
 
     messages = _run(cog)
 

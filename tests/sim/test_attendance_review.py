@@ -30,8 +30,7 @@ async def _canyon_review(sim, cards):
     session.result_rows = [{"name": "Frosty", "value": 1200}]
     session.detected_date = date(2026, 10, 3)
     session.alliance_scores = cards
-    view = EventReviewView(session, registration_value_label=session.registration_value_label,
-                           result_value_label=session.result_value_label)
+    view = EventReviewView(session)
     message = await channel.send(view=view)
     await sim.env.settle()
     return sim.current(message)

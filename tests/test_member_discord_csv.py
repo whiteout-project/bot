@@ -175,8 +175,6 @@ def members(tmp_path, monkeypatch):
         get_channel=lambda channel_id: None,
         get_user=lambda user_id: None,
     )
-    cog.conn_alliance = connect("db/alliance.sqlite", timeout=30.0, check_same_thread=False)
-    cog.c_alliance = cog.conn_alliance.cursor()
     cog.conn_users = connect("db/users.sqlite", timeout=30.0, check_same_thread=False)
     cog.c_users = cog.conn_users.cursor()
     cog.log_directory = "log"
@@ -187,7 +185,6 @@ def members(tmp_path, monkeypatch):
 
     _reset_admin_cache()
     cog.conn_users.close()
-    cog.conn_alliance.close()
     keeper.close()
 
 

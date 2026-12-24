@@ -9,6 +9,7 @@ from typing import NamedTuple
 from discord.utils import escape_markdown
 
 from .alliance_member_edit import is_placeholder_name
+from .db_helpers import add_missing_columns
 from .minister_points import (
     ADVANCED_FIELDS, POINTS_LABEL, SPEED_LABEL, TROOPS_LABEL, parse_troops, training_points, troops_text,
 )
@@ -40,96 +41,51 @@ CYCLE_LOCK = asyncio.Lock()
 
 PIN_CONTEXT = "minister guild id"
 GUILD_SCOPE_REPAIR = "guild_scope"
-SCOPED_ROW_TABLES = (
-    "appointments",
-    "reference",
-    "minister_settings",
-    "minister_applications",
-    "minister_fields",
-    "minister_sheet_problems",
-    "minister_sheet_imports",
-    "minister_archives",
-    "minister_change_history",
-    "minister_reminder_leads",
-    "minister_reminder_sent",
-)
 
-SIGNUP_TABLES = """
-CREATE TABLE IF NOT EXISTS minister_settings (
-    guild_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY (guild_id, key));
-CREATE TABLE IF NOT EXISTS minister_players (
-    fid INTEGER PRIMARY KEY, nickname TEXT, alliance_tag TEXT,
-    discord_id INTEGER UNIQUE, updated_at TEXT, added_by_leader TEXT);
-CREATE TABLE IF NOT EXISTS minister_applications (
-    guild_id INTEGER NOT NULL, fid INTEGER, appointment_type TEXT, window_from INTEGER, window_until INTEGER,
-    field_values TEXT, submitted_at TEXT, source TEXT, draft_time TEXT,
-    locked INTEGER DEFAULT 0, flagged_time TEXT, PRIMARY KEY (guild_id, fid, appointment_type));
-CREATE TABLE IF NOT EXISTS minister_fields (
-    guild_id INTEGER NOT NULL, appointment_type TEXT, position INTEGER, label TEXT, hint TEXT,
-    rank_by INTEGER DEFAULT 0, PRIMARY KEY (guild_id, appointment_type, position));
-CREATE TABLE IF NOT EXISTS minister_sheet_problems (
-    guild_id INTEGER NOT NULL, row_key TEXT NOT NULL, reason TEXT, raw TEXT, seen_at TEXT,
-    PRIMARY KEY (guild_id, row_key));
-CREATE TABLE IF NOT EXISTS minister_sheet_imports (
-    guild_id INTEGER NOT NULL, row_key TEXT NOT NULL, imported_at TEXT, PRIMARY KEY (guild_id, row_key));
-"""
+# The columns of the tables that every install gets on start
+SIGNUP_TABLES = {
+    "minister_settings": "guild_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY (guild_id, key)",
+    "minister_players": """fid INTEGER PRIMARY KEY, nickname TEXT, alliance_tag TEXT,
+        discord_id INTEGER UNIQUE, updated_at TEXT, added_by_leader TEXT""",
+    "minister_applications": """guild_id INTEGER NOT NULL, fid INTEGER, appointment_type TEXT,
+        window_from INTEGER, window_until INTEGER, field_values TEXT, submitted_at TEXT, source TEXT, draft_time TEXT,
+        locked INTEGER DEFAULT 0, flagged_time TEXT, PRIMARY KEY (guild_id, fid, appointment_type)""",
+    "minister_fields": """guild_id INTEGER NOT NULL, appointment_type TEXT, position INTEGER, label TEXT, hint TEXT,
+        rank_by INTEGER DEFAULT 0, PRIMARY KEY (guild_id, appointment_type, position)""",
+    "minister_sheet_problems": """guild_id INTEGER NOT NULL, row_key TEXT NOT NULL, reason TEXT, raw TEXT, seen_at TEXT,
+        PRIMARY KEY (guild_id, row_key)""",
+    "minister_sheet_imports": """guild_id INTEGER NOT NULL, row_key TEXT NOT NULL, imported_at TEXT,
+        PRIMARY KEY (guild_id, row_key)""",
+}
 
-APPOINTMENTS_DDL = """
-CREATE TABLE appointments_guild (
-    guild_id INTEGER NOT NULL,
-    fid INTEGER,
-    appointment_type TEXT,
-    time TEXT,
-    alliance INTEGER,
-    alliance_tag TEXT,
-    source TEXT,
-    PRIMARY KEY (guild_id, fid, appointment_type)
-)
-"""
+# CREATE statements of the tables that had one shared schedule before they had a guild_id
+SCOPED_TABLES = {
+    "appointments": """CREATE TABLE {name} (guild_id INTEGER NOT NULL, fid INTEGER, appointment_type TEXT, time TEXT,
+        alliance INTEGER, alliance_tag TEXT, source TEXT, PRIMARY KEY (guild_id, fid, appointment_type))""",
+    "reference": """CREATE TABLE {name} (guild_id INTEGER NOT NULL, context TEXT NOT NULL, context_id INTEGER,
+        PRIMARY KEY (guild_id, context))""",
+    **{table: f"CREATE TABLE {{name}} ({columns})" for table, columns in SIGNUP_TABLES.items()
+       if table != "minister_players"},
+    "minister_reminder_leads": LEADS_TABLE,
+    "minister_reminder_sent": SENT_TABLE,
+}
+STAMPED_TABLES = ("minister_archives", "minister_change_history")  # these only get a guild_id column
 
-REFERENCE_DDL = """
-CREATE TABLE reference_guild (
-    guild_id INTEGER NOT NULL,
-    context TEXT NOT NULL,
-    context_id INTEGER,
-    PRIMARY KEY (guild_id, context)
-)
-"""
-
-ADDED_COLUMNS = (
-    ("appointments", "alliance_tag"),
-    ("appointments", "source"),
-    ("minister_archive_appointments", "alliance_tag"),
-    ("minister_players", "added_by_leader"),
-    ("minister_applications", "flagged_time"),
-)
-
-
-def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-    ).fetchone() is not None
+ADDED_COLUMNS = {
+    "appointments": {"alliance_tag": "TEXT", "source": "TEXT"},
+    "minister_archive_appointments": {"alliance_tag": "TEXT"},
+    "minister_players": {"added_by_leader": "TEXT"},
+    "minister_applications": {"flagged_time": "TEXT"},
+}
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
-    if not _table_exists(conn, table):
-        return []
+    """The columns of a table, none when it doesn't exist."""
     return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
 
 
 def appointments_are_scoped(conn: sqlite3.Connection) -> bool:
     return "guild_id" in _table_columns(conn, "appointments")
-
-
-def _add_missing_columns(conn: sqlite3.Connection) -> None:
-    for table, column in ADDED_COLUMNS:
-        columns = _table_columns(conn, table)
-        if columns and column not in columns:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
-
-
-def _column_expr(columns: list[str], name: str, missing: str = "NULL") -> str:
-    return name if name in columns else missing
 
 
 def _minister_pin(conn: sqlite3.Connection) -> int | None:
@@ -138,16 +94,12 @@ def _minister_pin(conn: sqlite3.Connection) -> int | None:
     row = conn.execute(
         "SELECT context_id FROM reference WHERE context = ?", (PIN_CONTEXT,)
     ).fetchone()
-    if row is None or row[0] is None:
-        return None
-    return int(row[0])
+    return None if row is None or row[0] is None else int(row[0])
 
 
 def _schedule_rows_exist(conn: sqlite3.Connection) -> bool:
-    for table in SCOPED_ROW_TABLES:
-        if _table_columns(conn, table) and conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
-            return True
-    return False
+    return any(_table_columns(conn, table) and conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+               for table in (*SCOPED_TABLES, *STAMPED_TABLES))
 
 
 def _record_guild_scope_repair(conn: sqlite3.Connection) -> None:
@@ -157,137 +109,27 @@ def _record_guild_scope_repair(conn: sqlite3.Connection) -> None:
             applied_at TEXT
         )
     """)
-    if conn.execute(
-        "SELECT 1 FROM minister_repairs WHERE name = ?", (GUILD_SCOPE_REPAIR,)
-    ).fetchone():
-        conn.commit()
-        return
-    conn.execute(
-        "INSERT INTO minister_repairs (name, applied_at) VALUES (?, ?)",
-        (GUILD_SCOPE_REPAIR, datetime.now().isoformat(timespec="seconds")),
-    )
+    if not conn.execute("SELECT 1 FROM minister_repairs WHERE name = ?", (GUILD_SCOPE_REPAIR,)).fetchone():
+        conn.execute(
+            "INSERT INTO minister_repairs (name, applied_at) VALUES (?, ?)",
+            (GUILD_SCOPE_REPAIR, datetime.now().isoformat(timespec="seconds")),
+        )
     conn.commit()
 
 
-def _replace_table(conn: sqlite3.Connection, name: str, ddl: str, copy_sql: str | None, pin: int | None,
-                   extra: tuple = ()) -> None:
-    existed = _table_exists(conn, name)
-    conn.execute(ddl)
-    if existed and pin is not None and copy_sql:
-        conn.execute(copy_sql, (pin, *extra))
-    if existed:
+def _rebuild_table(conn: sqlite3.Connection, name: str, ddl: str, pin: int | None) -> None:
+    """Replaces a shared table with one that has a guild_id, and gives its rows to the pinned guild."""
+    old_columns = _table_columns(conn, name)
+    conn.execute(ddl.format(name=f"{name}_guild"))
+    if old_columns:
+        if pin is not None:
+            # Older versions lack some columns. Those get their default.
+            columns = ", ".join(column for column in _table_columns(conn, f"{name}_guild")
+                                if column in old_columns and column != "guild_id")
+            only = f"WHERE context != '{PIN_CONTEXT}'" if name == "reference" else ""
+            conn.execute(f"INSERT INTO {name}_guild (guild_id, {columns}) SELECT ?, {columns} FROM {name} {only}", (pin,))
         conn.execute(f"DROP TABLE {name}")
     conn.execute(f"ALTER TABLE {name}_guild RENAME TO {name}")
-
-
-def _rebuild_appointments(conn: sqlite3.Connection, pin: int | None) -> None:
-    columns = _table_columns(conn, "appointments")
-    tag = _column_expr(columns, "alliance_tag")
-    source = _column_expr(columns, "source")
-    _replace_table(
-        conn, "appointments", APPOINTMENTS_DDL,
-        f"""INSERT INTO appointments_guild
-            (guild_id, fid, appointment_type, time, alliance, alliance_tag, source)
-            SELECT ?, fid, appointment_type, time, alliance, {tag}, {source} FROM appointments""",
-        pin,
-    )
-
-
-def _rebuild_reference(conn: sqlite3.Connection, pin: int | None) -> None:
-    _replace_table(
-        conn, "reference", REFERENCE_DDL,
-        """INSERT INTO reference_guild (guild_id, context, context_id)
-           SELECT ?, context, context_id FROM reference WHERE context != ?""",
-        pin, (PIN_CONTEXT,),
-    )
-
-
-def _rebuild_settings(conn: sqlite3.Connection, pin: int | None) -> None:
-    _replace_table(
-        conn, "minister_settings",
-        """CREATE TABLE minister_settings_guild (
-            guild_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY (guild_id, key))""",
-        """INSERT INTO minister_settings_guild (guild_id, key, value)
-           SELECT ?, key, value FROM minister_settings""",
-        pin,
-    )
-
-
-def _rebuild_applications(conn: sqlite3.Connection, pin: int | None) -> None:
-    columns = _table_columns(conn, "minister_applications")
-    locked = _column_expr(columns, "locked", "0")
-    flagged = _column_expr(columns, "flagged_time")
-    _replace_table(
-        conn, "minister_applications",
-        """CREATE TABLE minister_applications_guild (
-            guild_id INTEGER NOT NULL, fid INTEGER, appointment_type TEXT,
-            window_from INTEGER, window_until INTEGER, field_values TEXT, submitted_at TEXT,
-            source TEXT, draft_time TEXT, locked INTEGER DEFAULT 0, flagged_time TEXT,
-            PRIMARY KEY (guild_id, fid, appointment_type))""",
-        f"""INSERT INTO minister_applications_guild (
-               guild_id, fid, appointment_type, window_from, window_until, field_values,
-               submitted_at, source, draft_time, locked, flagged_time)
-            SELECT ?, fid, appointment_type, window_from, window_until, field_values,
-                   submitted_at, source, draft_time, {locked}, {flagged}
-            FROM minister_applications""",
-        pin,
-    )
-
-
-def _rebuild_fields(conn: sqlite3.Connection, pin: int | None) -> None:
-    _replace_table(
-        conn, "minister_fields",
-        """CREATE TABLE minister_fields_guild (
-            guild_id INTEGER NOT NULL, appointment_type TEXT, position INTEGER, label TEXT, hint TEXT,
-            rank_by INTEGER DEFAULT 0, PRIMARY KEY (guild_id, appointment_type, position))""",
-        """INSERT INTO minister_fields_guild
-               (guild_id, appointment_type, position, label, hint, rank_by)
-           SELECT ?, appointment_type, position, label, hint, rank_by FROM minister_fields""",
-        pin,
-    )
-
-
-def _rebuild_sheet_problems(conn: sqlite3.Connection, pin: int | None) -> None:
-    _replace_table(
-        conn, "minister_sheet_problems",
-        """CREATE TABLE minister_sheet_problems_guild (
-            guild_id INTEGER NOT NULL, row_key TEXT NOT NULL, reason TEXT, raw TEXT, seen_at TEXT,
-            PRIMARY KEY (guild_id, row_key))""",
-        """INSERT INTO minister_sheet_problems_guild (guild_id, row_key, reason, raw, seen_at)
-           SELECT ?, row_key, reason, raw, seen_at FROM minister_sheet_problems""",
-        pin,
-    )
-
-
-def _rebuild_sheet_imports(conn: sqlite3.Connection, pin: int | None) -> None:
-    _replace_table(
-        conn, "minister_sheet_imports",
-        """CREATE TABLE minister_sheet_imports_guild (
-            guild_id INTEGER NOT NULL, row_key TEXT NOT NULL, imported_at TEXT,
-            PRIMARY KEY (guild_id, row_key))""",
-        """INSERT INTO minister_sheet_imports_guild (guild_id, row_key, imported_at)
-           SELECT ?, row_key, imported_at FROM minister_sheet_imports""",
-        pin,
-    )
-
-
-def _rebuild_reminder_leads(conn: sqlite3.Connection, pin: int | None) -> None:
-    _replace_table(
-        conn, "minister_reminder_leads", LEADS_TABLE.format(name="minister_reminder_leads_guild"),
-        """INSERT INTO minister_reminder_leads_guild (guild_id, minutes)
-           SELECT ?, minutes FROM minister_reminder_leads""",
-        pin,
-    )
-
-
-def _rebuild_reminder_sent(conn: sqlite3.Connection, pin: int | None) -> None:
-    _replace_table(
-        conn, "minister_reminder_sent", SENT_TABLE.format(name="minister_reminder_sent_guild"),
-        """INSERT INTO minister_reminder_sent_guild
-               (guild_id, appointment_type, fid, slot_unix, lead_minutes, outcome)
-           SELECT ?, appointment_type, fid, slot_unix, lead_minutes, outcome FROM minister_reminder_sent""",
-        pin,
-    )
 
 
 def _stamp_guild_column(conn: sqlite3.Connection, table: str, pin: int | None) -> None:
@@ -304,17 +146,10 @@ def _rebuild_scoped_tables(conn: sqlite3.Connection, pin: int | None) -> None:
     conn.isolation_level = None
     try:
         conn.execute("BEGIN IMMEDIATE")
-        _rebuild_appointments(conn, pin)
-        _rebuild_reference(conn, pin)
-        _rebuild_settings(conn, pin)
-        _rebuild_applications(conn, pin)
-        _rebuild_fields(conn, pin)
-        _rebuild_sheet_problems(conn, pin)
-        _rebuild_sheet_imports(conn, pin)
-        _rebuild_reminder_leads(conn, pin)
-        _rebuild_reminder_sent(conn, pin)
-        _stamp_guild_column(conn, "minister_archives", pin)
-        _stamp_guild_column(conn, "minister_change_history", pin)
+        for name, ddl in SCOPED_TABLES.items():
+            _rebuild_table(conn, name, ddl, pin)
+        for name in STAMPED_TABLES:
+            _stamp_guild_column(conn, name, pin)
         conn.execute("COMMIT")
     except Exception:
         try:
@@ -365,10 +200,10 @@ def _apply_existing_install_defaults(conn: sqlite3.Connection) -> None:
 
 
 def _build_signup_schema(conn: sqlite3.Connection) -> None:
-    for statement in SIGNUP_TABLES.split(";"):
-        if statement.strip():
-            conn.execute(statement)
-    _add_missing_columns(conn)
+    for table, columns in SIGNUP_TABLES.items():
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {table} ({columns})")
+    for table, columns in ADDED_COLUMNS.items():
+        add_missing_columns(conn, table, columns)
     _apply_existing_install_defaults(conn)
     conn.commit()
 
@@ -472,12 +307,10 @@ def remove_reference(conn: sqlite3.Connection, guild_id: int, context: str) -> N
 
 
 def apply_new_setup_defaults(conn: sqlite3.Connection, guild_id: int) -> None:
-    if get_setting(conn, guild_id, "mode") is None:
-        set_setting(conn, guild_id, "mode", "fcfs")
-    if get_setting(conn, guild_id, "archive_mode") is None:
-        set_setting(conn, guild_id, "archive_mode", "automatic")
-    if get_setting(conn, guild_id, "cycle_started_at") is None:
-        set_setting(conn, guild_id, "cycle_started_at", datetime.now(timezone.utc).isoformat())
+    for key, value in (("mode", "fcfs"), ("archive_mode", "automatic"),
+                       ("cycle_started_at", datetime.now(timezone.utc).isoformat())):
+        if get_setting(conn, guild_id, key) is None:
+            set_setting(conn, guild_id, key, value)
 
 
 def get_player(conn: sqlite3.Connection, fid: int) -> dict | None:
@@ -603,13 +436,12 @@ def member_alliance(users_conn: sqlite3.Connection, fid: int) -> int:
 
 def booking_text(conn: sqlite3.Connection, alliance_conn: sqlite3.Connection, fid: int, alliance_id,
                  alliance_tag: str | None = None) -> str | None:
-    return (alliance_tag or player_tag(conn, fid)) or alliance_name(alliance_conn, alliance_id) or None
+    return alliance_tag or player_tag(conn, fid) or alliance_name(alliance_conn, alliance_id)
 
 
 def booking_label(conn: sqlite3.Connection, alliance_conn: sqlite3.Connection, fid: int, alliance_id,
                   alliance_tag: str | None = None) -> str:
-    text = booking_text(conn, alliance_conn, fid, alliance_id, alliance_tag)
-    return f"[{text}]" if text else ""
+    return slot_label(None, booking_text(conn, alliance_conn, fid, alliance_id, alliance_tag))
 
 
 def log_player(conn: sqlite3.Connection, users_conn: sqlite3.Connection, alliance_conn: sqlite3.Connection, fid: int,
@@ -703,6 +535,10 @@ def day_date(conn: sqlite3.Connection, guild_id: int, appointment_type: str, bat
     return prep_date(battle_saturday, number) if battle_saturday and number else None
 
 
+def _midnight(day: date) -> datetime:
+    return datetime.combine(day, time(0), tzinfo=timezone.utc)
+
+
 def date_text(day: date) -> str:
     return f"{day:%a} {day.day} {day:%b}"
 
@@ -721,8 +557,7 @@ def day_closes_at(conn: sqlite3.Connection, guild_id: int, appointment_type: str
     day = day_date(conn, guild_id, appointment_type, battle_saturday)
     if day is None:
         return None
-    day_start = datetime.combine(day, time(0), tzinfo=timezone.utc)
-    return day_start - timedelta(hours=float(get_setting(conn, guild_id, "close_offset_hours") or 0))
+    return _midnight(day) - timedelta(hours=float(get_setting(conn, guild_id, "close_offset_hours") or 0))
 
 
 def closed_days(conn: sqlite3.Connection, guild_id: int) -> list[str]:
@@ -769,7 +604,7 @@ def battle_started(saturday: date, now: datetime) -> bool:
 
 
 def following_cycle(saturday: date, now: datetime, calendar) -> date | None:
-    return calendar(max(_aware(now), datetime.combine(saturday + timedelta(days=1), time(0), tzinfo=timezone.utc)))
+    return calendar(max(_aware(now), _midnight(saturday + timedelta(days=1))))
 
 
 def has_cycle_data(conn: sqlite3.Connection, guild_id: int) -> bool:
@@ -814,10 +649,11 @@ def _link_change_history(conn: sqlite3.Connection, guild_id: int, archive_id: in
         """SELECT created_at FROM minister_archives
            WHERE guild_id = ? AND archive_id < ? ORDER BY archive_id DESC LIMIT 1""",
         (guild_id, archive_id)).fetchone()
+    since = previous and previous[0]
     conn.execute(
         """UPDATE minister_change_history SET archive_id = ?
            WHERE guild_id = ? AND archive_id IS NULL AND (? IS NULL OR timestamp > ?) AND timestamp <= ?""",
-        (archive_id, guild_id, previous and previous[0], previous and previous[0], created_at))
+        (archive_id, guild_id, since, since, created_at))
 
 
 def write_archive(conn: sqlite3.Connection, users_conn: sqlite3.Connection, guild_id: int, name: str, actor_id: int,
@@ -864,9 +700,7 @@ def new_cycle(conn: sqlite3.Connection, users_conn: sqlite3.Connection, guild_id
 
 def archive_due(conn: sqlite3.Connection, guild_id: int, now: datetime) -> date | None:
     saturday = current_cycle(conn, guild_id, now, lambda when: next_battle_saturday(guild_id, when))
-    if saturday is None:
-        return None
-    if _aware(now) < datetime.combine(saturday + timedelta(days=1), time(0), tzinfo=timezone.utc):
+    if saturday is None or _aware(now) < _midnight(saturday + timedelta(days=1)):
         return None
     archived = _stored_date(conn, guild_id, "last_archived_saturday")
     return saturday if archived is None or archived < saturday else None
@@ -887,27 +721,15 @@ def slot_blocks(slots: list[str]) -> list[list[str]]:
     return blocks
 
 
-def _flat_text(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
-
-
 def _code_span(text: str) -> str:
-    longest = run = 0
-    for char in text:
-        if char == "`":
-            run += 1
-            if run > longest:
-                longest = run
-        else:
-            run = 0
-    fence = "`" * (longest + 1)
+    fence = "`" + max(re.findall("`+", text), default="")
     if text.startswith("`") or text.endswith("`"):
         return f"{fence} {text} {fence}"
     return f"{fence}{text}{fence}"
 
 
 def _present(text: str, as_code: bool, limit: int | None) -> str:
-    flat = _flat_text(text)
+    flat = re.sub(r"\r\n?|\n", " ", text)
     if limit is not None:
         flat = cut_name(flat, limit)
     return _code_span(flat) if as_code else escape_markdown(flat)
@@ -960,9 +782,7 @@ def usual_slot(conn: sqlite3.Connection, guild_id: int, fid: int, appointment_ty
         (guild_id, fid, appointment_type, last_n),
     ).fetchall()
     times = [row[0] for row in rows]
-    if not times:
-        return None
-    return max(times, key=lambda time: (times.count(time), -times.index(time)))
+    return max(times, key=times.count, default=None)
 
 
 MAX_FIELDS = 3
@@ -1068,6 +888,13 @@ def set_draft_time(conn: sqlite3.Connection, guild_id: int, fid: int, appointmen
     )
 
 
+def delete_booking(conn: sqlite3.Connection, guild_id: int, fid: int, appointment_type: str) -> bool:
+    return conn.execute(
+        "DELETE FROM appointments WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
+        (guild_id, fid, appointment_type),
+    ).rowcount > 0
+
+
 def booked_time(conn: sqlite3.Connection, guild_id: int, fid: int, appointment_type: str) -> str | None:
     row = conn.execute(
         "SELECT time FROM appointments WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
@@ -1096,13 +923,10 @@ def book_slot(conn: sqlite3.Connection, guild_id: int, fid: int, appointment_typ
 
 
 def free_slot(conn: sqlite3.Connection, guild_id: int, fid: int, appointment_type: str) -> bool:
-    cursor = conn.execute(
-        "DELETE FROM appointments WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
-        (guild_id, fid, appointment_type),
-    )
+    freed = delete_booking(conn, guild_id, fid, appointment_type)
     set_draft_time(conn, guild_id, fid, appointment_type, None)
     conn.commit()
-    return cursor.rowcount > 0
+    return freed
 
 
 def free_day(conn: sqlite3.Connection, guild_id: int, appointment_type: str, alliances: list | None = None) -> int:
@@ -1111,17 +935,12 @@ def free_day(conn: sqlite3.Connection, guild_id: int, appointment_type: str, all
     if alliances is not None:
         query += f" AND alliance IN ({','.join('?' * len(alliances))})"
         params += list(alliances)
-    pairs = [(guild_id, row[0], appointment_type) for row in conn.execute(query, params).fetchall()]
+    fids = [row[0] for row in conn.execute(query, params)]
     with conn:
-        conn.executemany(
-            "DELETE FROM appointments WHERE guild_id = ? AND fid = ? AND appointment_type = ?", pairs
-        )
-        conn.executemany(
-            """UPDATE minister_applications SET draft_time = NULL
-               WHERE guild_id = ? AND fid = ? AND appointment_type = ?""",
-            pairs,
-        )
-    return len(pairs)
+        for fid in fids:
+            delete_booking(conn, guild_id, fid, appointment_type)
+            set_draft_time(conn, guild_id, fid, appointment_type, None)
+    return len(fids)
 
 
 def application_count(conn: sqlite3.Connection, guild_id: int, appointment_type: str) -> int:
@@ -1137,10 +956,7 @@ def _free_slot_outside_window(conn: sqlite3.Connection, guild_id: int, fid: int,
     slot = booked_time(conn, guild_id, fid, appointment_type)
     if slot is None or in_window(slot, window_from, window_until):
         return
-    conn.execute(
-        "DELETE FROM appointments WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
-        (guild_id, fid, appointment_type),
-    )
+    delete_booking(conn, guild_id, fid, appointment_type)
     conn.execute(
         """UPDATE minister_applications SET flagged_time = ?
            WHERE guild_id = ? AND fid = ? AND appointment_type = ?""",
@@ -1174,8 +990,5 @@ def withdraw_application(conn: sqlite3.Connection, guild_id: int, fid: int, appo
         "DELETE FROM minister_applications WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
         (guild_id, fid, appointment_type),
     )
-    conn.execute(
-        "DELETE FROM appointments WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
-        (guild_id, fid, appointment_type),
-    )
+    delete_booking(conn, guild_id, fid, appointment_type)
     conn.commit()

@@ -30,7 +30,6 @@ def _queue(tmp_path, bot=None):
     )
     pq.bot = bot or types.SimpleNamespace(is_ready=lambda: False, cogs={})
     pq.conn = conn
-    pq.cursor = conn.cursor()
     pq._handlers = {}
     pq._processor_task = None
     pq._wake_event = asyncio.Event()

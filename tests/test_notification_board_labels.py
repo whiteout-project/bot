@@ -3,7 +3,6 @@
 Phases of one event share a single embed title, so each line carries the phase
 label; an instance id with no label must never reach the board.
 """
-import asyncio
 import importlib
 import logging
 import sqlite3
@@ -28,13 +27,12 @@ def _mk_cog():
 
 
 def _notif(notif_id, event_type, instance_identifier):
-    next_at = (datetime.now(pytz.UTC) + timedelta(hours=2)).isoformat()
-    return (notif_id, 20, 10, 0, "UTC", "EMBED_MESSAGE:x", 1, next_at, 1, 0, 0,
-            event_type, instance_identifier)
+    return sched.BoardEvent(datetime.now(pytz.UTC) + timedelta(hours=2), notif_id, 20, "EMBED_MESSAGE:x", 1,
+                            event_type, instance_identifier)
 
 
 def _line(cog, notif):
-    return asyncio.run(cog._format_event_line(notif, pytz.UTC, False, 0))
+    return cog._format_event_line(notif, pytz.UTC, False, False)
 
 
 def test_phases_of_one_event_get_distinct_lines():

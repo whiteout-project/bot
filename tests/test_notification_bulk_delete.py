@@ -72,8 +72,8 @@ def test_a_database_error_deletes_nothing_and_says_so():
     assert _left(cog) == [1, 2, 3, 4, 5] and refreshed == []
 
 
-def test_single_delete_still_refreshes_its_boards():
+def test_deleting_one_refreshes_its_boards():
     cog, refreshed = _mk_cog(boards=[(1, SERVER, "server", None), (2, SERVER, "channel", 10),
                                      (3, SERVER, "channel", 11)])
-    assert asyncio.run(cog.delete_notification(1)) is True
+    assert asyncio.run(cog.delete_notifications(SERVER, [1])) == 1
     assert refreshed == [2, 1]

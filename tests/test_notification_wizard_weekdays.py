@@ -39,7 +39,7 @@ def _update(cog, repeat_minutes, selected_weekdays=None):
     return asyncio.run(cog.update_notification(
         notification_id=1, hour=20, minute=0, timezone="UTC", description="d",
         notification_type=1, mention_type="none", repeat_minutes=repeat_minutes,
-        selected_weekdays=selected_weekdays, skip_board_update=True,
+        selected_weekdays=selected_weekdays,
         start_date=datetime(2026, 7, 27, tzinfo=pytz.UTC),
     ))
 

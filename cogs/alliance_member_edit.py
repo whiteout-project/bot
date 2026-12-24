@@ -103,18 +103,13 @@ def new_member_name_input(row_name=None, fid=None):
     )
 
 
-def _log_change(table: str, fid, old, new):
+def _log_change(table: str, column: str, fid, old, new):
     """Record a manual edit in the same history the sync used to write."""
     try:
-        with closing(sqlite3.connect('db/changes.sqlite', timeout=30.0)) as conn:
-            columns = ("old_nickname", "new_nickname") if table == "nickname_changes" \
-                else ("old_furnace_lv", "new_furnace_lv")
+        with closing(sqlite3.connect('db/changes.sqlite', timeout=30.0)) as conn, conn:
             conn.execute(
-                f"INSERT INTO {table} (fid, {columns[0]}, {columns[1]}, change_date) "
-                f"VALUES (?, ?, ?, ?)",
-                (fid, old, new, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-            )
-            conn.commit()
+                f"INSERT INTO {table} (fid, old_{column}, new_{column}, change_date) VALUES (?, ?, ?, ?)",
+                (fid, old, new, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     except sqlite3.Error as e:
         logger.warning(f"Member edit: could not write {table} history for {fid}: {e}")
 
@@ -159,10 +154,10 @@ def apply_member_edit(fid, *, nickname=None, furnace_lv=None, kid=None,
         conn.commit()
 
     if "name" in changed:
-        _log_change("nickname_changes", fid, old_nickname, nickname)
+        _log_change("nickname_changes", "nickname", fid, old_nickname, nickname)
         logger.info(f"Member edit: {fid} renamed '{old_nickname}' -> '{nickname}'")
     if "level" in changed:
-        _log_change("furnace_changes", fid, old_furnace, furnace_lv)
+        _log_change("furnace_changes", "furnace_lv", fid, old_furnace, furnace_lv)
         logger.info(f"Member edit: {fid} furnace {old_furnace} -> {furnace_lv}")
     if "state" in changed:
         logger.info(f"Member edit: {fid} state {old_kid} -> {kid}")
@@ -205,9 +200,9 @@ def parse_edit_line(line):
     fid = parts[0]
     if not fid.isdigit():
         return f"`{line.strip()[:60]}` - doesn't start with a player ID"
-    values = [parts[1] if len(parts) > 1 and parts[1] else None]
-    for index, (parser, error) in enumerate(_EDIT_LINE_COLUMNS, start=2):
-        raw = parts[index] if len(parts) > index else ""
+    name, *rest = (parts[1:] + [""] * 5)[:5]
+    values = [name or None]
+    for raw, (parser, error) in zip(rest, _EDIT_LINE_COLUMNS):
         value = parser(raw) if raw else None
         if raw and value is None:
             return f"`{fid}` - `{raw[:30]}` {error}"

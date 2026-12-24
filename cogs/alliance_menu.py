@@ -10,9 +10,10 @@ import discord
 
 from . import ui_v2
 from .bot_level_mapping import format_furnace_level
+from .db_helpers import alliance_name_of
 from .permission_handler import TIER_GLOBAL, TIER_OWNER, TIER_SERVER, PermissionManager
 from .permissions_menu import TIER_NAMES, tier_icon
-from .pimp_my_bot import count_text, menu_timeout, theme
+from .pimp_my_bot import count_text, menu_timeout, require_global_admin, theme
 
 logger = logging.getLogger('alliance')
 
@@ -35,6 +36,32 @@ async def may_manage(interaction: discord.Interaction, alliance_id: int) -> bool
 def _rows(database: str, sql: str, args=()) -> list[tuple]:
     with closing(sqlite3.connect(f"db/{database}.sqlite", timeout=30.0)) as db:
         return db.execute(sql, args).fetchall()
+
+
+class AllianceLayout(ui_v2.MenuLayout):
+    """A screen about `self.alliance_id`, only for admins who may manage that alliance."""
+
+    def __init__(self, user_id: int, alliance_id: int, cog=None, alliance_name: str = ""):
+        super().__init__(timeout=menu_timeout())
+        self.original_user_id = user_id
+        self.alliance_id = alliance_id
+        self.cog = cog
+        self.alliance_name = alliance_name
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await super().interaction_check(interaction) and await may_manage(interaction, self.alliance_id)
+
+    async def _back(self, interaction: discord.Interaction):
+        await self.cog.bot.get_cog("MainMenu").show_alliance_hub(interaction, self.alliance_id)
+
+
+async def show_alliance_screen(interaction: discord.Interaction, alliance_id: int, build):
+    """Opens the screen that `build(alliance name)` makes."""
+    name = alliance_name_of(alliance_id)
+    if name is None:
+        await ui_v2.tell(interaction, f"{theme.deniedIcon} Alliance not found.")
+        return
+    await build(name).display(interaction)
 
 
 def alliance_options(user_id: int, guild_id: int | None, picked: int | None = None) -> list[discord.SelectOption]:
@@ -114,20 +141,15 @@ class AlliancesView(ui_v2.MenuLayout):
         await self.menu.show_alliance_hub(interaction, int(interaction.data["values"][0]))
 
 
-class AllianceView(ui_v2.MenuLayout):
+class AllianceView(AllianceLayout):
     """Everything about one alliance."""
 
     def __init__(self, menu, interaction: discord.Interaction, alliance_id: int, notice: str = ""):
-        super().__init__(timeout=menu_timeout())
+        super().__init__(interaction.user.id, alliance_id)
         self.menu = menu
-        self.original_user_id = interaction.user.id
         self.guild_id = interaction.guild_id
-        self.alliance_id = alliance_id
         self.page = 0
         self._build(notice)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await super().interaction_check(interaction) and await may_manage(interaction, self.alliance_id)
 
     def _load(self):
         self.name, self.state, self.locked, self.multistate = _rows(
@@ -227,12 +249,7 @@ class SelfRegistrationView(ui_v2.MenuLayout):
         self._build()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not await super().interaction_check(interaction):
-            return False
-        if PermissionManager.is_admin(interaction.user.id)[1]:
-            return True
-        await ui_v2.tell(interaction, f"{theme.deniedIcon} {ONLY_GLOBAL}")
-        return False
+        return await super().interaction_check(interaction) and await require_global_admin(interaction, ONLY_GLOBAL)
 
     @property
     def _registration(self):

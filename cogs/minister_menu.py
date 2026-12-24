@@ -15,8 +15,8 @@ from .permission_handler import PermissionManager
 from .pimp_my_bot import count_text, menu_timeout, theme
 from .alliance_api_sync import syncs_names
 from .alliance_member_edit import apply_member_edit
-from .minister_post import DAY_ICONS, time_rows
-from .minister_schedule import DAY_CHANNEL_TYPES, LOG_CHANNEL, LOG_CHANNEL_TYPES, clear_page, day_slots
+from .minister_post import day_icon, time_rows
+from .minister_schedule import DAY_CHANNEL_TYPES, LOG_CHANNEL, LOG_CHANNEL_TYPES, clear_page, day_slots, in_server
 from . import minister_reminders, ui_v2
 from .minister_signup import (
     DAYS, EVENT_NAME, LIST_CODE_ALLIANCE, LIST_CODE_NAME, LIST_SHOW_ALLIANCE, SIGNUP_MODE_LABELS,
@@ -49,10 +49,6 @@ async def update_names_guide() -> str:
     if auto:
         return "Set booked ministers' names by hand. Player Sync fills them in on each sync"
     return "Manually set booked ministers' names"
-
-
-def day_icon(day: str) -> str:
-    return getattr(theme, DAY_ICONS[day])
 
 
 def channel_select(channel: discord.abc.GuildChannel | None, placeholder: str, on_pick, *, types=DAY_CHANNEL_TYPES,
@@ -108,7 +104,7 @@ class MinisterHub(MinisterPage):
             ui_v2.open_row(theme.shieldIcon, "Leaders' Panel", "Applications, sign-ups and starting a new cycle",
                            self.leaders_clicked),
             ui_v2.open_row(theme.announceIcon, "Channel Setup", "All channels are set" if all_set else
-                           f"{theme.warnIcon} {len(found)} of {len(self.channels)} channels are set", self.channels_clicked),
+                           f"{theme.warnIcon} {len(found)} of {len(self.channels)} channels are set", cog.show_channel_setup_menu),
             *archive,
             ui_v2.open_row(theme.settingsIcon, "Settings", "Sign-ups, reminders, names and how the lists look"
                            if is_global else "Fix the names of booked players", cog.show_settings_menu),
@@ -134,9 +130,6 @@ class MinisterHub(MinisterPage):
         leaders = self.cog.bot.get_cog("MinisterLeaders")
         if await leaders.check_leader(interaction):
             await leaders.show_days(interaction, self.cog.show_minister_channel_menu)
-
-    async def channels_clicked(self, interaction: discord.Interaction):
-        await self.cog.show_channel_setup_menu(interaction)
 
 
 class ChannelSetup(MinisterPage):
@@ -381,11 +374,9 @@ class SignupSettings(GlobalMinisterPage):
             await self.save(interaction, "mode", mode)
             await self.cog.refresh_days(self.guild_id)
 
-        async def back(interaction):
-            await self.reopen(interaction)
         await ui_v2.ConfirmPage(f"Switch to {SIGNUP_MODE_LABELS[mode]}?",
                                 f"{MODE_DESCRIPTIONS[mode]}\n\nAll bookings and applications are kept.", "Switch",
-                                switch, back, user_id=interaction.user.id, icon=theme.verifiedIcon).display(interaction)
+                                switch, self.reopen, user_id=interaction.user.id, icon=theme.verifiedIcon).display(interaction)
 
     async def channel_picked(self, interaction: discord.Interaction, channel_id: int | None):
         await interaction.response.defer()
@@ -496,7 +487,6 @@ class MinisterMenu(commands.Cog):
         self.svs_conn = sqlite3.connect("db/svs.sqlite", timeout=30.0, check_same_thread=False)
 
     async def cog_unload(self):
-        """Close database connections when cog is unloaded."""
         for conn in (self.users_conn, self.alliance_conn, self.svs_conn):
             conn.close()
 
@@ -539,8 +529,7 @@ class MinisterMenu(commands.Cog):
     # --- Screens ---
 
     async def show_minister_channel_menu(self, interaction: discord.Interaction):
-        if interaction.guild is None:
-            await ui_v2.tell(interaction, f"{theme.deniedIcon} This command must be used in a server, not in DMs.")
+        if not await in_server(interaction):
             return
         self.bot.get_cog("MinisterSchedule").scope_onto(interaction.guild.id)
         is_global = PermissionManager.is_admin(interaction.user.id)[1]
@@ -627,18 +616,16 @@ class MinisterMenu(commands.Cog):
         old_mode = self.slot_mode(guild_id)
         if new_mode == old_mode:
             return ""
-        migrations = [(fid, day, time, self.convert_time_slot(time, old_mode, new_mode), alliance)
-                      for fid, day, time, alliance in self.svs_conn.execute(
-                          "SELECT fid, appointment_type, time, alliance FROM appointments WHERE guild_id = ?",
-                          (guild_id,)).fetchall()]
-        draft_moves = [(fid, day, time, self.convert_time_slot(time, old_mode, new_mode), None)
-                       for fid, day, time in self.svs_conn.execute(
-                           """SELECT fid, appointment_type, draft_time FROM minister_applications
-                              WHERE guild_id = ? AND draft_time IS NOT NULL AND draft_time != ''""", (guild_id,)).fetchall()]
-        flag_moves = [(self.convert_time_slot(time, old_mode, new_mode), guild_id, fid, day)
-                      for fid, day, time in self.svs_conn.execute(
-                          """SELECT fid, appointment_type, flagged_time FROM minister_applications
-                             WHERE guild_id = ? AND flagged_time IS NOT NULL""", (guild_id,)).fetchall()]
+
+        def moves(query: str) -> list[tuple]:
+            """Player, day, old time and new time of every row."""
+            return [(fid, day, time, self.convert_time_slot(time, old_mode, new_mode))
+                    for fid, day, time in self.svs_conn.execute(query, (guild_id,)).fetchall()]
+        migrations = moves("SELECT fid, appointment_type, time FROM appointments WHERE guild_id = ?")
+        draft_moves = moves("""SELECT fid, appointment_type, draft_time FROM minister_applications
+                               WHERE guild_id = ? AND draft_time IS NOT NULL AND draft_time != ''""")
+        flag_moves = moves("""SELECT fid, appointment_type, flagged_time FROM minister_applications
+                              WHERE guild_id = ? AND flagged_time IS NOT NULL""")
         collisions = self.find_slot_collisions(migrations + draft_moves)
         if collisions:
             return (f"{theme.deniedIcon} The mode stays as it is. These bookings would end up in the same new slot:\n"
@@ -646,12 +633,12 @@ class MinisterMenu(commands.Cog):
 
         self.svs_conn.executemany(
             "UPDATE appointments SET time = ? WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
-            [(new_time, guild_id, fid, day) for fid, day, _, new_time, _ in migrations])
-        for fid, day, _, new_time, _ in draft_moves:
+            [(new_time, guild_id, fid, day) for fid, day, _, new_time in migrations])
+        for fid, day, _, new_time in draft_moves:
             set_draft_time(self.svs_conn, guild_id, fid, day, new_time)
         self.svs_conn.executemany(
             "UPDATE minister_applications SET flagged_time = ? WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
-            flag_moves)
+            [(new_time, guild_id, fid, day) for fid, day, _, new_time in flag_moves])
         set_reference(self.svs_conn, guild_id, "slot_mode", new_mode)
 
         if migrations:
@@ -661,7 +648,7 @@ class MinisterMenu(commands.Cog):
         return f"{theme.verifiedIcon} Switched to **{SLOT_MODE_NAMES[new_mode]}**. {moved}"
 
     async def log_slot_migration(self, guild_id: int, user, old_mode: int, new_mode: int, migrations):
-        lines = [f"`{old}` to `{new}` on {day}" for _, day, old, new, _ in migrations[:20]]
+        lines = [f"`{old}` to `{new}` on {day}" for _, day, old, new in migrations[:20]]
         if len(migrations) > 20:
             lines.append(f"…and {len(migrations) - 20} more")
         await self.bot.get_cog("MinisterPost").send_log(
@@ -673,7 +660,7 @@ class MinisterMenu(commands.Cog):
 
     def find_slot_collisions(self, migrations) -> list[str]:
         sources = {}
-        for fid, appointment_type, old_time, new_time, _ in migrations:
+        for fid, appointment_type, old_time, new_time in migrations:
             sources.setdefault((appointment_type, new_time), {})[fid] = old_time
         return [
             f"{appointment_type}: {', '.join(f'`{t}`' for t in sorted(set(owners.values())))} to `{new_time}`"
@@ -682,31 +669,14 @@ class MinisterMenu(commands.Cog):
         ]
 
     def convert_time_slot(self, time_str: str, old_mode: int, new_mode: int) -> str:
-        """Convert a time slot from old mode to new mode"""
+        if old_mode == new_mode or time_str == "00:00":
+            return time_str
+        if old_mode == 1 and time_str == "23:45":
+            return "23:30"  # the last slot has no later one
         hour, minute = map(int, time_str.split(":"))
-        total_minutes = hour * 60 + minute
+        minutes = hour * 60 + minute + (15 if old_mode == 1 else -15)
+        return f"{minutes // 60:02}:{minutes % 60:02}"
 
-        if old_mode == 0 and new_mode == 1:
-            # Standard → Offset
-            if total_minutes == 0:
-                return "00:00"
-            new_minutes = total_minutes - 15
-            new_hour = new_minutes // 60
-            new_min = new_minutes % 60
-            return f"{new_hour:02}:{new_min:02}"
-        elif old_mode == 1 and new_mode == 0:
-            # Offset → Standard
-            # Special case: 23:45 → 23:30 (no 00:00 available as it's first slot)
-            if total_minutes == 0:
-                return "00:00"
-            if time_str == "23:45":
-                return "23:30"
-            new_minutes = total_minutes + 15
-            new_hour = new_minutes // 60
-            new_min = new_minutes % 60
-            return f"{new_hour:02}:{new_min:02}"
-
-        return time_str
 
 async def setup(bot):
     await bot.add_cog(MinisterMenu(bot))

@@ -15,12 +15,11 @@ def _mk_pq(tmp_path):
     )
     conn.commit()
     pq.conn = conn
-    pq.cursor = conn.cursor()
     return pq
 
 
 def _add(pq, status, priority=100):
-    pq.cursor.execute(
+    pq.conn.execute(
         "INSERT INTO process_queue (action, status, priority, created_at) VALUES ('gift_redeem', ?, ?, 't')",
         (status, priority),
     )

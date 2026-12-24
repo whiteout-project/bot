@@ -7,12 +7,14 @@ from typing import Optional
 import discord
 from discord.ext import commands
 
-from . import ui_v2
+from . import info_message, ocr_resume, ui_v2
 from .pimp_my_bot import theme
 from .permission_handler import PermissionManager
 from .attendance_ocr_parsers import (
     build_session,
+    build_session_from_snapshot,
     classify_event,
+    EVENT_TYPES,
     OcrUploadSession,
     _load_existing_session_data,
 )
@@ -45,8 +47,6 @@ class AttendanceOCR(commands.Cog):
         if self._resume_done:
             return
         self._resume_done = True
-        from . import ocr_resume
-        from .attendance_ocr_parsers import build_session_from_snapshot
         for key, payload in ocr_resume.load_all('attendance'):
             try:
                 channel, gone = await ocr_resume.resolve_channel(self.bot, payload.get('channel_id'))
@@ -57,11 +57,9 @@ class AttendanceOCR(commands.Cog):
                 if channel is None:
                     logger.warning(f"AttendanceOCR: channel {payload.get('channel_id')} unreachable; keeping its interrupted session")
                     continue
-                if payload.get('finalized') or payload.get('cancelled'):
-                    # Stale leftover from a finished session - prune, don't resurrect.
-                    ocr_resume.delete(key)
-                    continue
-                session = build_session_from_snapshot(self, channel, payload)
+                # A leftover from a finished session is pruned, not resurrected.
+                finished = payload.get('finalized') or payload.get('cancelled')
+                session = None if finished else build_session_from_snapshot(self, channel, payload)
                 if session is None:
                     ocr_resume.delete(key)
                     continue
@@ -79,23 +77,6 @@ class AttendanceOCR(commands.Cog):
         "Screenshot Upload — no event types configured",  # empty-state heading
     )
 
-    def _looks_like_info_message(self, msg: discord.Message) -> bool:
-        """True if this is a bot-authored info message from any historical version."""
-        if msg.author.id != self.bot.user.id:
-            return False
-        content = msg.content or ""
-        return any(fp in content for fp in self._INFO_MSG_FINGERPRINTS)
-
-    async def _find_bot_info_messages(self, channel: discord.TextChannel) -> list[discord.Message]:
-        """Scan pinned messages for bot-authored info messages (current or stale).
-        Pinned-only is bounded to <=50 messages per channel and is where every
-        version of the info message has lived."""
-        try:
-            pins = await channel.pins()
-        except (discord.Forbidden, discord.HTTPException):
-            return []
-        return [m for m in pins if self._looks_like_info_message(m)]
-
     async def refresh_info_message(self, channel_id: int) -> None:
         settings = get_channel_settings(channel_id)
         if settings is None:
@@ -104,81 +85,13 @@ class AttendanceOCR(commands.Cog):
         if channel is None:
             return
 
-        # Self-heal: find any bot-authored info messages from any historical
-        # version sitting pinned in the channel. Includes the one tracked by
-        # info_message_id if present, plus any older untracked ones.
-        ours = await self._find_bot_info_messages(channel)
         tracked_id = settings.get("info_message_id")
-        if tracked_id and not any(m.id == tracked_id for m in ours):
-            # The stored ID isn't pinned (or isn't ours anymore) — try fetching
-            # it directly in case it exists but is unpinned.
-            try:
-                tracked_msg = await channel.fetch_message(tracked_id)
-                if self._looks_like_info_message(tracked_msg):
-                    ours.append(tracked_msg)
-            except (discord.NotFound, discord.Forbidden):
-                pass
-
-        # If info message is toggled OFF, remove every one we found and clear
-        # the stored ID. Includes pre-tracking-era leftovers.
-        if not settings["post_info_message"]:
-            for m in ours:
-                try:
-                    await m.delete()
-                except (discord.NotFound, discord.Forbidden):
-                    pass
-            if tracked_id:
-                set_info_message_id(channel_id, None)
-            return
-
-        content = render_info_message(channel_id)
-
-        # Keep exactly one — prefer the tracked one, else the most recent.
-        keep: discord.Message | None = None
-        if tracked_id:
-            for m in ours:
-                if m.id == tracked_id:
-                    keep = m
-                    break
-        if keep is None and ours:
-            keep = max(ours, key=lambda m: m.created_at)
-
-        # Delete duplicates (older bot info messages left around)
-        for m in ours:
-            if keep is None or m.id != keep.id:
-                try:
-                    await m.delete()
-                except (discord.NotFound, discord.Forbidden):
-                    pass
-
-        if keep is None:
-            # Nothing existing — post fresh.
-            try:
-                keep = await channel.send(content)
-            except discord.Forbidden:
-                logger.warning(f"AttendanceOCR: cannot post info message in channel {channel_id}")
-                return
-            set_info_message_id(channel_id, keep.id)
-        else:
-            try:
-                await keep.edit(content=content)
-            except discord.Forbidden:
-                return
-            if keep.id != tracked_id:
-                set_info_message_id(channel_id, keep.id)
-
-        if settings["pin_info_message"]:
-            try:
-                if not keep.pinned:
-                    await keep.pin(reason="Screenshot Upload info message")
-            except discord.Forbidden:
-                pass
-        else:
-            try:
-                if keep.pinned:
-                    await keep.unpin(reason="Screenshot Upload pin toggled off")
-            except discord.Forbidden:
-                pass
+        message_id = await info_message.refresh_info_message(
+            self.bot, channel, self._INFO_MSG_FINGERPRINTS, tracked_id,
+            render_info_message(channel_id) if settings["post_info_message"] else None,
+            settings["pin_info_message"], "Screenshot Upload info message")
+        if message_id != tracked_id:
+            set_info_message_id(channel_id, message_id)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -220,8 +133,8 @@ class AttendanceOCR(commands.Cog):
 
         lock = self._session_locks.setdefault(key, asyncio.Lock())
         async with lock:
-            session = self.active_sessions.get(key)
-            if session is not None and not session.finalized and not session.cancelled:
+            session = self._open_session(key)
+            if session is not None:
                 await session.add_attachments(images)
                 await self._maybe_delete_source(message, settings)
                 return
@@ -236,33 +149,12 @@ class AttendanceOCR(commands.Cog):
             classification, ocr_text = await self._classify_images(
                 message.channel.id, images
             )
-            event_type = classification[0] if classification else None
-            if event_type is None:
+            if classification is None:
                 await self._discard_status(status_message)
-                # Log the OCR text snippet — invaluable when an admin reports
-                # "the bot can't identify my screenshot" and we need to see
-                # what RapidOCR actually produced.
-                preview = (ocr_text or "<empty>")[:300].replace("\n", " ")
-                logger.info(
-                    f"AttendanceOCR: classification failed in channel {message.channel.id}. "
-                    f"OCR preview: {preview!r}"
-                )
-                enabled = get_enabled_events(message.channel.id)
-                from .attendance_ocr_parsers import EVENT_TYPES
-                enabled_labels = ", ".join(
-                    EVENT_TYPES[et].label for et in enabled if et in EVENT_TYPES
-                ) or "(none)"
-                await message.channel.send(
-                    f"{theme.warnIcon} Couldn't identify the event in that screenshot.\n"
-                    f"This channel accepts: **{enabled_labels}**\n"
-                    f"If your screenshot is for one of these, the bot's text "
-                    f"recognition may have misread it. Try a clearer screenshot, "
-                    f"or ask an admin to add the missing event type if your "
-                    f"screenshot is for something else.",
-                    delete_after=30,
-                )
+                await self._report_unidentified(message.channel, ocr_text)
                 return
 
+            event_type = classification[0]
             new_session = build_session(
                 event_type,
                 cog=self, channel=message.channel,
@@ -280,21 +172,45 @@ class AttendanceOCR(commands.Cog):
             await new_session.start(images, status_message=status_message)
             await self._maybe_delete_source(message, settings)
 
-    def _session_open_or_starting(self, key: tuple[int, int]) -> bool:
+    async def _report_unidentified(self, channel: discord.abc.Messageable, ocr_text: str) -> None:
+        """Tell the uploader that no enabled event matched, and what this channel accepts."""
+        # Log the OCR text snippet — invaluable when an admin reports
+        # "the bot can't identify my screenshot" and we need to see
+        # what RapidOCR actually produced.
+        preview = (ocr_text or "<empty>")[:300].replace("\n", " ")
+        logger.info(
+            f"AttendanceOCR: classification failed in channel {channel.id}. "
+            f"OCR preview: {preview!r}"
+        )
+        enabled_labels = ", ".join(EVENT_TYPES[et].label for et in get_enabled_events(channel.id)) or "(none)"
+        await channel.send(
+            f"{theme.warnIcon} Couldn't identify the event in that screenshot.\n"
+            f"This channel accepts: **{enabled_labels}**\n"
+            f"If your screenshot is for one of these, the bot's text "
+            f"recognition may have misread it. Try a clearer screenshot, "
+            f"or ask an admin to add the missing event type if your "
+            f"screenshot is for something else.",
+            delete_after=30,
+        )
+
+    def _open_session(self, key: tuple[int, int]) -> Optional[OcrUploadSession]:
         session = self.active_sessions.get(key)
-        if session is not None and not session.finalized and not session.cancelled:
-            return True
+        if session is None or session.finalized or session.cancelled:
+            return None
+        return session
+
+    def _session_open_or_starting(self, key: tuple[int, int]) -> bool:
         lock = self._session_locks.get(key)
-        return lock is not None and lock.locked()
+        return self._open_session(key) is not None or (lock is not None and lock.locked())
 
     async def _maybe_delete_source(self, message: discord.Message, settings: dict) -> None:
         """Delete the user's upload message after its attachments have been
         processed, when the channel has auto_delete_screenshots enabled."""
-        if not settings.get("auto_delete_screenshots", True):
+        if not settings["auto_delete_screenshots"]:
             return
         try:
             await message.delete()
-        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        except discord.HTTPException:
             # Forbidden = bot lacks Manage Messages; nothing actionable.
             pass
 
@@ -316,7 +232,7 @@ class AttendanceOCR(commands.Cog):
             return
         try:
             await status_message.delete()
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        except discord.HTTPException:
             pass
 
     async def _classify_images(
@@ -362,33 +278,19 @@ class AttendanceOCR(commands.Cog):
             return False
 
         data = _load_existing_session_data(session_id)
-        session.detected_date = data.get("event_date")
-        session.detected_legion = data.get("event_subtype")
-        session.detected_time = data.get("event_time")
-        session.alliance_rank = data.get("alliance_rank")
-        session.alliance_scores = data.get("alliance_scores", [])
-        session.stats = data.get("stats", {})
-        session.mvps = data.get("mvps", [])
+        session.detected_date = data["event_date"]
+        session.detected_legion = data["event_subtype"]
+        session.detected_time = data["event_time"]
+        session.alliance_rank = data["alliance_rank"]
+        session.alliance_scores = data["alliance_scores"]
+        session.stats = data["stats"]
+        session.mvps = data["mvps"]
         # Carry the saved fid + present/absent so the editor reflects the stored
         # record (not a fresh re-match) and an untouched Submit round-trips unchanged.
-        session.result_rows = [
-            {"name": r.get("name") or "", "value": int(r.get("value") or 0),
-             "fid": r.get("fid"), "saved_status": r.get("saved_status")}
-            for r in data.get("rows", [])
-        ]
-        session.registered_rows = [
-            {"name": r.get("name") or "", "value": int(r.get("value") or 0),
-             "fid": r.get("fid"), "saved_status": r.get("saved_status")}
-            for r in data.get("registered_rows", [])
-        ]
+        session.result_rows = data["rows"]
+        session.registered_rows = data["registered_rows"]
 
-        view = EventReviewView(
-            session,
-            registration_value_label=session.registration_value_label,
-            result_value_label=session.result_value_label,
-            existing_session_id=session_id,
-            edit_mode=True,
-        )
+        view = EventReviewView(session, existing_session_id=session_id, edit_mode=True)
         await view.display(interaction)
         return True
 

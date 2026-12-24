@@ -9,8 +9,8 @@ import discord
 
 from . import ui_v2
 from .pimp_my_bot import (
-    DEFAULT_EMOJI, DEFAULT_ICON_VALUES, ICON_CATEGORIES, ICON_NAMES, THEME_DB_PATH, count_text, menu_timeout,
-    resolve_emoji_input, theme
+    DEFAULT_EMOJI, DEFAULT_ICON_VALUES, ICON_CATEGORIES, ICON_NAMES, THEME_DB_PATH, count_text, load_theme,
+    menu_timeout, parse_color, resolve_emoji_input, theme
 )
 
 COLORS = {  # column: (name, default, what it's used for)
@@ -30,13 +30,6 @@ CATEGORY_ICONS = {
 }
 SESSION_SECONDS = 300  # how long the bot waits for an emoji in chat
 SAMPLE_LENGTH = 260    # of a category's icons in the overview; custom emojis are long
-
-
-def load_theme(theme_name: str) -> dict:
-    with sqlite3.connect(THEME_DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute("SELECT * FROM pimpsettings WHERE themeName=?", (theme_name,)).fetchone()
-    return dict(row) if row else {}
 
 
 def save_values(theme_name: str, values: dict):
@@ -67,10 +60,7 @@ def color_square(hex_color: str) -> str:
 
 
 def color_number(hex_color: str) -> int:
-    try:
-        return int(hex_color.lstrip("#"), 16)
-    except ValueError:
-        return theme.emColor1
+    return parse_color(hex_color, theme.emColor1)
 
 
 class ThemeEditorView(ui_v2.MenuLayout):

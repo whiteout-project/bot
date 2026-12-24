@@ -11,21 +11,27 @@ from typing import Optional, Dict, List
 
 from . import ui_v2
 from .alliance_menu import opens
+from .db_helpers import add_missing_columns
 from .notification_editor import embed_blocks, embed_text_form, look_form
 from .notification_event_types import (
-    EVENT_CONFIG, get_event_icon, get_instance_defaults, get_instance_display_name, get_instance_labels
+    EVENT_CONFIG, get_event_icon, get_instance_defaults, get_instance_display_name,
+    get_instance_labels
 )
-from .notification_fields import PLACEHOLDERS, join_words
-from .permission_handler import PermissionManager
+from .notification_fields import PLACEHOLDERS, check_admin, join_words
 from .pimp_my_bot import count_text, menu_timeout, theme
 
 logger = logging.getLogger('notification')
 
 DEFAULT_COLOR = "3447003"  # Discord blue
+TEMPLATE_FIELDS = ("template_id", "template_name", "event_type", "description", "notification_type", "embed_title",
+                   "embed_description", "embed_color", "embed_image_url", "embed_thumbnail_url", "repeat_config",
+                   "is_global", "created_by", "mention_message", "footer", "author", "instance_identifier")
 
 
-def build_instance_template_name(event_type: str, instance_id: str) -> str:
-    """Template row name for a sub-event, e.g. 'SvS - Battle Start'"""
+def build_template_name(event_type: str, instance_id: Optional[str]) -> str:
+    """Template row name, with the sub-event if it is for one, e.g. 'SvS - Battle Start'"""
+    if instance_id is None:
+        return event_type
     return f"{event_type} - {get_instance_display_name(event_type, instance_id) or instance_id}"
 
 
@@ -48,10 +54,7 @@ def build_default_repeat_config(event_name: str, config: Dict) -> str:
     elif schedule_type == "global_weekly":
         repeat_config = {"type": "fixed_days", "days": [4]}
     elif schedule_type == "global_biweekly":
-        if event_name == "Crazy Joe":
-            repeat_config = {"type": "custom"}
-        else:
-            repeat_config = {"type": "interval", "minutes": 20160}
+        repeat_config = {"type": "custom"} if event_name == "Crazy Joe" else {"type": "interval", "minutes": 20160}
     elif schedule_type in ["global_monthly", "global_4weekly", "global_4weekly_alt"]:
         repeat_config = {"type": "interval", "minutes": 40320}
     else:
@@ -99,10 +102,9 @@ class NotificationTemplates(commands.Cog):
         """)
         self.conn.commit()
 
-        # Migrate: Add mention_message, footer, and author columns if they don't exist
-        self._migrate_add_embed_text_fields()
-
-        # Migrate: Add instance_identifier column for sub-event template rows
+        add_missing_columns(self.cursor, "notification_templates",
+                            {"mention_message": "TEXT", "footer": "TEXT", "author": "TEXT"})
+        self.conn.commit()
         self._migrate_add_instance_identifier()
 
         # Populate pre-built templates if none exist
@@ -117,69 +119,35 @@ class NotificationTemplates(commands.Cog):
         self._sync_default_templates()
 
     async def cog_unload(self):
-        """Close database connections when cog is unloaded."""
-        try:
-            self.conn.close()
-        except Exception:
-            pass
-
-    def _migrate_add_embed_text_fields(self):
-        """Add mention_message, footer, and author columns if they don't exist"""
-        self.cursor.execute("PRAGMA table_info(notification_templates)")
-        columns = [column[1] for column in self.cursor.fetchall()]
-
-        if 'mention_message' not in columns:
-            self.cursor.execute("ALTER TABLE notification_templates ADD COLUMN mention_message TEXT")
-            self.cursor.execute("ALTER TABLE notification_templates ADD COLUMN footer TEXT")
-            self.cursor.execute("ALTER TABLE notification_templates ADD COLUMN author TEXT")
-            self.conn.commit()
+        self.conn.close()
 
     def _migrate_add_instance_identifier(self):
         """Add the instance_identifier column that marks a row as one event's sub-event"""
-        self.cursor.execute("PRAGMA table_info(notification_templates)")
-        columns = [column[1] for column in self.cursor.fetchall()]
-
-        if 'instance_identifier' not in columns:
-            self.cursor.execute("ALTER TABLE notification_templates ADD COLUMN instance_identifier TEXT")
+        if add_missing_columns(self.cursor, "notification_templates", {"instance_identifier": "TEXT"}):
             self.conn.commit()
             logger.info("Added instance_identifier column to notification_templates")
             print("Added instance_identifier column to notification_templates")
 
+    def _insert_default(self, event_name: str, config: Dict, embed_description: str, instance_id: str = None):
+        self.cursor.execute("""
+            INSERT INTO notification_templates
+            (template_name, event_type, instance_identifier, description, notification_type,
+             embed_title, embed_description, embed_color, embed_image_url,
+             embed_thumbnail_url, repeat_config, is_global, created_by)
+            VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 1, NULL)
+        """, (build_template_name(event_name, instance_id), event_name, instance_id,
+              config.get("default_notification_type", 1), build_default_embed_title(config), embed_description,
+              DEFAULT_COLOR, config.get("image_url", ""), config.get("thumbnail_url", ""),
+              build_default_repeat_config(event_name, config)))
+
     def _ensure_instance_templates(self):
         """Create one editable template row per sub-event, skipping any that already exist"""
         created = 0
-
         for event_name, config in EVENT_CONFIG.items():
-            embed_title = build_default_embed_title(config)
-            repeat_config = build_default_repeat_config(event_name, config)
-
             for instance_id, description in get_instance_defaults(event_name).items():
-                self.cursor.execute("""
-                    INSERT INTO notification_templates
-                    (template_name, event_type, instance_identifier, description, notification_type,
-                     embed_title, embed_description, embed_color, embed_image_url,
-                     embed_thumbnail_url, repeat_config, is_global, created_by)
-                    SELECT ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 1, NULL
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM notification_templates
-                        WHERE event_type = ? AND instance_identifier = ?
-                    )
-                """, (
-                    build_instance_template_name(event_name, instance_id),
-                    event_name,
-                    instance_id,
-                    config.get("default_notification_type", 1),
-                    embed_title,
-                    description,
-                    "3447003",
-                    config.get("image_url", ""),
-                    config.get("thumbnail_url", ""),
-                    repeat_config,
-                    event_name,
-                    instance_id
-                ))
-                created += self.cursor.rowcount
-
+                if not self.get_event_template(event_name, instance_id):
+                    self._insert_default(event_name, config, description, instance_id)
+                    created += 1
         self.conn.commit()
 
         if created:
@@ -188,163 +156,53 @@ class NotificationTemplates(commands.Cog):
 
     def _sync_default_templates(self):
         """Sync non-customized templates with latest values from notification_event_types.py"""
-        # First, handle any renamed events (old_name -> new_name)
-        renamed_events = {
-            "Mercenary Bosses": "Mercenary Prestige",
-        }
+        renamed_events = {"Mercenary Bosses": "Mercenary Prestige"}
         for old_name, new_name in renamed_events.items():
-            # Update templates table
             self.cursor.execute("""
                 UPDATE notification_templates
                 SET event_type = ?, template_name = ?
                 WHERE event_type = ?
             """, (new_name, new_name, old_name))
-            # Also update bear_notifications table
             self.cursor.execute("""
                 UPDATE bear_notifications
                 SET event_type = ?
                 WHERE event_type = ?
             """, (new_name, old_name))
 
-        # Now sync values from EVENT_CONFIG
         for event_name, config in EVENT_CONFIG.items():
-            image_url = config.get("image_url", "")
-            thumbnail_url = config.get("thumbnail_url", "")
-            description = config.get("description", "")
-            repeat_config = build_default_repeat_config(event_name, config)
-
-            # Only update templates that haven't been customized (is_global = 1)
-            self.cursor.execute("""
-                UPDATE notification_templates
-                SET embed_image_url = ?, embed_thumbnail_url = ?, embed_description = ?,
-                    repeat_config = ?
-                WHERE event_type = ? AND is_global = 1 AND instance_identifier IS NULL
-            """, (image_url, thumbnail_url, description, repeat_config, event_name))
-
             # Sub-event rows keep their own default wording
-            for instance_id, instance_description in get_instance_defaults(event_name).items():
+            descriptions = {None: config.get("description", "")} | get_instance_defaults(event_name)
+            for instance_id, description in descriptions.items():
+                # Only update templates that haven't been customized (is_global = 1)
                 self.cursor.execute("""
                     UPDATE notification_templates
                     SET embed_image_url = ?, embed_thumbnail_url = ?, embed_description = ?,
                         repeat_config = ?
-                    WHERE event_type = ? AND is_global = 1 AND instance_identifier = ?
-                """, (image_url, thumbnail_url, instance_description, repeat_config,
-                      event_name, instance_id))
+                    WHERE event_type = ? AND is_global = 1 AND instance_identifier IS ?
+                """, (config.get("image_url", ""), config.get("thumbnail_url", ""), description,
+                      build_default_repeat_config(event_name, config), event_name, instance_id))
 
         self.conn.commit()
 
     def _populate_default_templates(self):
         """Populate database with pre-built templates for all event types"""
-        templates = []
-
         for event_name, config in EVENT_CONFIG.items():
-            description = config.get("description", "")
-            image_url = config.get("image_url", "")
-            thumbnail_url = config.get("thumbnail_url", "")
-            notification_type = config.get("default_notification_type", 1)
-
-            templates.append({
-                "template_name": event_name,
-                "event_type": event_name,
-                "description": "",  # Will be generated dynamically when displaying
-                "notification_type": notification_type,
-                "embed_title": build_default_embed_title(config),
-                "embed_description": description,
-                "embed_color": DEFAULT_COLOR,
-                "embed_image_url": image_url,
-                "embed_thumbnail_url": thumbnail_url,
-                "repeat_config": build_default_repeat_config(event_name, config),
-                "is_global": 1,
-                "created_by": None
-            })
-
-        # Insert all templates
-        for template in templates:
-            self.cursor.execute("""
-                INSERT INTO notification_templates
-                (template_name, event_type, description, notification_type, embed_title,
-                 embed_description, embed_color, embed_image_url, embed_thumbnail_url,
-                 repeat_config, is_global, created_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                template["template_name"],
-                template["event_type"],
-                template["description"],
-                template["notification_type"],
-                template["embed_title"],
-                template["embed_description"],
-                template["embed_color"],
-                template["embed_image_url"],
-                template["embed_thumbnail_url"],
-                template["repeat_config"],
-                template["is_global"],
-                template["created_by"]
-            ))
-
+            self._insert_default(event_name, config, config.get("description", ""))
         self.conn.commit()
 
-    async def check_admin(self, interaction: discord.Interaction) -> bool:
-        """Check if user is an admin"""
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} You don't have permission to use this command!",
-                ephemeral=True
-            )
-        return is_admin
+    def _templates(self, rest_of_query: str, params: tuple = ()) -> List[Dict]:
+        self.cursor.execute(f"SELECT {', '.join(TEMPLATE_FIELDS)} FROM notification_templates {rest_of_query}", params)
+        return [dict(zip(TEMPLATE_FIELDS, row)) for row in self.cursor.fetchall()]
 
     def get_template(self, template_id: int) -> Optional[Dict]:
         """Get a template by ID"""
-        self.cursor.execute("""
-            SELECT template_id, template_name, event_type, description, notification_type,
-                   default_times, embed_title, embed_description, embed_color,
-                   embed_image_url, embed_thumbnail_url, repeat_config, is_global, created_by,
-                   mention_message, footer, author, instance_identifier
-            FROM notification_templates
-            WHERE template_id = ?
-        """, (template_id,))
-
-        row = self.cursor.fetchone()
-        if not row:
-            return None
-
-        return {
-            "template_id": row[0],
-            "template_name": row[1],
-            "event_type": row[2],
-            "description": row[3],
-            "notification_type": row[4],
-            "default_times": row[5],
-            "embed_title": row[6],
-            "embed_description": row[7],
-            "embed_color": row[8],
-            "embed_image_url": row[9],
-            "embed_thumbnail_url": row[10],
-            "repeat_config": row[11],
-            "is_global": row[12],
-            "created_by": row[13],
-            "mention_message": row[14],
-            "footer": row[15],
-            "author": row[16],
-            "instance_identifier": row[17]
-        }
+        return next(iter(self._templates("WHERE template_id = ?", (template_id,))), None)
 
     def get_event_template(self, event_type: str, instance_identifier: Optional[str] = None) -> Optional[Dict]:
         """Get an event's own template row, or the row for one of its sub-events"""
-        if instance_identifier:
-            self.cursor.execute("""
-                SELECT template_id FROM notification_templates
-                WHERE event_type = ? AND instance_identifier = ?
-            """, (event_type, instance_identifier))
-        else:
-            self.cursor.execute("""
-                SELECT template_id FROM notification_templates
-                WHERE event_type = ? AND instance_identifier IS NULL
-                ORDER BY template_id ASC
-            """, (event_type,))
-
-        row = self.cursor.fetchone()
-        return self.get_template(row[0]) if row else None
+        found = self._templates("WHERE event_type = ? AND instance_identifier IS ? ORDER BY template_id LIMIT 1",
+                                (event_type, instance_identifier or None))
+        return found[0] if found else None
 
     def apply_description_to_instances(self, event_type: str, embed_description: str,
                                        user_id: int = None) -> int:
@@ -374,30 +232,18 @@ class NotificationTemplates(commands.Cog):
 
     def reset_template_to_default(self, template_id: int, event_type: str) -> bool:
         """Reset a template to its default values from notification_event_types.py"""
-        config = EVENT_CONFIG.get(event_type)
-
-        # If not found, try to find a matching event by partial name match
-        if not config:
-            for event_name, event_config in EVENT_CONFIG.items():
-                if event_type in event_name or event_name in event_type:
-                    config = event_config
-                    event_type = event_name  # Update to the correct name
-                    break
-
-        if not config:
-            return False
+        if event_type not in EVENT_CONFIG:
+            # Older names are a part of the current name, or the other way around
+            event_type = next((name for name in EVENT_CONFIG if event_type in name or name in event_type), None)
+            if not event_type:
+                return False
+        config = EVENT_CONFIG[event_type]
 
         existing = self.get_template(template_id)
-        instance_id = existing.get("instance_identifier") if existing else None
-
-        if instance_id:
-            description = get_instance_defaults(event_type).get(instance_id)
-            if description is None:
-                return False
-            template_name = build_instance_template_name(event_type, instance_id)
-        else:
-            description = config.get("description", "")
-            template_name = event_type
+        instance_id = existing["instance_identifier"] or None if existing else None
+        description = get_instance_defaults(event_type).get(instance_id) if instance_id else config.get("description", "")
+        if description is None:
+            return False
 
         self.cursor.execute("""
             UPDATE notification_templates
@@ -406,46 +252,17 @@ class NotificationTemplates(commands.Cog):
                 is_global = 1, event_type = ?, template_name = ?
             WHERE template_id = ?
         """, (config.get("image_url", ""), config.get("thumbnail_url", ""), description,
-              build_default_embed_title(config), DEFAULT_COLOR, event_type, template_name, template_id))
+              build_default_embed_title(config), DEFAULT_COLOR, event_type,
+              build_template_name(event_type, instance_id), template_id))
         self.conn.commit()
         return True
 
-    def get_templates_by_event_type(self, event_type: Optional[str] = None) -> List[Dict]:
-        """Get all templates, optionally filtered by event type"""
-        if event_type:
-            self.cursor.execute("""
-                SELECT template_id, template_name, event_type, description, notification_type,
-                       embed_title, embed_description, is_global, created_by, instance_identifier
-                FROM notification_templates
-                WHERE event_type = ?
-                ORDER BY instance_identifier IS NOT NULL, template_name ASC
-            """, (event_type,))
-        else:
-            self.cursor.execute("""
-                SELECT template_id, template_name, event_type, description, notification_type,
-                       embed_title, embed_description, is_global, created_by, instance_identifier
-                FROM notification_templates
-                ORDER BY event_type ASC, instance_identifier IS NOT NULL, template_name ASC
-            """)
-
-        results = []
-        for row in self.cursor.fetchall():
-            results.append({
-                "template_id": row[0],
-                "template_name": row[1],
-                "event_type": row[2],
-                "description": row[3],
-                "notification_type": row[4],
-                "embed_title": row[5],
-                "embed_description": row[6],
-                "is_global": row[7],
-                "created_by": row[8],
-                "instance_identifier": row[9]
-            })
-        return results
+    def get_all_templates(self) -> List[Dict]:
+        """Every template by event, each event before its sub-events"""
+        return self._templates("ORDER BY event_type ASC, instance_identifier IS NOT NULL, template_name ASC")
 
     async def show_templates(self, interaction: discord.Interaction):
-        if await self.check_admin(interaction):
+        if await check_admin(interaction):
             await TemplatesView(self, interaction.user.id).display(interaction)
 
 
@@ -460,7 +277,7 @@ class TemplatesView(ui_v2.MenuLayout):
         self._build()
 
     def _build(self):
-        templates = self.cog.get_templates_by_event_type()
+        templates = self.cog.get_all_templates()
         options = [discord.SelectOption(label=template["template_name"][:100], value=str(template["template_id"]),
                                         emoji=get_event_icon(template["event_type"]),
                                         description=None if template["is_global"] else "Changed by an admin")

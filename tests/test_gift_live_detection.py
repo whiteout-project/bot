@@ -48,7 +48,7 @@ def _embed(description):
 def _run(cog, message, monkeypatch):
     enqueued = []
 
-    async def fake_enqueue(cog_, code, source, msg_, chan):
+    async def fake_enqueue(cog_, code, source, msg_):
         enqueued.append(code)
 
     monkeypatch.setattr(go.gift_redemption, "enqueue_validation", fake_enqueue)

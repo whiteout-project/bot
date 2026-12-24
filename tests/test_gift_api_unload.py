@@ -6,6 +6,7 @@ Gift Code Found" notifications and doubled validation traffic per reload.
 """
 import asyncio
 import importlib
+import sqlite3
 from types import SimpleNamespace
 
 go = importlib.import_module("cogs.gift_operations")
@@ -13,6 +14,8 @@ go = importlib.import_module("cogs.gift_operations")
 
 def test_cog_unload_shuts_down_api_client():
     cog = go.GiftOperations.__new__(go.GiftOperations)
+    cog._revalidation_tasks = {}
+    cog.conn = cog.settings_conn = cog.alliance_conn = sqlite3.connect(":memory:")
     calls = []
 
     async def api_unload():
@@ -23,10 +26,3 @@ def test_cog_unload_shuts_down_api_client():
     asyncio.run(cog.cog_unload())
 
     assert calls == ["api"], "cog_unload must shut down the GiftCodeAPI client"
-
-
-def test_cog_unload_survives_missing_api():
-    cog = go.GiftOperations.__new__(go.GiftOperations)
-    cog.api = None
-
-    asyncio.run(cog.cog_unload())  # must not raise

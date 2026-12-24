@@ -53,11 +53,10 @@ def test_latest_deltas_batch(db):
     assert 8 not in out
 
 
-def test_history_newest_first(db):
+def test_combat_power_has_its_own_history(db):
     pc.record_change(9, "combat_power", 100, 200, "2026-01-01T00:00:00")
-    pc.record_change(9, "combat_power", 200, 250, "2026-02-01T00:00:00")
-    h = pc.history(9, "combat_power")
-    assert [r["new"] for r in h] == [250, 200]
+    assert pc.latest_deltas([9], "combat_power")[9]["new"] == 200
+    assert pc.latest_deltas([9], "power") == {}
 
 
 def test_format_delta():
@@ -72,4 +71,3 @@ def test_reads_safe_on_cold_db(tmp_path, monkeypatch):
     # No ensure_tables() call here - reads must not raise on a missing table.
     assert pc.latest_deltas([1, 2], "power") == {}
     assert pc.deltas_at([1], "power", "t") == {}
-    assert pc.history(1, "power") == []

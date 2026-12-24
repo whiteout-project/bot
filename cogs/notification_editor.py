@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 import discord
 
 from . import ui_v2
-from .notification_event_types import get_event_icon, get_event_types, get_timezone
+from .notification_event_types import EVENT_TYPES, get_event_icon, get_timezone
 from .notification_fields import (
     CUSTOM_TIMES, PLACEHOLDERS, FieldForm, channel_picker, event_label, field, fill_placeholders, mention_picker,
     mention_warning, read_start, read_zone, repeat_picker, send_times_picker, titled, web_link, weekdays_of, zone_label)
@@ -117,11 +117,10 @@ async def save_notification(system, one: Notification, user_id: int):
         while one.start.weekday() not in one.weekdays:
             one.start = get_timezone(one.timezone).localize(one.start.replace(tzinfo=None) + timedelta(days=1))
     if one.id is None:
-        system.current_embed_data = one.embed
         one.id = await system.save_notification(
             one.guild_id, one.channel_id, one.start, one.start.hour, one.start.minute, one.timezone, one.description,
             user_id, one.send_type, one.mention, one.repeat_minutes != 0, one.repeat_minutes, sorted(one.weekdays),
-            one.event_type)
+            one.event_type, embed_data=one.embed)
         return
     channel_name = getattr(system.bot.get_channel(one.channel_id), "name", None)
     with closing(sqlite3.connect("db/beartime.sqlite", timeout=30.0)) as db, db:
@@ -188,7 +187,7 @@ class NotificationPage(ui_v2.MenuLayout):
         else:
             events = [discord.SelectOption(label="Custom", value="custom", default=not one.event_type)] + [
                 discord.SelectOption(label=name, value=name, emoji=get_event_icon(name),
-                                     default=name == one.event_type) for name in get_event_types()]
+                                     default=name == one.event_type) for name in EVENT_TYPES]
             top = titled(theme.targetIcon, "Event", ui_v2.select("Event", events, self._event))
         if one.id and channel is None:
             top.append(ui_v2.text(f"{theme.warnIcon} Its channel is gone. Pick a new one."))
@@ -310,7 +309,7 @@ class NotificationPage(ui_v2.MenuLayout):
     async def _delete(self, interaction: discord.Interaction):
         async def confirmed(interaction):
             await interaction.response.defer()
-            deleted = await self.system.delete_notification(self.one.id)
+            deleted = await self.system.delete_notifications(self.one.guild_id, [self.one.id])
             await self.on_back(interaction, f"{theme.verifiedIcon} Deleted **{self.one.name}**." if deleted
                                else f"{theme.deniedIcon} That notification was already deleted.")
 

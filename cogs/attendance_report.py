@@ -1,45 +1,29 @@
 """
 Attendance report generator. Produces charts and summaries using matplotlib.
 """
-import discord
-from discord.ext import commands
-import sqlite3
-import logging
-from datetime import datetime
-import re
 import csv
 import io
-from io import BytesIO
-import os
+import logging
+import re
+import sqlite3
+import unicodedata
+from datetime import datetime
+
+import discord
+from discord.ext import commands
+
 from . import ui_v2
-from .attendance import SORT_ORDERS, SessionSelectView, event_text, event_type_display, id_text, list_sessions
+from .attendance import (MATPLOTLIB_AVAILABLE, SORT_ORDERS, SessionSelectView, event_text, event_type_display,
+                         get_alliance_name, id_text, list_sessions, status_icon)
 from .bear_track import _reshape_for_chart
 from .pimp_my_bot import theme, menu_timeout
 
-logger = logging.getLogger('bot')
-
-try:
+if MATPLOTLIB_AVAILABLE:
     import matplotlib
-    matplotlib.use('Agg', force=False)  # non-interactive backend; avoids Tkinter (fatal off the main thread on Windows)
+    matplotlib.use('Agg', force=False)  # like attendance.py, which also sets the fonts
     import matplotlib.pyplot as plt
-    import matplotlib.font_manager as fm
-    import arabic_reshaper
-    from bidi.algorithm import get_display
-    
-    # Load Unifont if available
-    font_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fonts")
-    unifont_path = os.path.join(font_dir, "unifont-16.0.04.otf")
-    if os.path.exists(unifont_path):
-        fm.fontManager.addfont(unifont_path)
-    
-    # Simple font configuration
-    plt.rcParams['font.sans-serif'] = ['Unifont', 'DejaVu Sans']
-    plt.rcParams['axes.unicode_minus'] = False
-    
-    MATPLOTLIB_AVAILABLE = True
-except ImportError:
-    MATPLOTLIB_AVAILABLE = False
-    logger.info("Matplotlib not available - using text attendance reports only")
+
+logger = logging.getLogger('bot')
 
 
 def split_pages(lines: list[str]) -> list[str]:
@@ -54,6 +38,71 @@ def split_pages(lines: list[str]) -> list[str]:
 
 PAGE_TEXT = 3000  # characters of players on one page, below Discord's 4000 per message
 IMAGE_NAME = "attendance_report.png"
+EXPORT_COLUMNS = ['ID', 'Nickname', 'Status', 'Points', 'Last Event Attendance', 'Marked By']
+
+
+# A record is (player id, name, status, points, last time, event date, marked by).
+
+def _status_text(status: str) -> str:
+    return status.replace('_', ' ').title()
+
+
+def _sortable_name(record) -> str:
+    name = re.sub(r'[༺༻༈◈彡ミ~\{\}:\[\]]+', '', record[1] or "Unknown")
+    return unicodedata.normalize('NFC', ' '.join(name.split())).lower()
+
+
+def _status_rank(record) -> int:
+    return {"present": 1, "absent": 2}.get(record[2], 3)
+
+
+def _last_attended_key(record) -> tuple:
+    last = record[4]
+    last_rank = 0 if "Present" in last else 1 if "Absent" in last else 2
+    return record[2] != "present", last_rank, -(record[3] or 0)
+
+
+# One key per entry of SORT_ORDERS.
+_SORT_KEYS = {
+    "points_desc": lambda record: (_status_rank(record), -(record[3] or 0)),
+    "name_asc": lambda record: (_status_rank(record), _sortable_name(record)),
+    "name_asc_all": _sortable_name,
+    "last_attended_first": _last_attended_key,
+}
+
+
+def _short_date(raw) -> str:
+    try:
+        return datetime.fromisoformat(str(raw).replace('Z', '+00:00')).strftime("%m/%d")
+    except ValueError:
+        return re.split('[T ]', str(raw))[0]
+
+
+def _shaped_name(name: str) -> str:
+    """Arabic letters joined and in reading order, for the text report."""
+    if not re.search(r'[\u0600-\u06FF]', name):
+        return name
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        # The LEFT-TO-RIGHT MARKs keep the rest of the line in order.
+        return f'\u200E{get_display(arabic_reshaper.reshape(name))}\u200E'
+    except Exception:
+        return name
+
+
+def _player_line(record) -> str:
+    fid, name, status, points, last, _, _ = record
+    line = f"{status_icon(status)} **{_shaped_name(name or 'Unknown')}**{id_text(fid)}"
+    if points:
+        line += f" · {points:,} points"
+    last_status, in_brackets, day = last.partition(" (")
+    if in_brackets:
+        icons = {_status_text(known): status_icon(known) for known in ("present", "absent", "not_recorded")}
+        line += f" · last time {icons.get(last_status, last_status)} ({day}"
+    elif last != "N/A":
+        line += f" · {last.lower()}"
+    return line
 
 
 class AttendanceReportView(ui_v2.MenuLayout):
@@ -69,7 +118,7 @@ class AttendanceReportView(ui_v2.MenuLayout):
         self._build()
 
     def picture(self) -> discord.File | None:
-        return discord.File(BytesIO(self.report['image']), IMAGE_NAME) if self.report['image'] else None
+        return discord.File(io.BytesIO(self.report['image']), IMAGE_NAME) if self.report['image'] else None
 
     def _build(self):
         report, pages = self.report, self.report['pages']
@@ -84,7 +133,8 @@ class AttendanceReportView(ui_v2.MenuLayout):
             ui_v2.separator(),
             ui_v2.image(IMAGE_NAME) if report['image'] else ui_v2.text(pages[self.page]),
             ui_v2.note(f"Sorted: {SORT_ORDERS[report['sort']][0]}"),
-            *([] if report['image'] else ui_v2.pager(self.page, len(pages), self._prev, self._next)),
+            *([] if report['image'] else ui_v2.pager(
+                self.page, len(pages), lambda i: self._go(i, self.page - 1), lambda i: self._go(i, self.page + 1))),
             ui_v2.separator(),
             ui_v2.row(*buttons))
 
@@ -92,12 +142,8 @@ class AttendanceReportView(ui_v2.MenuLayout):
         self._build()
         await self.display(interaction, self.picture())
 
-    async def _prev(self, interaction: discord.Interaction):
-        self.page -= 1
-        await self.refresh(interaction)
-
-    async def _next(self, interaction: discord.Interaction):
-        self.page += 1
+    async def _go(self, interaction: discord.Interaction, page: int):
+        self.page = page
         await self.refresh(interaction)
 
     async def _edit(self, interaction: discord.Interaction):
@@ -140,234 +186,51 @@ class ShareReportView(ui_v2.MenuLayout):
             channels.callback = self._on_channel
             blocks += [ui_v2.text(f"{theme.announceIcon} **Post to a Channel**\n-# Everyone there can read it"),
                        ui_v2.row(channels)]
-        self.show(*blocks, ui_v2.separator(), ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
+        self.show(*blocks, ui_v2.separator(), ui_v2.row(ui_v2.button("Back", parent.refresh, emoji=theme.backIcon)))
 
     async def _on_format(self, interaction: discord.Interaction):
         report = self.parent.report
-        await self.parent.cog.process_export(interaction, interaction.data["values"][0], report['records'], report)
+        await self.parent.cog.process_export(interaction, interaction.data["values"][0], report)
 
     async def _on_channel(self, interaction: discord.Interaction):
         await self.parent.cog.post_report_to_channel(interaction, int(interaction.data["values"][0]), self.parent)
 
-    async def _back(self, interaction: discord.Interaction):
-        await self.parent.refresh(interaction)
+
+def _table_export(report: dict, delimiter: str) -> str:
+    output = io.StringIO()
+    writer = csv.writer(output, delimiter=delimiter)
+    writer.writerow(['Session Name:', report['session_name']])
+    writer.writerow(['Alliance:', report['alliance_name']])
+    writer.writerow(['Event Type:', event_type_display(report['event_type'])[0]])
+    if report['event_date']:
+        writer.writerow(['Event Date:', str(report['event_date']).split('T')[0]])
+    writer.writerow(['Export Date:', datetime.now().strftime('%Y-%m-%d %H:%M:%S')])
+    writer.writerow(['Total Players:', report['total_players']])
+    writer.writerow(['Present:', report['present_count'], 'Absent:', report['absent_count']])
+    writer.writerow([])
+    writer.writerow(EXPORT_COLUMNS)
+    for fid, name, status, points, last, _, marked_by in report['records']:
+        writer.writerow([fid, name, _status_text(status), points or 0, last, marked_by])
+    return output.getvalue()
 
 
-class AttendanceReport(commands.Cog):
-    def __init__(self, bot):
-        self.bot = bot
-
-    def _get_status_emoji(self, status):
-        """Helper to get status emoji. 'registered' is the transient pre-result
-        state used by OCR sessions before their result mail is uploaded."""
-        return {
-            "present": f"{theme.verifiedIcon}",
-            "absent": f"{theme.deniedIcon}",
-            "not_recorded": "⚪",
-            "registered": f"{theme.timeIcon}",
-        }.get(status, "❓")
-
-    def _format_last_attendance(self, last_attendance):
-        """Helper to format last attendance with emojis"""
-        if last_attendance == "N/A" or "(" not in last_attendance:
-            return last_attendance
-
-        replacements = [
-            ("present", f"{theme.verifiedIcon}"), ("Present", f"{theme.verifiedIcon}"),
-            ("absent", f"{theme.deniedIcon}"), ("Absent", f"{theme.deniedIcon}"),
-            ("not_recorded", "⚪"), ("Not Recorded", "⚪"), ("not recorded", "⚪")
-        ]
-
-        for old, new in replacements:
-            last_attendance = last_attendance.replace(old, new)
-        return last_attendance
-
-    def _fix_arabic_text(self, text):
-        """Fix Arabic text for proper display in text reports"""
-        if not text:
-            return text
-        if re.search(r'[\u0600-\u06FF]', text):
-            try:
-                import arabic_reshaper
-                from bidi.algorithm import get_display
-                reshaped = arabic_reshaper.reshape(text)
-                display_text = get_display(reshaped)
-                # Use LEFT-TO-RIGHT MARK to force LTR context
-                return f'\u200E{display_text}\u200E'
-            except Exception:
-                return text
-        return text
-
-    async def _get_alliance_name(self, alliance_id):
-        """Helper to get alliance name"""
-        with sqlite3.connect('db/alliance.sqlite') as db:
-            cursor = db.cursor()
-            cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
-            result = cursor.fetchone()
-            return result[0] if result else "Unknown Alliance"
-
-    def _resolve_session_id(self, alliance_id, session_name):
-        """Session id for this alliance's session by name, or None."""
-        try:
-            with sqlite3.connect('db/attendance.sqlite') as db:
-                row = db.execute(
-                    "SELECT session_id FROM attendance_records "
-                    "WHERE session_name = ? AND alliance_id = ? LIMIT 1",
-                    (session_name, str(alliance_id))).fetchone()
-            return row[0] if row else None
-        except Exception:
-            return None
-
-    def _get_sort_function(self, sort_preference):
-        """Get sorting function based on user preference"""
-        if sort_preference == "name_asc":
-            def sort_key(record):
-                attendance_type = record[2]
-                nickname = record[1] or "Unknown"
-
-                import unicodedata
-                import re
-
-                sortable_name = re.sub(r'[༺༻༈◈彡ミ~\{\}:\[\]]+', '', nickname)
-                sortable_name = ' '.join(sortable_name.split())
-                sortable_name = unicodedata.normalize('NFC', sortable_name).lower()
-
-                type_priority = {"present": 1, "absent": 2}.get(attendance_type, 3)
-                return (type_priority, sortable_name)
-            return sort_key
-
-        elif sort_preference == "name_asc_all":
-            def sort_key(record):
-                nickname = record[1] or "Unknown"
-
-                import unicodedata
-                import re
-
-                sortable_name = re.sub(r'[༺༻༈◈彡ミ~\{\}:\[\]]+', '', nickname)
-                sortable_name = ' '.join(sortable_name.split())
-                sortable_name = unicodedata.normalize('NFC', sortable_name).lower()
-
-                return sortable_name
-            return sort_key
-
-        elif sort_preference == "last_attended_first":
-            def sort_key(record):
-                attendance_type = record[2]
-                last_attendance = record[4] or "N/A"
-                points = record[3] or 0
-
-                current_present = (attendance_type == "present")
-
-                # Determine last attendance status
-                if "Present" in last_attendance:
-                    last_status = "present"
-                elif "Absent" in last_attendance:
-                    last_status = "absent"
-                else:
-                    last_status = "not_recorded"
-
-                # Priority groups
-                if current_present:
-                    if last_status == "present":
-                        priority = 1
-                    elif last_status == "absent":
-                        priority = 2
-                    else:
-                        priority = 3
-                else:
-                    if last_status == "present":
-                        priority = 4
-                    elif last_status == "absent":
-                        priority = 5
-                    else:
-                        priority = 6
-
-                return (priority, -points)
-            return sort_key
-
-        else:
-            def sort_key(record):
-                attendance_type = record[2]
-                points = record[3] or 0
-                type_priority = {"present": 1, "absent": 2}.get(attendance_type, 3)
-                return (type_priority, -points)
-            return sort_key
-
-    async def generate_csv_export(self, records, session_info):
-        """Generate CSV export file"""
-        output = io.StringIO()
-        writer = csv.writer(output)
-        
-        # Write metadata
-        writer.writerow(['Session Name:', session_info['session_name']])
-        writer.writerow(['Alliance:', session_info['alliance_name']])
-        writer.writerow(['Event Type:', event_type_display(session_info.get('event_type') or 'Other')[0]])
-        if session_info.get('event_date'):
-            writer.writerow(['Event Date:', session_info['event_date'].split('T')[0] if isinstance(session_info['event_date'], str) else session_info['event_date']])
-        writer.writerow(['Export Date:', datetime.now().strftime('%Y-%m-%d %H:%M:%S')])
-        writer.writerow(['Total Players:', session_info['total_players']])
-        writer.writerow(['Present:', session_info['present_count'], 'Absent:', session_info['absent_count']])
-        writer.writerow([])
-        
-        # Write headers
-        writer.writerow(['ID', 'Nickname', 'Status', 'Points', 'Last Event Attendance', 'Marked By'])
-        
-        # Write data
-        for record in records:
-            writer.writerow([
-                record[0],  # ID
-                record[1],  # Nickname
-                record[2].replace('_', ' ').title(),  # Status
-                record[3] if record[3] else 0,  # Points
-                record[4] if record[4] else 'N/A',  # Last Event
-                record[6]   # Marked By
-            ])
-        
-        output.seek(0)
-        filename = f"attendance_{session_info['alliance_name'].replace(' ', '_')}_{session_info['session_name'].replace(' ', '_')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-        return discord.File(io.BytesIO(output.getvalue().encode('utf-8')), filename=filename)
-
-    async def generate_tsv_export(self, records, session_info):
-        """Generate TSV export file"""
-        output = io.StringIO()
-        writer = csv.writer(output, delimiter='\t')
-        
-        # Write metadata
-        writer.writerow(['Session Name:', session_info['session_name']])
-        writer.writerow(['Alliance:', session_info['alliance_name']])
-        writer.writerow(['Event Type:', event_type_display(session_info.get('event_type') or 'Other')[0]])
-        if session_info.get('event_date'):
-            writer.writerow(['Event Date:', session_info['event_date'].split('T')[0] if isinstance(session_info['event_date'], str) else session_info['event_date']])
-        writer.writerow(['Export Date:', datetime.now().strftime('%Y-%m-%d %H:%M:%S')])
-        writer.writerow(['Total Players:', session_info['total_players']])
-        writer.writerow(['Present:', session_info['present_count'], 'Absent:', session_info['absent_count']])
-        writer.writerow([])  # Empty row
-        
-        # Write headers
-        writer.writerow(['ID', 'Nickname', 'Status', 'Points', 'Last Event Attendance', 'Marked By'])
-        
-        # Write data
-        for record in records:
-            writer.writerow([
-                record[0],  # ID
-                record[1],  # Nickname
-                record[2].replace('_', ' ').title(),  # Status
-                record[3] if record[3] else 0,  # Points
-                record[4] if record[4] else 'N/A',  # Last Event
-                record[6]   # Marked By
-            ])
-        
-        output.seek(0)
-        filename = f"attendance_{session_info['alliance_name'].replace(' ', '_')}_{session_info['session_name'].replace(' ', '_')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.tsv"
-        return discord.File(io.BytesIO(output.getvalue().encode('utf-8')), filename=filename)
-
-    async def generate_html_export(self, records, session_info):
-        """Generate HTML export file"""
-        html_content = f"""<!DOCTYPE html>
+def _html_export(report: dict) -> str:
+    event_date = (f"        <p><strong>Event Date:</strong> {str(report['event_date']).split('T')[0]}</p>\n"
+                  if report['event_date'] else "")
+    rows = "".join(f"""            <tr>
+                <td>{fid}</td>
+                <td>{name}</td>
+                <td class="{status.replace('_', '-')}">{_status_text(status)}</td>
+                <td>{points or 0:,}</td>
+                <td>{last}</td>
+                <td>{marked_by}</td>
+            </tr>
+""" for fid, name, status, points, last, _, marked_by in report['records'])
+    return f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>Attendance Report - {session_info['alliance_name']} - {session_info['session_name']}</title>
+    <title>Attendance Report - {report['alliance_name']} - {report['session_name']}</title>
     <style>
         body {{
             font-family: Arial, sans-serif;
@@ -424,18 +287,17 @@ class AttendanceReport(commands.Cog):
 <body>
     <div class="header">
         <h1>Attendance Report</h1>
-        <h2>{session_info['alliance_name']} - {session_info['session_name']}</h2>
+        <h2>{report['alliance_name']} - {report['session_name']}</h2>
     </div>
     
     <div class="stats">
         <h3>Summary</h3>
-        <p><strong>Event Type:</strong> {event_type_display(session_info.get('event_type') or 'Other')[0]}</p>
-        {'<p><strong>Event Date:</strong> ' + (session_info['event_date'].split('T')[0] if isinstance(session_info.get('event_date'), str) else str(session_info.get('event_date', ''))) + '</p>' if session_info.get('event_date') else ''}
-        <p><strong>Export Date:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
-        <p><strong>Total Players:</strong> {session_info['total_players']}</p>
+        <p><strong>Event Type:</strong> {event_type_display(report['event_type'])[0]}</p>
+{event_date}        <p><strong>Export Date:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+        <p><strong>Total Players:</strong> {report['total_players']}</p>
         <p>
-            <span class="present">Present: {session_info['present_count']}</span> | 
-            <span class="absent">Absent: {session_info['absent_count']}</span>
+            <span class="present">Present: {report['present_count']}</span> | 
+            <span class="absent">Absent: {report['absent_count']}</span>
         </p>
     </div>
     
@@ -451,25 +313,7 @@ class AttendanceReport(commands.Cog):
             </tr>
         </thead>
         <tbody>
-"""
-        
-        # Add data rows
-        for record in records:
-            status = record[2]
-            status_class = status.replace('_', '-')
-            status_display = status.replace('_', ' ').title()
-            
-            html_content += f"""            <tr>
-                <td>{record[0]}</td>
-                <td>{record[1]}</td>
-                <td class="{status_class}">{status_display}</td>
-                <td>{record[3] if record[3] else 0:,}</td>
-                <td>{record[4] if record[4] else 'N/A'}</td>
-                <td>{record[6]}</td>
-            </tr>
-"""
-        
-        html_content += """        </tbody>
+{rows}        </tbody>
     </table>
     
     <div class="footer">
@@ -477,9 +321,74 @@ class AttendanceReport(commands.Cog):
     </div>
 </body>
 </html>"""
-        
-        filename = f"attendance_{session_info['alliance_name'].replace(' ', '_')}_{session_info['session_name'].replace(' ', '_')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
-        return discord.File(io.BytesIO(html_content.encode('utf-8')), filename=filename)
+
+
+def _draw_table(report: dict, is_preview: bool) -> bytes:
+    """The report as a PNG table. A preview has fewer columns."""
+    def cell(value, width=20):
+        text = _reshape_for_chart(value)
+        return '\n'.join(text[i:i + width] for i in range(0, len(text), width))
+
+    if is_preview:
+        headers = ["Player", "Status", "Points"]
+        color, row_height, max_height, width, title_size = '#28a745', 0.5, 20, 10, 14
+    else:
+        headers = ["Player", "Status", "Last Event", "Points", "Marked By"]
+        color, row_height, max_height, width, title_size = '#1f77b4', 0.6, 25, 13, 16
+    table_data = []
+    for _, name, status, points, last, _, marked_by in report['records']:
+        cells = [cell(name or "Unknown"), cell(_status_text(status)), cell(f"{points or 0:,}")]
+        if not is_preview:
+            cells.insert(2, cell(last, width=40))
+            cells.append(cell(marked_by or "Unknown"))
+        table_data.append(cells)
+
+    fig, ax = plt.subplots(figsize=(width, min(2 + len(table_data) * row_height, max_height)))
+    # Close in finally so an error mid-render (table build / savefig)
+    # never leaks the figure — matplotlib figures are process-global.
+    try:
+        ax.axis('off')
+        title = (f"Attendance Report - {report['alliance_name']} | {report['session_name']} "
+                 f"[{event_type_display(report['event_type'])[0]}]")
+        if report['event_date']:
+            title += f" | Date: {str(report['event_date'])[:10]}"
+        ax.text(0.5, 0.98, title, transform=ax.transAxes, fontsize=title_size, color=color,
+                ha='center', va='top', weight='bold')
+
+        table = ax.table(
+            cellText=table_data,
+            colLabels=headers,
+            cellLoc='left',
+            loc='upper center',
+            bbox=[0, -0.05, 1, 0.90],  # Move down and reduce height to avoid title
+            colColours=[color] * len(headers)
+        )
+        table.auto_set_font_size(False)
+        table.set_fontsize(12)
+        table.scale(1, 1.5)
+        if not is_preview:
+            for row in range(len(table_data) + 1):
+                table[(row, 2)].set_width(0.35)
+                table[(row, 4)].set_width(0.25)
+
+        picture = io.BytesIO()
+        plt.savefig(picture, format='png', bbox_inches='tight')
+    finally:
+        plt.close(fig)
+    return picture.getvalue()
+
+
+class AttendanceReport(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    @staticmethod
+    def _export_file(format_type: str, report: dict) -> discord.File:
+        content = _html_export(report) if format_type == "html" else _table_export(
+            report, '\t' if format_type == "tsv" else ',')
+        name = f"attendance_{report['alliance_name']}_{report['session_name']}".replace(' ', '_')
+        return discord.File(io.BytesIO(content.encode('utf-8')),
+                            filename=f"{name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{format_type}")
 
     async def post_report_to_channel(self, interaction: discord.Interaction, channel_id: int,
                                      view: AttendanceReportView):
@@ -509,18 +418,16 @@ class AttendanceReport(commands.Cog):
             return
         await ui_v2.tell(interaction, f"{theme.verifiedIcon} Posted in {channel.mention}.")
 
-    async def process_export(self, interaction: discord.Interaction, format_type: str, records, session_info):
+    async def process_export(self, interaction: discord.Interaction, format_type: str, report: dict):
         """Sends the report as a file to the user's DMs."""
         await interaction.response.defer(ephemeral=True)
-        make_file = {"csv": self.generate_csv_export, "tsv": self.generate_tsv_export,
-                     "html": self.generate_html_export}[format_type]
         try:
             await interaction.user.send(
                 f"{theme.chartIcon} **Attendance Report**\n"
-                f"**Session:** {session_info['session_name']}\n"
-                f"**Alliance:** {session_info['alliance_name']}\n"
-                f"**Event:** {event_type_display(session_info['event_type'])[0]}",
-                file=await make_file(records, session_info))
+                f"**Session:** {report['session_name']}\n"
+                f"**Alliance:** {report['alliance_name']}\n"
+                f"**Event:** {event_type_display(report['event_type'])[0]}",
+                file=self._export_file(format_type, report))
         except discord.Forbidden:
             await ui_v2.tell(interaction, f"{theme.deniedIcon} Your DMs are closed. Allow DMs from this server "
                                           "and try again.")
@@ -532,7 +439,8 @@ class AttendanceReport(commands.Cog):
             return
         await ui_v2.tell(interaction, f"{theme.verifiedIcon} The {format_type.upper()} file is in your DMs.")
 
-    async def _saved_records(self, session_id):
+    @staticmethod
+    def _saved_records(session_id):
         """A saved session's (event type, legion, date) and its marked players."""
         with sqlite3.connect('db/attendance.sqlite') as db:
             rows = db.execute("""
@@ -541,40 +449,40 @@ class AttendanceReport(commands.Cog):
                 WHERE session_id = ? AND status != 'not_recorded'
                 ORDER BY points DESC, marked_at DESC
             """, (session_id,)).fetchall()
-        if not rows:
-            return None, None, None, []
-        event_type, event_date, legion = rows[0][4], rows[0][5], rows[0][7]
-        records = []
-        for player_id, name, status, points, _, _, marked_by, _ in rows:
-            last = await self.fetch_last_event_attendance(
-                player_id, event_type, event_date, session_id) if event_type and event_date else "N/A"
-            records.append((player_id, name, status, points, last, event_date, marked_by))
+            if not rows:
+                return None, None, None, []
+            event_type, event_date, legion = rows[0][4], rows[0][5], rows[0][7]
+            # Every player's latest record of an earlier event of this type.
+            last_records = db.execute("""
+                SELECT player_id, status, MAX(event_date) FROM attendance_records
+                WHERE event_type = ? AND event_date < ? AND session_id != ?
+                GROUP BY player_id
+            """, (event_type, event_date, session_id))
+            earlier = {player_id: f"{_status_text(status)} ({_short_date(day)})"
+                       for player_id, status, day in last_records}
+        if event_type and event_date:
+            without_record = "New Player" if earlier else "First Event"
+        else:
+            without_record = "N/A"
+        records = [(player_id, name, status, points, earlier.get(player_id, without_record), event_date, marked_by)
+                   for player_id, name, status, points, _, _, marked_by, _ in rows]
         return event_type, legion, event_date, records
 
-    def _player_line(self, record) -> str:
-        fid, name, status, points, last, _, _ = record
-        line = f"{self._get_status_emoji(status)} **{self._fix_arabic_text(name or 'Unknown')}**{id_text(fid)}"
-        if points:
-            line += f" · {points:,} points"
-        if last and last != "N/A":
-            line += f" · last time {self._format_last_attendance(last)}" if "(" in last else f" · {last.lower()}"
-        return line
-
     async def show_attendance_report(self, interaction: discord.Interaction, alliance_id: int, session_name: str,
-                                     is_preview=False, selected_players=None, session_id=None, marking_view=None):
-        """A session's report the way the user likes it. A preview shows the marks that aren't saved yet."""
+                                     session_id=None, marking_view=None):
+        """A session's report the way the user likes it. With `marking_view` it previews the marks that
+        aren't saved yet."""
         if not interaction.response.is_done():
             await interaction.response.defer()
-        alliance_name = await self._get_alliance_name(alliance_id)
-        if is_preview:
+        alliance_name = get_alliance_name(alliance_id)
+        if marking_view:
             event_type, legion, event_date = (marking_view.event_type, marking_view.event_subtype,
                                               marking_view.event_date)
             records = [(fid, data['nickname'], data['attendance_type'], data['points'],
-                        data.get('last_event_attendance') or "N/A", event_date, None)
-                       for fid, data in selected_players.items() if data['attendance_type'] != 'not_recorded']
+                        "N/A", event_date, None)
+                       for fid, data in marking_view.selected_players.items() if data['attendance_type'] != 'not_recorded']
         else:
-            session_id = session_id or self._resolve_session_id(alliance_id, session_name)
-            event_type, legion, event_date, records = await self._saved_records(session_id)
+            event_type, legion, event_date, records = self._saved_records(session_id)
 
         if not records:
             async def back(i: discord.Interaction):
@@ -585,7 +493,7 @@ class AttendanceReport(commands.Cog):
             return
 
         report_type, sort = self.bot.get_cog("Attendance").get_report_preferences(interaction.user.id)
-        records.sort(key=self._get_sort_function(sort))
+        records.sort(key=_SORT_KEYS[sort])
         present = sum(1 for r in records if r[2] == 'present')
         absent = sum(1 for r in records if r[2] == 'absent')
         report = {
@@ -593,7 +501,7 @@ class AttendanceReport(commands.Cog):
             'session_name': session_name, 'event_type': event_type or 'Other', 'event_date': event_date,
             'total_players': len(records), 'present_count': present, 'absent_count': absent,
             'records': records, 'sort': sort, 'image': None,
-            'pages': split_pages([self._player_line(r) for r in records]),
+            'pages': split_pages([_player_line(r) for r in records]),
             'summary': (f"**{session_name}** · {alliance_name}\n"
                         f"{event_text(event_type, legion)}"
                         + (f" · {str(event_date)[:10]}" if event_date else "") + "\n"
@@ -601,172 +509,15 @@ class AttendanceReport(commands.Cog):
         }
         if report_type == "matplotlib" and MATPLOTLIB_AVAILABLE:
             try:
-                report['image'] = self._draw_table(report, is_preview)
+                report['image'] = _draw_table(report, is_preview=marking_view is not None)
             except Exception as e:
                 logger.error(f"Attendance report picture failed, showing text: {e}")
                 print(f"[ERROR] Attendance report picture failed, showing text: {e}")
         view = AttendanceReportView(self, interaction.user.id, report, marking_view)
         await view.display(interaction, view.picture())
 
-    def _draw_table(self, report: dict, is_preview: bool) -> bytes:
-        """The report as a PNG table."""
-        # Generate Matplotlib table image - different headers for preview vs full
-        if is_preview:
-            headers = ["Player", "Status", "Points"]
-            table_color = '#28a745'  # Green for preview
-        else:
-            headers = ["Player", "Status", "Last Event", "Points", "Marked By"]
-            table_color = '#1f77b4'  # Blue for full report
-        table_data = []
-
-        fix_arabic = _reshape_for_chart  # version-gated: matplotlib 3.11+ shapes RTL itself
-
-        def wrap_text(text, width=20):
-            if not text:
-                return ""
-            lines = []
-            for part in str(text).split('\n'):
-                while len(part) > width:
-                    lines.append(part[:width])
-                    part = part[width:]
-                lines.append(part)
-            return '\n'.join(lines)
-
-        for row in report['records']:
-            if is_preview:
-                # Preview mode - 3 columns
-                status_display = {
-                    "present": "Present",
-                    "absent": "Absent"
-                }.get(row[2], row[2])
-
-                table_data.append([
-                    wrap_text(fix_arabic(row[1] or "Unknown")),
-                    wrap_text(fix_arabic(status_display)),
-                    wrap_text(f"{row[3]:,}" if row[3] else "0")
-                ])
-            else:
-                # Full report - 5 columns (Date column removed)
-                table_data.append([
-                    wrap_text(fix_arabic(row[1] or "Unknown")),
-                    wrap_text(fix_arabic(row[2].replace('_', ' ').title())),
-                    wrap_text(fix_arabic(row[4] if row[4] else "N/A"), width=40),
-                    wrap_text(f"{row[3]:,}" if row[3] else "0"),
-                    wrap_text(fix_arabic(row[6] or "Unknown"))
-                ])
-
-        # Calculate figure height based on number of rows
-        row_height = 0.6 if not is_preview else 0.5
-        header_height = 2
-        fig_height = min(header_height + len(table_data) * row_height, 25 if not is_preview else 20)
-
-        # Adjust figure width for preview mode
-        fig_width = 10 if is_preview else 13
-
-        fig, ax = plt.subplots(figsize=(fig_width, fig_height))
-        # Close in finally so an error mid-render (table build / savefig)
-        # never leaks the figure — matplotlib figures are process-global.
-        try:
-            ax.axis('off')
-
-            title_text = (f"Attendance Report - {report['alliance_name']} | {report['session_name']} "
-                          f"[{event_type_display(report['event_type'])[0]}]")
-            if report['event_date']:
-                title_text += f" | Date: {str(report['event_date'])[:10]}"
-
-            ax.text(0.5, 0.98, title_text,
-                   transform=ax.transAxes, fontsize=16 if not is_preview else 14, color=table_color,
-                   ha='center', va='top', weight='bold')
-
-            # Create table with adjusted position to avoid title overlap
-            table = ax.table(
-                cellText=table_data,
-                colLabels=headers,
-                cellLoc='left',
-                loc='upper center',
-                bbox=[0, -0.05, 1, 0.90],  # Move down and reduce height to avoid title
-                colColours=[table_color]*len(headers)
-            )
-            table.auto_set_font_size(False)
-            table.set_fontsize(12)
-            table.scale(1, 1.5)
-
-            # Set larger width for columns - only for full report
-            if not is_preview:
-                nrows = len(table_data) + 1
-                for row in range(nrows):
-                    cell = table[(row, 2)]
-                    cell.set_width(0.35)
-                    cell = table[(row, 4)]
-                    cell.set_width(0.25)
-
-            img_buffer = BytesIO()
-            plt.savefig(img_buffer, format='png', bbox_inches='tight')
-        finally:
-            plt.close(fig)
-        return img_buffer.getvalue()
-
-    async def fetch_last_event_attendance(self, player_id: str, event_type: str, event_date: str, session_id: str):
-        """Fetch the last attendance for a player of the same event type before the current event date"""
-        try:
-            with sqlite3.connect('db/attendance.sqlite') as db:
-                cursor = db.cursor()
-                # Get the last attendance of the same event type before the current event date
-                cursor.execute("""
-                    SELECT status, event_date 
-                    FROM attendance_records 
-                    WHERE player_id = ? 
-                    AND event_type = ? 
-                    AND event_date < ?
-                    AND session_id != ?
-                    ORDER BY event_date DESC 
-                    LIMIT 1
-                """, (player_id, event_type, event_date, session_id))
-                
-                result = cursor.fetchone()
-                if result:
-                    status, last_date = result
-                    # Format the date
-                    try:
-                        if isinstance(last_date, str):
-                            last_date_obj = datetime.fromisoformat(last_date.replace('Z', '+00:00'))
-                        else:
-                            last_date_obj = last_date
-                        date_str = last_date_obj.strftime("%m/%d")
-                    except Exception:
-                        # Fallback for unparseable dates
-                        if isinstance(last_date, str):
-                            date_str = last_date.split('T')[0] if 'T' in last_date else last_date.split()[0] if ' ' in last_date else last_date
-                        else:
-                            date_str = str(last_date)
-                    
-                    status_display = status.replace('_', ' ').title()
-                    return f"{status_display} ({date_str})"
-                else:
-                    # No record found - check if there are ANY previous events of this type
-                    cursor.execute("""
-                        SELECT COUNT(DISTINCT session_id) 
-                        FROM attendance_records 
-                        WHERE event_type = ? 
-                        AND event_date < ?
-                        AND session_id != ?
-                    """, (event_type, event_date, session_id))
-                    
-                    event_count = cursor.fetchone()
-                    if event_count and event_count[0] > 0:
-                        # There were previous events of this type, but player wasn't in them
-                        # This could mean they're new to the alliance
-                        return "New Player"
-                    else:
-                        # This is the first event of this type
-                        return "First Event"
-        except Exception as e:
-            logger.error(f"Error fetching last attendance: {e}")
-            print(f"Error fetching last attendance: {e}")
-            return "N/A"
-
     async def show_session_selection(self, interaction: discord.Interaction, alliance_id: int):
-        await SessionSelectView(self, interaction.user.id, alliance_id, await self._get_alliance_name(alliance_id),
+        await SessionSelectView(self, interaction.user.id, alliance_id, get_alliance_name(alliance_id),
                                 list_sessions(alliance_id), is_viewing=True).display(interaction)
 
 

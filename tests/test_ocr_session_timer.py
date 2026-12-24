@@ -20,13 +20,13 @@ def test_timeout_finalize_is_not_self_cancelled():
     s = _bare_session()
     rendered = []
 
-    async def fake_finalize(*, timed_out=False):
+    async def fake_finalize():
         if s.finalized or s.cancelled:
             return
         s.finalized = True
         OcrUploadSession.stop_timer(s)
         await asyncio.sleep(0)          # a self-cancel would surface here
-        rendered.append(timed_out)
+        rendered.append(True)
 
     s.finalize = fake_finalize
 

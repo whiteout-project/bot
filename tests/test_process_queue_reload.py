@@ -22,7 +22,6 @@ def _mk_pq(tmp_path):
     )
     conn.commit()
     pq.conn = conn
-    pq.cursor = conn.cursor()
     pq._handlers = {}
     pq._processor_task = None
     pq._shutting_down = False

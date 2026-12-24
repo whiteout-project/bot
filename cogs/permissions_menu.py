@@ -8,13 +8,11 @@ import discord
 
 from . import ui_v2
 from .permission_handler import (
-    PermissionManager, TIER_ALLIANCE, TIER_GLOBAL, TIER_NONE, TIER_OWNER, TIER_SERVER,
+    PermissionManager, TIER_ALLIANCE, TIER_GLOBAL, TIER_NAMES, TIER_NONE, TIER_OWNER, TIER_SERVER, tier_text,
 )
-from .pimp_my_bot import count_text, menu_timeout, theme
+from .pimp_my_bot import count_text, menu_timeout, require_global_admin, theme
 
 PER_PAGE = 25
-TIER_NAMES = {TIER_OWNER: "Bot Owner", TIER_GLOBAL: "Global Admin", TIER_SERVER: "Server Admin",
-              TIER_ALLIANCE: "Alliance Admin", TIER_NONE: "No access"}
 TIER_SCOPES = {
     TIER_OWNER: "Everything, and can't be removed",
     TIER_GLOBAL: "Every alliance on every server, plus these permissions",
@@ -26,11 +24,6 @@ TIER_SCOPES = {
 def tier_icon(tier: str) -> str:
     return {TIER_OWNER: theme.crownIcon, TIER_GLOBAL: theme.medalIcon, TIER_SERVER: theme.shieldIcon,
             TIER_ALLIANCE: theme.pinIcon}.get(tier, theme.userIcon)
-
-
-def tier_text(grant: dict) -> str:
-    alliances = f" ({count_text(grant['alliance_count'], 'alliance')})" if grant["tier"] == TIER_ALLIANCE else ""
-    return TIER_NAMES[grant["tier"]] + alliances
 
 
 async def user_name(bot, user_id: int) -> str:
@@ -122,13 +115,6 @@ async def show_permissions(cog, interaction: discord.Interaction, notice: str = 
     await AdminListView(cog, interaction.user.id).refresh(interaction, notice)
 
 
-async def _global_only(interaction: discord.Interaction) -> bool:
-    if PermissionManager.is_admin(interaction.user.id)[1]:
-        return True
-    await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can manage permissions.")
-    return False
-
-
 class PermissionScreen(ui_v2.MenuLayout):
     def __init__(self, cog, user_id: int):
         super().__init__(timeout=menu_timeout())
@@ -136,7 +122,8 @@ class PermissionScreen(ui_v2.MenuLayout):
         self.original_user_id = user_id
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await super().interaction_check(interaction) and await _global_only(interaction)
+        return (await super().interaction_check(interaction)
+                and await require_global_admin(interaction, "Only Global Admins can manage permissions."))
 
 
 class GrantListView(PermissionScreen):

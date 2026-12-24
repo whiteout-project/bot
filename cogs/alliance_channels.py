@@ -11,8 +11,9 @@ from discord.ext import commands
 from . import ui_v2
 from .alliance_api_sync import clear_sync_channel, set_sync_channel
 from .alliance_id_channel import channel_row_for_alliance, info_settings, set_info_settings
-from .alliance_menu import may_manage
-from .pimp_my_bot import menu_timeout, theme
+from .alliance_menu import AllianceLayout, show_alliance_screen
+from .db_helpers import alliance_name_of
+from .pimp_my_bot import theme
 
 
 class AllianceChannels(commands.Cog):
@@ -21,11 +22,8 @@ class AllianceChannels(commands.Cog):
 
     async def show_channel_setup_for(self, interaction: discord.Interaction, alliance_id: int):
         """Open Channel Setup for a specific alliance."""
-        name = _one("alliance", "SELECT name FROM alliance_list WHERE alliance_id = ?", alliance_id)
-        if name is None:
-            await ui_v2.tell(interaction, f"{theme.deniedIcon} Alliance not found.")
-            return
-        await ChannelSetupView(self, interaction, alliance_id, name).display(interaction)
+        await show_alliance_screen(interaction, alliance_id,
+                                   lambda name: ChannelSetupView(self, interaction, alliance_id, name))
 
 
 def _one(database: str, sql: str, *args):
@@ -48,23 +46,16 @@ def channel_picker(channel: discord.abc.GuildChannel | None, callback) -> discor
     return ui_v2.row(picker)
 
 
-class ChannelSetupView(ui_v2.MenuLayout):
+class ChannelSetupView(AllianceLayout):
     KINDS = (("id", "fidIcon", "ID Channel", "Players post their ID here to join"),
              ("log", "documentIcon", "Activity Log", "Members added, removed and moved"),
              ("redeem", "giftIcon", "Redemption Log", "Gift code progress and results"),
              ("sync", "retryIcon", "Sync Log", "Changes found by Player Sync"))
 
     def __init__(self, cog, interaction: discord.Interaction, alliance_id: int, alliance_name: str):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.original_user_id = interaction.user.id
+        super().__init__(interaction.user.id, alliance_id, cog, alliance_name)
         self.guild_id = interaction.guild_id
-        self.alliance_id = alliance_id
-        self.alliance_name = alliance_name
         self._build()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await super().interaction_check(interaction) and await may_manage(interaction, self.alliance_id)
 
     # --- Stored channels ---
 
@@ -85,7 +76,7 @@ class ChannelSetupView(ui_v2.MenuLayout):
                      "AND alliance_id != ?", self.guild_id, channel_id, self.alliance_id)
         if other is None:
             return None
-        return _one("alliance", "SELECT name FROM alliance_list WHERE alliance_id = ?", other) or f"alliance {other}"
+        return alliance_name_of(other) or f"alliance {other}"
 
     def _save_channel(self, kind: str, channel_id: int | None, user_id: int) -> None:
         aid = self.alliance_id
@@ -182,9 +173,6 @@ class ChannelSetupView(ui_v2.MenuLayout):
             await self._id_cog.refresh_alliance_info_message(self.guild_id, self.alliance_id)
             await self.refresh(interaction)
         return toggle
-
-    async def _back(self, interaction: discord.Interaction):
-        await self.cog.bot.get_cog("MainMenu").show_alliance_hub(interaction, self.alliance_id)
 
 
 async def setup(bot):

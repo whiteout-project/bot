@@ -1,14 +1,11 @@
 """
 Notification event type definitions. Configures icons, durations, and time slots per event.
 """
-import logging
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Tuple
 import pytz
-
-logger = logging.getLogger('notification')
 
 _OVERRIDES_DB = 'db/beartime.sqlite'
 
@@ -44,7 +41,6 @@ def set_reference_override(guild_id: int, event_type: str, reference_date: Optio
                 "ON CONFLICT(guild_id, event_type) DO UPDATE SET reference_date = excluded.reference_date",
                 (guild_id, event_type, reference_date),
             )
-        conn.commit()
 
 
 def _reference_dt(config: dict, event_type: str, guild_id: Optional[int]) -> datetime:
@@ -210,7 +206,7 @@ EVENT_CONFIG = {
 }
 
 # List of all event types for dropdowns
-EVENT_TYPES = list(EVENT_CONFIG.keys())
+EVENT_TYPES = list(EVENT_CONFIG)
 
 # Event type icons for quick access
 EVENT_TYPE_ICONS = {event: config["emoji"] for event, config in EVENT_CONFIG.items()}
@@ -226,10 +222,6 @@ def get_event_config(event_type: str) -> Optional[Dict]:
         Dictionary with event configuration or None if not found
     """
     return EVENT_CONFIG.get(event_type)
-
-def get_event_types() -> List[str]:
-    """Get list of all available event types"""
-    return EVENT_TYPES.copy()
 
 def get_event_icon(event_type: str) -> str:
     """
@@ -254,17 +246,11 @@ def get_instance_display_name(event_type: str, instance_id: str) -> Optional[str
     Returns:
         Label string, or None if the event has no named instances
     """
-    if not event_type or not instance_id:
-        return None
-    config = get_event_config(event_type)
-    if not config:
-        return None
-    return config.get("instance_names", {}).get(instance_id)
+    return (get_event_config(event_type) or {}).get("instance_names", {}).get(instance_id)
 
 def get_instance_defaults(event_type: str) -> Dict[str, str]:
     """Default description per sub-event, empty for events that have only one notification"""
-    config = get_event_config(event_type)
-    return (config or {}).get("descriptions") or {}
+    return (get_event_config(event_type) or {}).get("descriptions", {})
 
 def get_instance_labels(event_type: str) -> List[str]:
     """Human-readable names of an event's sub-events, in configured order"""
@@ -275,6 +261,18 @@ def cycle_repeat_minutes(event_type: str) -> Optional[int]:
     """Minutes between occurrences of a fixed-cycle event, or None if it has no cycle."""
     cycle_weeks = (get_event_config(event_type) or {}).get("cycle_weeks")
     return cycle_weeks * 7 * 24 * 60 if cycle_weeks else None
+
+
+def _cycle_start(event_type: str, config: Dict, from_date: datetime, guild_id: Optional[int]) -> datetime:
+    """The first day of the cycle that from_date is in, or of the very first cycle when that is still ahead"""
+    reference = _reference_dt(config, event_type, guild_id)
+    cycles_passed = max(0, (from_date - reference).days // 7 // config["cycle_weeks"])
+    return reference + timedelta(weeks=cycles_passed * config["cycle_weeks"])
+
+
+def _this_or_next_cycle(day: datetime, config: Dict, from_date: datetime) -> datetime:
+    # Midnight-anchored: today's event still counts until the day is over.
+    return day + timedelta(weeks=config["cycle_weeks"]) if day.date() < from_date.date() else day
 
 
 def calculate_next_occurrence(event_type: str, from_date: Optional[datetime] = None,
@@ -294,112 +292,24 @@ def calculate_next_occurrence(event_type: str, from_date: Optional[datetime] = N
     if not config:
         return None
 
-    if from_date is None:
-        from_date = datetime.now(pytz.UTC)
+    from_date = from_date or datetime.now(pytz.UTC)
+    today = from_date.replace(hour=0, minute=0, second=0, microsecond=0)
+    schedule_type = config["schedule_type"]
 
-    schedule_type = config.get("schedule_type")
-
-    # Custom schedule events (Bear Trap) - no automatic calculation
-    if schedule_type == "custom":
-        return None
-
-    # Daily reset
     if schedule_type == "daily":
-        next_reset = from_date.replace(hour=0, minute=0, second=0, microsecond=0)
-        if next_reset <= from_date:
-            next_reset += timedelta(days=1)
-        return next_reset
+        return today + timedelta(days=1)
 
-    # Weekly events (Stronghold & Fort Battle)
     if schedule_type == "global_weekly":
-        # Every Friday
         days_until_friday = (4 - from_date.weekday()) % 7
         if days_until_friday == 0 and from_date.hour >= 17:  # Past last time slot
             days_until_friday = 7
-        next_friday = from_date + timedelta(days=days_until_friday)
-        return next_friday.replace(hour=0, minute=0, second=0, microsecond=0)
+        return today + timedelta(days=days_until_friday)
 
-    # Biweekly events (Foundry Battle)
-    if schedule_type == "global_biweekly":
-        reference = _reference_dt(config, event_type, guild_id)
+    if config.get("cycle_weeks"):
+        return _this_or_next_cycle(_cycle_start(event_type, config, from_date, guild_id), config, from_date)
 
-        # Calculate weeks since reference
-        weeks_diff = (from_date - reference).days // 7
-        cycle_weeks = config.get("cycle_weeks", 2)
+    return None  # Custom schedule (Bear Trap)
 
-        # Find next occurrence
-        if weeks_diff < 0:
-            return reference
-
-        cycles_passed = weeks_diff // cycle_weeks
-        next_occurrence = reference + timedelta(weeks=cycles_passed * cycle_weeks)
-
-        # Midnight-anchored: today's event still counts until the day is over.
-        if next_occurrence.date() < from_date.date():
-            next_occurrence += timedelta(weeks=cycle_weeks)
-
-        return next_occurrence
-
-    # Monthly events (Canyon Clash, Frostfire Mine)
-    if schedule_type == "global_monthly":
-        reference = _reference_dt(config, event_type, guild_id)
-
-        # Calculate months since reference (using 4-week cycles)
-        weeks_diff = (from_date - reference).days // 7
-        cycle_weeks = config.get("cycle_weeks", 4)
-
-        if weeks_diff < 0:
-            return reference
-
-        cycles_passed = weeks_diff // cycle_weeks
-        next_occurrence = reference + timedelta(weeks=cycles_passed * cycle_weeks)
-
-        # Midnight-anchored: today's event still counts until the day is over.
-        if next_occurrence.date() < from_date.date():
-            next_occurrence += timedelta(weeks=cycle_weeks)
-
-        return next_occurrence
-
-    # 4-weekly events (Sunfire Castle, SvS)
-    if schedule_type in ["global_4weekly", "global_4weekly_alt", "global_4weekly_multiday"]:
-        reference = _reference_dt(config, event_type, guild_id)
-
-        weeks_diff = (from_date - reference).days // 7
-        cycle_weeks = 4
-
-        if weeks_diff < 0:
-            return reference
-
-        cycles_passed = weeks_diff // cycle_weeks
-        next_occurrence = reference + timedelta(weeks=cycles_passed * cycle_weeks)
-
-        # Midnight-anchored: today's event still counts until the day is over.
-        if next_occurrence.date() < from_date.date():
-            next_occurrence += timedelta(weeks=cycle_weeks)
-
-        return next_occurrence
-
-    # 3-weekly events (Mercenary Prestige)
-    if schedule_type == "global_3weekly_multiday":
-        reference = _reference_dt(config, event_type, guild_id)
-
-        weeks_diff = (from_date - reference).days // 7
-        cycle_weeks = 3
-
-        if weeks_diff < 0:
-            return reference
-
-        cycles_passed = weeks_diff // cycle_weeks
-        next_occurrence = reference + timedelta(weeks=cycles_passed * cycle_weeks)
-
-        # Midnight-anchored: today's event still counts until the day is over.
-        if next_occurrence.date() < from_date.date():
-            next_occurrence += timedelta(weeks=cycle_weeks)
-
-        return next_occurrence
-
-
-    return None
 
 def calculate_crazy_joe_dates(from_date: Optional[datetime] = None,
                               guild_id: Optional[int] = None) -> Tuple[Optional[datetime], Optional[datetime]]:
@@ -416,26 +326,10 @@ def calculate_crazy_joe_dates(from_date: Optional[datetime] = None,
     if not config:
         return None, None
 
-    if from_date is None:
-        from_date = datetime.now(pytz.UTC)
-
-    reference_tue = _reference_dt(config, "Crazy Joe", guild_id)
-
-    cycle_weeks = 4
-
-    weeks_diff = (from_date - reference_tue).days // 7
-    if weeks_diff < 0:
-        cycle_tuesday = reference_tue
-    else:
-        cycle_tuesday = reference_tue + timedelta(weeks=(weeks_diff // cycle_weeks) * cycle_weeks)
-
-    # Midnight-anchored: today's event day still counts until the day is over.
-    next_tuesday, next_thursday = (
-        day + timedelta(weeks=cycle_weeks) if day.date() < from_date.date() else day
-        for day in (cycle_tuesday, cycle_tuesday + timedelta(days=2))
-    )
-
-    return next_tuesday, next_thursday
+    from_date = from_date or datetime.now(pytz.UTC)
+    tuesday = _cycle_start("Crazy Joe", config, from_date, guild_id)
+    return (_this_or_next_cycle(tuesday, config, from_date),
+            _this_or_next_cycle(tuesday + timedelta(days=2), config, from_date))
 
 
 def first_future_occurrence(start: datetime, now: datetime, repeat_days: Optional[int] = None,

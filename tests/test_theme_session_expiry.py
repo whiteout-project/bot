@@ -28,9 +28,3 @@ def test_fresh_session_is_claimed(monkeypatch):
     cog = _cog({"1_2": session})
     monkeypatch.setattr(pmb.time, "time", lambda: 1000.0 + 299)
     assert cog.claim_emoji_session("1_2") is session
-
-
-def test_stampless_legacy_session_expires(monkeypatch):
-    cog = _cog({"1_2": {"timeout": 300}})
-    monkeypatch.setattr(pmb.time, "time", lambda: 1000.0)
-    assert cog.claim_emoji_session("1_2") is None

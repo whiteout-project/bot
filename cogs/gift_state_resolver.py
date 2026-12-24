@@ -10,6 +10,7 @@ import hashlib
 import random
 import sqlite3
 import string
+import time
 from contextlib import closing
 from datetime import datetime, timedelta
 
@@ -34,18 +35,38 @@ class StateResolveUnavailable(Exception):
     """The API gave no answer for a state after every retry; the scan resumes there later."""
 
 
+def _connect(name):
+    return closing(sqlite3.connect(f'db/{name}.sqlite', timeout=30.0))
+
+
+def _rows(name, sql, params=()):
+    with _connect(name) as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def _row(name, sql, params=()):
+    with _connect(name) as conn:
+        return conn.execute(sql, params).fetchone()
+
+
+def _write(name, sql, *rows):
+    """Runs a change once per row of parameters, in one transaction."""
+    with _connect(name) as conn, conn:
+        conn.executemany(sql, rows or [()])
+
+
 def _probe_code():
     """A code that cannot be a real gift code, so a probe never redeems anything."""
     return "ZZ" + "".join(random.choices(string.ascii_uppercase + string.digits, k=14))
 
 
-def _sign(secret, data):
+def sign_request(secret, data):
+    """The form data of a game API request with the signature it needs."""
     encoded = "&".join(f"{k}={data[k]}" for k in sorted(data))
-    sign = hashlib.md5(f"{encoded}{secret}".encode()).hexdigest()
-    return {"sign": sign, **data}
+    return {"sign": hashlib.md5(f"{encoded}{secret}".encode()).hexdigest(), **data}
 
 
-def _make_session(cog):
+def make_session(cog):
     session = requests.Session()
     session.mount("https://", HTTPAdapter(max_retries=cog.retry_config))
     session.headers.update(get_headers(cog.wos_giftcode_redemption_url))
@@ -68,16 +89,11 @@ def classify_probe(status_code, payload):
 
 async def _probe(cog, session, fid, kid, code):
     from . import gift_redemption
-    import time as _time
-    payload_in = {"fid": str(fid), "cdk": code, "kid": str(kid), "time": str(int(_time.time()))}
-    data = _sign(cog.wos_encrypt_key, payload_in)
-
-    def _post():
-        return session.post(cog.wos_giftcode_url, data=data, timeout=(10, 30))
-
+    data = {"fid": str(fid), "cdk": code, "kid": str(kid), "time": str(int(time.time()))}
+    data = sign_request(cog.wos_encrypt_key, data)
     await gift_redemption.await_rate_limit(cog)  # probes spend the same per-IP budget as redemption
     try:
-        response = await asyncio.to_thread(_post)
+        response = await asyncio.to_thread(session.post, cog.wos_giftcode_url, data=data, timeout=(10, 30))
     except requests.exceptions.RequestException:
         return "error"
     gift_redemption.note_rate_limit(cog, response)
@@ -92,74 +108,40 @@ def _candidate_kids(fid):
     """Ordered kid candidates for `fid`: the alliance's bound state, then the states
     alliance-mates are in (most common first). Best-effort; DB errors -> []."""
     try:
-        with sqlite3.connect('db/users.sqlite', timeout=30.0) as uconn:
-            row = uconn.execute("SELECT alliance FROM users WHERE fid = ?", (fid,)).fetchone()
-            alliance = row[0] if row else None
-            mates = []
-            if alliance:
-                mates = [r[0] for r in uconn.execute(
-                    "SELECT kid FROM users WHERE alliance = ? AND kid IS NOT NULL "
-                    "GROUP BY kid ORDER BY COUNT(*) DESC", (alliance,)).fetchall()]
+        alliance = get_member_alliance(fid)
+        mates = _rows('users', "SELECT kid FROM users WHERE alliance = ? AND kid IS NOT NULL "
+                               "GROUP BY kid ORDER BY COUNT(*) DESC", (alliance,)) if alliance else []
     except sqlite3.Error:
         return []
-    candidates = []
     try:
-        if alliance is not None:
-            with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as aconn:
-                arow = aconn.execute(
-                    "SELECT kid FROM alliance_list WHERE alliance_id = ?", (alliance,)).fetchone()
-                if arow and arow[0] is not None:
-                    candidates.append(arow[0])
+        home = get_alliance_kid(alliance)
     except sqlite3.Error:
-        pass
-    candidates.extend(mates)
-    seen, ordered = set(), []
-    for k in candidates:
-        if k not in seen:
-            seen.add(k); ordered.append(k)
-    return ordered
+        home = None
+    return list(dict.fromkeys(([] if home is None else [home]) + [kid for (kid,) in mates]))
 
 
 def _reference_center(fid):
     """State to center a transfer-window scan on: the member's own (possibly stale) kid
     if they have one - a transfer lands within ~200 of it - else their alliance's state."""
-    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-        row = conn.execute("SELECT kid, alliance FROM users WHERE fid = ?", (fid,)).fetchone()
-    if not row:
-        return None
-    kid, alliance = row
-    if kid is not None:
-        return kid
-    if alliance is not None:
-        return get_alliance_kid(alliance)
-    return None
+    kid, alliance = _row('users', "SELECT kid, alliance FROM users WHERE fid = ?", (fid,)) or (None, None)
+    return kid if kid is not None else get_alliance_kid(alliance)
 
 
-def _window_kids(center, width, exclude):
-    """States within `width` of `center`, nearest first (center±1, ±2, ...), clamped to >=1.
-    Skips anything already in `exclude` and adds what it yields to it."""
-    out = []
-    for d in range(1, width + 1):
-        for k in (center + d, center - d):
-            if k >= 1 and k not in exclude:
-                exclude.add(k)
-                out.append(k)
-    return out
+def _window_kids(center, width):
+    """States within `width` of `center`, nearest first (center+1, -1, +2, ...), clamped to >=1."""
+    return [k for d in range(1, width + 1) for k in (center + d, center - d) if k >= 1]
 
 
 def _likely_kids(fid, prefer, window):
     """Alliance and mate states, long-shot guesses, then the transfer window, nearest first."""
-    ordered = _candidate_kids(fid)
-    ordered = list(ordered) + [k for k in prefer if k not in set(ordered)]
-    if window:
-        center = _reference_center(fid)
-        if center is not None:
-            ordered = ordered + _window_kids(center, window, set(ordered))
-    return ordered
+    kids = [*_candidate_kids(fid), *prefer]
+    center = _reference_center(fid) if window else None
+    if center is not None:
+        kids += _window_kids(center, window)
+    return list(dict.fromkeys(kids))
 
 
 async def _probe_with_retries(cog, session, fid, kid, code, pace, wait_until_idle, *, first):
-    result = "error"
     for attempt in range(MAX_PROBE_RETRIES):
         if wait_until_idle is not None:
             await wait_until_idle()
@@ -193,7 +175,7 @@ async def resolve_state(cog, fid, *, scan_range=None, start_at=None, window=TRAN
     if not ordered:
         return None
 
-    session = _make_session(cog)
+    session = make_session(cog)
     code = _probe_code()
     cog.logger.info(f"GiftOps: resolving state for FID {fid} - up to {len(ordered)} probes "
                     f"(~{int(len(ordered) * (pace + 1)) // 60} min)")
@@ -231,68 +213,49 @@ BIND_THRESHOLD = 0.6        # a state must hold this share of known-kid members 
 BIND_MIN_KNOWN = 3          # and at least this many members must have a known kid
 
 
-def _state_distribution(alliance_id):
-    """[(kid, count), ...] most-common first, for members with a known kid."""
-    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-        return conn.execute(
-            "SELECT kid, COUNT(*) FROM users WHERE alliance = ? AND kid IS NOT NULL "
-            "GROUP BY kid ORDER BY COUNT(*) DESC", (str(alliance_id),)).fetchall()
-
-
-def _state_distributions():
-    """{alliance: [(kid, count), ...] most-common first} for every alliance, in one query."""
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        rows = conn.execute("SELECT alliance, kid, COUNT(*) FROM users WHERE kid IS NOT NULL "
-                            "GROUP BY alliance, kid ORDER BY COUNT(*) DESC").fetchall()
+def state_distributions():
+    """{alliance: [(kid, count), ...] most-common first} for members with a known kid, in one query."""
     by_alliance = {}
-    for alliance, kid, count in rows:
+    for alliance, kid, count in _rows('users', "SELECT alliance, kid, COUNT(*) FROM users WHERE kid IS NOT NULL "
+                                               "GROUP BY alliance, kid ORDER BY COUNT(*) DESC"):
         by_alliance.setdefault(alliance, []).append((kid, count))
     return by_alliance
 
 
-def compute_alliance_binding(alliance_id, *, threshold=BIND_THRESHOLD, min_known=BIND_MIN_KNOWN,
-                             distribution=None):
-    """Majority state among an alliance's members with a known kid.
+def compute_alliance_binding(distribution):
+    """Majority state in an alliance's `distribution` of known kids.
     Returns (kid, share, known_count), or None when too few knowns / no clear winner."""
-    rows = _state_distribution(alliance_id) if distribution is None else distribution
-    if not rows:
+    if not distribution:
         return None
-    known = sum(c for _, c in rows)
-    top_kid, top_count = rows[0]
+    known = sum(count for _, count in distribution)
+    top_kid, top_count = distribution[0]
     share = top_count / known
-    # A unanimous small alliance is still a confident bind even below min_known.
-    if (known < min_known and share < 1.0) or share < threshold:
+    # A unanimous small alliance is still a confident bind even below BIND_MIN_KNOWN.
+    if (known < BIND_MIN_KNOWN and share < 1.0) or share < BIND_THRESHOLD:
         return None
     return (top_kid, share, known)
 
 
 def apply_alliance_binding(alliance_id, kid):
     """Write the alliance's bound state to alliance_list.kid."""
-    with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-        conn.execute("UPDATE alliance_list SET kid = ? WHERE alliance_id = ?", (kid, alliance_id))
-        conn.commit()
+    _write('alliance', "UPDATE alliance_list SET kid = ? WHERE alliance_id = ?", (kid, alliance_id))
 
 
 def get_alliance_kid(alliance_id):
     """The alliance's currently-bound state, or None."""
-    with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as conn:
-        row = conn.execute(
-            "SELECT kid FROM alliance_list WHERE alliance_id = ?", (alliance_id,)).fetchone()
-    return row[0] if row and row[0] is not None else None
+    row = _row('alliance', "SELECT kid FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
+    return row[0] if row else None
 
 
 def get_member_alliance(fid):
     """The member's alliance, or None."""
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        row = conn.execute("SELECT alliance FROM users WHERE fid = ?", (fid,)).fetchone()
+    row = _row('users', "SELECT alliance FROM users WHERE fid = ?", (fid,))
     return row[0] if row else None
 
 
 def is_multistate(alliance_id):
     """True if the alliance is flagged multistate (members span many states - never bound)."""
-    with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as conn:
-        row = conn.execute(
-            "SELECT multistate FROM alliance_list WHERE alliance_id = ?", (alliance_id,)).fetchone()
+    row = _row('alliance', "SELECT multistate FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
     return bool(row and row[0])
 
 
@@ -306,50 +269,35 @@ def left_alliance_state(alliance_id, kid):
 
 def set_multistate(alliance_id, on):
     """Flag/unflag an alliance as multistate. Flagging clears any home state and lock."""
-    with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-        if on:
-            conn.execute(
-                "UPDATE alliance_list SET multistate = 1, kid = NULL, state_locked = 0 WHERE alliance_id = ?",
-                (alliance_id,))
-        else:
-            conn.execute("UPDATE alliance_list SET multistate = 0 WHERE alliance_id = ?", (alliance_id,))
-        conn.commit()
+    changes = "multistate = 1, kid = NULL, state_locked = 0" if on else "multistate = 0"
+    _write('alliance', f"UPDATE alliance_list SET {changes} WHERE alliance_id = ?", (alliance_id,))
 
 
-def survey_alliance_bindings(*, threshold=BIND_THRESHOLD, min_known=BIND_MIN_KNOWN):
-    """Per alliance: proposed binding + confidence, without writing anything.
-    Returns [{alliance_id, name, current_kid, multistate, proposed_kid, share, known}]."""
-    with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-        alliances = conn.execute(
-            "SELECT alliance_id, name, kid, COALESCE(multistate, 0), COALESCE(state_locked, 0) "
-            "FROM alliance_list").fetchall()
-    distributions = _state_distributions()
+def survey_alliance_bindings():
+    """Per alliance: proposed binding + confidence, without writing anything. Returns
+    [{alliance_id, name, current_kid, multistate, state_locked, proposed_kid, share, known, distribution}]."""
+    distributions = state_distributions()
     report = []
-    for alliance_id, name, current_kid, multistate, state_locked in alliances:
-        binding = None if multistate else compute_alliance_binding(
-            alliance_id, threshold=threshold, min_known=min_known,
-            distribution=distributions.get(str(alliance_id), []))
+    for alliance_id, name, current_kid, multistate, state_locked in _rows(
+            'alliance', "SELECT alliance_id, name, kid, COALESCE(multistate, 0), COALESCE(state_locked, 0) "
+                        "FROM alliance_list"):
+        distribution = distributions.get(str(alliance_id), [])
+        kid, share, known = (None if multistate else compute_alliance_binding(distribution)) or (None, None, 0)
         report.append({
             "alliance_id": alliance_id, "name": name, "current_kid": current_kid,
             "multistate": bool(multistate), "state_locked": bool(state_locked),
-            "proposed_kid": binding[0] if binding else None,
-            "share": binding[1] if binding else None,
-            "known": binding[2] if binding else 0,
+            "proposed_kid": kid, "share": share, "known": known, "distribution": distribution,
         })
     return report
 
 
-def bind_all_alliances(*, threshold=BIND_THRESHOLD, min_known=BIND_MIN_KNOWN, only_unbound=True):
-    """Apply the majority-vote binding to every alliance with a confident winner.
-    Skips multistate alliances. only_unbound=True skips already-bound ones. Returns applied list."""
-    applied = []
-    for row in survey_alliance_bindings(threshold=threshold, min_known=min_known):
-        if row["multistate"] or row["proposed_kid"] is None:
-            continue
-        if only_unbound and row["current_kid"] is not None:
-            continue
+def bind_all_alliances():
+    """Apply the majority-vote binding to every alliance that has a confident winner and no state yet.
+    Skips multistate alliances. Returns the applied rows."""
+    applied = [row for row in survey_alliance_bindings()
+               if row["proposed_kid"] is not None and row["current_kid"] is None]
+    for row in applied:
         apply_alliance_binding(row["alliance_id"], row["proposed_kid"])
-        applied.append(row)
     return applied
 
 
@@ -357,134 +305,103 @@ MULTISTATE_MIN_STATES = 2       # genuine multi-state = at least this many state
 MULTISTATE_MIN_PER_STATE = 2    # ...each holding at least this many members
 
 
-def looks_multistate(alliance_id, *, threshold=BIND_THRESHOLD,
-                     min_states=MULTISTATE_MIN_STATES, min_per=MULTISTATE_MIN_PER_STATE):
-    """True if the alliance genuinely spans states: no majority reaches `threshold` AND
-    at least `min_states` states each hold `min_per`+ members. A few stray migrants in an
-    otherwise single-state alliance do NOT trip this (that alliance still binds)."""
-    dist = _state_distribution(alliance_id)
-    if not dist:
+def looks_multistate(distribution):
+    """True if an alliance's `distribution` genuinely spans states: no majority reaches BIND_THRESHOLD
+    AND several states each hold several members. A few stray migrants in an otherwise
+    single-state alliance do NOT trip this (that alliance still binds)."""
+    if not distribution:
         return False
-    known = sum(c for _, c in dist)
-    if dist[0][1] / known >= threshold:      # a clear majority -> bind, not multistate
-        return False
-    strong = [k for k, c in dist if c >= min_per]
-    return len(strong) >= min_states
+    known = sum(count for _, count in distribution)
+    strong = sum(count >= MULTISTATE_MIN_PER_STATE for _, count in distribution)
+    return distribution[0][1] / known < BIND_THRESHOLD and strong >= MULTISTATE_MIN_STATES
 
 
 def auto_flag_multistate():
     """Flag currently-unbound alliances that genuinely span states (so they migrate to
     multistate instead of mis-binding). Existing members keep redeeming via their own kid.
     Returns the flagged rows."""
-    flagged = []
-    for row in survey_alliance_bindings():
-        if row["multistate"] or row["current_kid"] is not None:
-            continue
-        if looks_multistate(row["alliance_id"]):
-            set_multistate(row["alliance_id"], True)
-            flagged.append(row)
+    flagged = [row for row in survey_alliance_bindings()
+               if not row["multistate"] and row["current_kid"] is None and looks_multistate(row["distribution"])]
+    for row in flagged:
+        set_multistate(row["alliance_id"], True)
     return flagged
 
 
 # --- Member state backfill ----------------------------------------------------------
 
+_SET_KID = ("UPDATE users SET kid = ?, state_mismatch_at = NULL, kingdom_scan_next = NULL, "
+            "kingdom_scan_done_at = NULL WHERE fid = ?")
+
+
 def set_user_kid(fid, kid, *, conn=None):
     """Set a member's state and clear any wrong-state flag and scan progress.
     Pass `conn` to join the caller's transaction (not committed here)."""
-    sql = ("UPDATE users SET kid = ?, state_mismatch_at = NULL, kingdom_scan_next = NULL, "
-           "kingdom_scan_done_at = NULL WHERE fid = ?")
     if conn is not None:
-        conn.execute(sql, (kid, fid))
-        return
-    with sqlite3.connect('db/users.sqlite', timeout=30.0) as own:
-        own.execute(sql, (kid, fid))
-        own.commit()
+        conn.execute(_SET_KID, (kid, fid))
+    else:
+        _write('users', _SET_KID, (kid, fid))
 
 
 # --- Wrong-state flag (set when redemption gets a 40020 for a member) ----------------
 
 def flag_state_mismatch(fid):
     """Mark that the state on file for `fid` was rejected by the game."""
-    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-        conn.execute("UPDATE users SET state_mismatch_at = ? WHERE fid = ?",
-                     (datetime.now().isoformat(timespec='seconds'), fid))
-        conn.commit()
+    flag_state_mismatch_many([fid])
 
 
 def flag_state_mismatch_many(fids):
     """Mark the state on file for every fid as rejected by the game, in one transaction."""
     flagged_at = datetime.now().isoformat(timespec='seconds')
-    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-        conn.executemany("UPDATE users SET state_mismatch_at = ? WHERE fid = ?",
-                         [(flagged_at, fid) for fid in fids])
-        conn.commit()
+    with _connect('users') as conn, conn:
+        conn.executemany("UPDATE users SET state_mismatch_at = ? WHERE fid = ?", [(flagged_at, fid) for fid in fids])
 
 
 def scan_check(fid):
     """(needs a scan, the state the game rejected or None, alliance) for `fid`, in one read."""
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        row = conn.execute(
-            f"SELECT {_NEEDS_SCAN}, CASE WHEN state_mismatch_at IS NOT NULL THEN kid END, alliance "
-            f"FROM users WHERE fid = ?", (fid,)).fetchone()
+    row = _row('users', f"SELECT {_NEEDS_SCAN}, CASE WHEN state_mismatch_at IS NOT NULL THEN kid END, alliance "
+                        f"FROM users WHERE fid = ?", (fid,))
     return (bool(row[0]), row[1], row[2]) if row else (False, None, None)
 
 
 def clear_state_mismatch_many(fids):
     """Drop the wrong-state flag for every fid without touching the stored state, in one transaction."""
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn, conn:
+    with _connect('users') as conn, conn:
         conn.executemany("UPDATE users SET state_mismatch_at = NULL WHERE fid = ?", [(fid,) for fid in fids])
 
 
 def set_user_kid_many(fids, kid):
     """set_user_kid for every fid, in one transaction."""
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn, conn:
-        for fid in fids:
-            set_user_kid(fid, kid, conn=conn)
+    with _connect('users') as conn, conn:
+        conn.executemany(_SET_KID, [(kid, fid) for fid in fids])
 
 
 def fids_with_state_mismatch():
     """[(fid, nickname, kid, alliance, flagged_at), ...] for members the game rejected."""
-    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-        return conn.execute(
-            "SELECT fid, nickname, kid, alliance, state_mismatch_at FROM users "
-            "WHERE state_mismatch_at IS NOT NULL ORDER BY state_mismatch_at DESC"
-        ).fetchall()
+    return _rows('users', "SELECT fid, nickname, kid, alliance, state_mismatch_at FROM users "
+                          "WHERE state_mismatch_at IS NOT NULL ORDER BY state_mismatch_at DESC")
+
+
+_MISSING_STATE = "kid IS NULL AND alliance IS NOT NULL AND alliance != ''"
 
 
 def fids_missing_state():
     """Members with no state on file (redemption can't run for them)."""
-    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-        return [r[0] for r in conn.execute(
-            "SELECT fid FROM users WHERE kid IS NULL AND alliance IS NOT NULL AND alliance != ''"
-        ).fetchall()]
-
-
-def _alliance_bindings_by_str_id():
-    """{str(alliance_id): kid} for every bound, non-multistate alliance."""
-    with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-        return {str(aid): kid for aid, kid in conn.execute(
-            "SELECT alliance_id, kid FROM alliance_list "
-            "WHERE kid IS NOT NULL AND COALESCE(multistate, 0) = 0").fetchall()}
+    return [fid for (fid,) in _rows('users', f"SELECT fid FROM users WHERE {_MISSING_STATE}")]
 
 
 def assign_alliance_kid_to_missing():
     """No-API backfill: stateless members inherit their alliance's state.
     Returns the fids updated - they were skipped by every redemption until now."""
-    bindings = _alliance_bindings_by_str_id()
+    bindings = {str(alliance_id): kid for alliance_id, kid in _rows(
+        'alliance', "SELECT alliance_id, kid FROM alliance_list "
+                    "WHERE kid IS NOT NULL AND COALESCE(multistate, 0) = 0")}
     if not bindings:
         return []
-    with sqlite3.connect('db/users.sqlite', timeout=30.0) as conn:
-        rows = conn.execute(
-            "SELECT fid, alliance FROM users WHERE kid IS NULL AND alliance IS NOT NULL AND alliance != ''"
-        ).fetchall()
-        updated = []
-        for fid, alliance in rows:
-            kid = bindings.get(str(alliance))
-            if kid is not None:
-                set_user_kid(fid, kid, conn=conn)
-                updated.append(fid)
-        conn.commit()
-    return updated
+    with _connect('users') as conn, conn:
+        rows = conn.execute(f"SELECT fid, alliance FROM users WHERE {_MISSING_STATE}").fetchall()
+        updates = [(bindings[str(alliance)], fid) for fid, alliance in rows if str(alliance) in bindings]
+        conn.executemany(_SET_KID, updates)
+    return [fid for _, fid in updates]
 
 
 async def verify_add_state(cog, fid, alliance_id):
@@ -494,15 +411,13 @@ async def verify_add_state(cog, fid, alliance_id):
     alliance_kid = await asyncio.to_thread(get_alliance_kid, alliance_id)
     if alliance_kid is None:
         return None, False
-    session = _make_session(cog)
-    result = "error"
+    session = make_session(cog)
     try:
         for _ in range(MAX_PROBE_RETRIES):
             result = await _probe(cog, session, fid, alliance_kid, _probe_code())
-            if result == "throttle":
-                await asyncio.sleep(THROTTLE_BACKOFF)
-                continue
-            break
+            if result != "throttle":
+                break
+            await asyncio.sleep(THROTTLE_BACKOFF)
     finally:
         session.close()
     return (alliance_kid, True) if result == "match" else (None, False)
@@ -517,11 +432,9 @@ _NEEDS_SCAN = ("(kid IS NULL OR state_mismatch_at IS NOT NULL) "
 
 
 def _settings(*keys):
-    """{key: value} for the keys that are set, read on one connection."""
-    with closing(sqlite3.connect('db/settings.sqlite', timeout=30.0)) as conn:
-        return dict(conn.execute(
-            f"SELECT setting_key, setting_value FROM bot_global_settings "
-            f"WHERE setting_key IN ({','.join('?' * len(keys))})", keys).fetchall())
+    """{key: value} for the keys that are set."""
+    return dict(_rows('settings', f"SELECT setting_key, setting_value FROM bot_global_settings "
+                                  f"WHERE setting_key IN ({','.join('?' * len(keys))})", keys))
 
 
 def _setting(key):
@@ -529,18 +442,13 @@ def _setting(key):
 
 
 def _put_setting(key, value):
-    with closing(sqlite3.connect('db/settings.sqlite', timeout=30.0)) as conn:
-        conn.execute("INSERT OR REPLACE INTO bot_global_settings (setting_key, setting_value) "
-                     "VALUES (?, ?)", (key, str(value)))
-        conn.commit()
+    _write('settings', "INSERT OR REPLACE INTO bot_global_settings (setting_key, setting_value) VALUES (?, ?)",
+           (key, str(value)))
 
 
 def _highest_kid_on_file():
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        users_max = conn.execute("SELECT MAX(kid) FROM users").fetchone()[0] or 0
-    with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as conn:
-        alliance_max = conn.execute("SELECT MAX(kid) FROM alliance_list").fetchone()[0] or 0
-    return max(int(users_max), int(alliance_max), 1)
+    return max(1, *(int(_row(name, f"SELECT MAX(kid) FROM {table}")[0] or 0)
+                    for name, table in (('users', 'users'), ('alliance', 'alliance_list'))))
 
 
 def scan_enabled():
@@ -560,13 +468,16 @@ def get_scan_settings():
     }
 
 
+def _forget_scan_progress():
+    """Saved resume points and "not found" marks belong to the old range."""
+    _write('users', "UPDATE users SET kingdom_scan_next = NULL, kingdom_scan_done_at = NULL")
+
+
 def clear_scan_range():
     """Back to the default range: 1 to the highest state on file."""
-    with closing(sqlite3.connect('db/settings.sqlite', timeout=30.0)) as conn:
-        conn.execute("DELETE FROM bot_global_settings WHERE setting_key IN "
-                     "('kingdom_scan_min', 'kingdom_scan_max')")
-        conn.commit()
-    _write_scan("UPDATE users SET kingdom_scan_next = NULL, kingdom_scan_done_at = NULL", ())
+    _write('settings', "DELETE FROM bot_global_settings WHERE setting_key = ?",
+           ('kingdom_scan_min',), ('kingdom_scan_max',))
+    _forget_scan_progress()
 
 
 def set_scan_enabled(on):
@@ -586,32 +497,23 @@ def set_transfer_cap(percent):
 def set_scan_range(lo, hi):
     if not (1 <= lo <= hi <= SCAN_MAX_KINGDOM):
         raise ValueError(f"range must satisfy 1 <= min <= max <= {SCAN_MAX_KINGDOM}")
-    stored = _settings('kingdom_scan_min', 'kingdom_scan_max')
-    if (stored.get('kingdom_scan_min'), stored.get('kingdom_scan_max')) == (str(lo), str(hi)):
-        return
-    _put_setting('kingdom_scan_min', lo)
-    _put_setting('kingdom_scan_max', hi)
-    # Saved resume points and "not found" marks belong to the old range.
-    _write_scan("UPDATE users SET kingdom_scan_next = NULL, kingdom_scan_done_at = NULL", ())
+    if _settings('kingdom_scan_min', 'kingdom_scan_max') != {'kingdom_scan_min': str(lo), 'kingdom_scan_max': str(hi)}:
+        _put_setting('kingdom_scan_min', lo)
+        _put_setting('kingdom_scan_max', hi)
+        _forget_scan_progress()
 
 
 def members_to_fix():
     """[(fid, nickname, kid, 'wrong'|'missing'), ...]: rejected states first, newest first."""
-    wrong = [(fid, nick, kid, 'wrong') for fid, nick, kid, _a, _f in fids_with_state_mismatch()]
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        missing = [(fid, nick, None, 'missing') for fid, nick in conn.execute(
-            "SELECT fid, nickname FROM users WHERE kid IS NULL AND alliance IS NOT NULL "
-            "AND alliance != '' AND state_mismatch_at IS NULL ORDER BY nickname").fetchall()]
-    return wrong + missing
+    missing = _rows('users', f"SELECT fid, nickname, NULL, 'missing' FROM users WHERE {_MISSING_STATE} "
+                             f"AND state_mismatch_at IS NULL ORDER BY nickname")
+    return [(fid, nick, kid, 'wrong') for fid, nick, kid, *_ in fids_with_state_mismatch()] + missing
 
 
 def member_fix_counts():
     """{'wrong', 'missing'}: the Members to Fix counts, without loading the rows."""
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        wrong, missing = conn.execute(
-            "SELECT COALESCE(SUM(state_mismatch_at IS NOT NULL), 0), "
-            "COALESCE(SUM(kid IS NULL AND alliance IS NOT NULL AND alliance != '' "
-            "AND state_mismatch_at IS NULL), 0) FROM users").fetchone()
+    wrong, missing = _row('users', f"SELECT COALESCE(SUM(state_mismatch_at IS NOT NULL), 0), "
+                                   f"COALESCE(SUM({_MISSING_STATE} AND state_mismatch_at IS NULL), 0) FROM users")
     return {'wrong': wrong, 'missing': missing}
 
 
@@ -629,41 +531,28 @@ def scan_targets(*, auto, now=None):
     if auto:
         sql += f" AND {_AUTO_SCAN_DUE}"
         params = (_retry_cutoff(now),)
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        return [r[0] for r in conn.execute(sql + " ORDER BY fid", params).fetchall()]
+    return [fid for (fid,) in _rows('users', sql + " ORDER BY fid", params)]
 
 
 def scan_counts(now=None):
     """(waiting for auto-scan, needing any scan): the sizes of scan_targets(auto=True/False)."""
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        waiting, needing = conn.execute(
-            f"SELECT COALESCE(SUM({_AUTO_SCAN_DUE}), 0), COUNT(*) FROM users WHERE {_NEEDS_SCAN}",
-            (_retry_cutoff(now),)).fetchone()
-    return waiting, needing
+    return _row('users', f"SELECT COALESCE(SUM({_AUTO_SCAN_DUE}), 0), COUNT(*) FROM users WHERE {_NEEDS_SCAN}",
+                (_retry_cutoff(now),))
 
 
 def needs_scan(fid):
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        return conn.execute(f"SELECT 1 FROM users WHERE fid = ? AND {_NEEDS_SCAN}",
-                            (fid,)).fetchone() is not None
-
-
-def _write_scan(sql, params):
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        conn.execute(sql, params)
-        conn.commit()
+    return _row('users', f"SELECT 1 FROM users WHERE fid = ? AND {_NEEDS_SCAN}", (fid,)) is not None
 
 
 def save_scan_position(fid, next_kid):
-    _write_scan("UPDATE users SET kingdom_scan_next = ? WHERE fid = ?", (next_kid, fid))
+    _write('users', "UPDATE users SET kingdom_scan_next = ? WHERE fid = ?", (next_kid, fid))
 
 
 def get_scan_position(fid):
-    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
-        row = conn.execute("SELECT kingdom_scan_next FROM users WHERE fid = ?", (fid,)).fetchone()
+    row = _row('users', "SELECT kingdom_scan_next FROM users WHERE fid = ?", (fid,))
     return row[0] if row else None
 
 
 def mark_scan_done(fid):
-    _write_scan("UPDATE users SET kingdom_scan_next = NULL, kingdom_scan_done_at = ? WHERE fid = ?",
-                (datetime.now().isoformat(timespec='seconds'), fid))
+    _write('users', "UPDATE users SET kingdom_scan_next = NULL, kingdom_scan_done_at = ? WHERE fid = ?",
+           (datetime.now().isoformat(timespec='seconds'), fid))

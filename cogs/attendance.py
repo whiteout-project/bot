@@ -12,32 +12,27 @@ import os
 import uuid
 from .permission_handler import PermissionManager
 from . import ui_v2
-from .pimp_my_bot import theme, menu_timeout, confirm_timeout, count_text
+from .pimp_my_bot import theme, menu_timeout, count_text
 from .bot_level_mapping import format_furnace_level
+from .db_helpers import add_missing_columns, alliance_name_of
 
 logger = logging.getLogger('bot')
 
 try:
     import matplotlib
     matplotlib.use('Agg', force=False)  # non-interactive backend; avoids Tkinter (fatal off the main thread on Windows)
-    import matplotlib.pyplot as plt
     import matplotlib.font_manager as fm
-    
-    # Load Unifont if available
-    font_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fonts")
-    unifont_path = os.path.join(font_dir, "unifont-16.0.04.otf")
+
+    unifont_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fonts", "unifont-16.0.04.otf")
     if os.path.exists(unifont_path):
         fm.fontManager.addfont(unifont_path)
-    
-    # Simple font configuration
-    plt.rcParams['font.sans-serif'] = ['Unifont', 'DejaVu Sans']
-    plt.rcParams['axes.unicode_minus'] = False
-    
+    matplotlib.rcParams['font.sans-serif'] = ['Unifont', 'DejaVu Sans']
+    matplotlib.rcParams['axes.unicode_minus'] = False
+
     MATPLOTLIB_AVAILABLE = True
 except ImportError:
     MATPLOTLIB_AVAILABLE = False
-
-EVENT_TYPES = ["Foundry", "Canyon Clash", "Crazy Joe", "Bear Trap", "Castle Battle", "Frostdragon Tyrant", "Other"]
+    logger.info("Matplotlib not available - using text attendance reports only")
 
 EVENT_TYPE_ICONS = {
     "Foundry": "🏭",
@@ -83,20 +78,22 @@ SORT_ORDERS = {
 }
 
 
-def parse_points(points_str):
-    try:
-        points_str = points_str.strip().upper()
-        points_str = points_str.replace(',', '')
-        if points_str.endswith('M'):
-            number = float(points_str[:-1])
-            return int(number * 1_000_000)
-        elif points_str.endswith('K'):
-            number = float(points_str[:-1])
-            return int(number * 1_000)
-        else:
-            return int(float(points_str))
-    except (ValueError, TypeError):
-        raise ValueError("Invalid points format")
+def parse_points(raw: str) -> int:
+    """'100', '4.3K' or '2.5M' as a number. ValueError when it can't be read."""
+    raw = raw.strip().upper().replace(',', '')
+    factor = {'K': 1_000, 'M': 1_000_000}.get(raw[-1:])
+    return int(float(raw[:-1]) * factor) if factor else int(float(raw))
+
+
+def status_icon(status: str) -> str:
+    """'registered' is the state of a screenshot session before its result mail is uploaded."""
+    return {"present": theme.verifiedIcon, "absent": theme.deniedIcon, "not_recorded": "⚪",
+            "registered": theme.timeIcon}.get(status, "❓")
+
+
+def get_alliance_name(alliance_id) -> str:
+    return alliance_name_of(alliance_id) or "Unknown Alliance"
+
 
 class AttendanceSettingsView(ui_v2.MenuLayout):
     """How this user's reports look and how they are sorted."""
@@ -213,15 +210,13 @@ class AttendanceHubView(ui_v2.MenuLayout):
 
 
 def event_type_options(current: str | None) -> list[discord.SelectOption]:
-    return [discord.SelectOption(label=name, value=name, emoji=EVENT_TYPE_ICONS.get(name, "📋"),
-                                 default=name == current) for name in EVENT_TYPES]
+    return [discord.SelectOption(label=name, value=name, emoji=icon, default=name == current)
+            for name, icon in EVENT_TYPE_ICONS.items()]
 
 
 def legion_options(current: str | None) -> list[discord.SelectOption]:
-    return [discord.SelectOption(label="Legion 1", value="Legion 1", emoji=theme.num1Icon,
-                                 default=current == "Legion 1"),
-            discord.SelectOption(label="Legion 2", value="Legion 2", emoji=theme.num2Icon,
-                                 default=current == "Legion 2")]
+    return [discord.SelectOption(label=name, value=name, emoji=icon, default=name == current)
+            for name, icon in (("Legion 1", theme.num1Icon), ("Legion 2", theme.num2Icon))]
 
 
 def event_text(event_type: str, legion: str | None = None) -> str:
@@ -286,7 +281,7 @@ class NewSessionView(ui_v2.MenuLayout):
 
     async def _open(self, interaction: discord.Interaction, legion: str | None):
         await self.cog.show_attendance_marking(
-            interaction, self.alliance_id, await self.cog._get_alliance_name(self.alliance_id), self.name,
+            interaction, self.alliance_id, get_alliance_name(self.alliance_id), self.name,
             event_type=self.event_type, event_date=self.event_date, event_subtype=legion)
 
     async def _back(self, interaction: discord.Interaction):
@@ -357,7 +352,7 @@ class EditSessionView(ui_v2.MenuLayout):
                 *legion_options(session.event_subtype),
                 discord.SelectOption(label="No legion", value="none", default=not session.event_subtype)],
                 self._on_legion))
-        buttons = [ui_v2.button("Back", self._back, emoji=theme.backIcon)]
+        buttons = [ui_v2.button("Back", session.refresh, emoji=theme.backIcon)]
         if session.is_edit:
             buttons.append(ui_v2.button("Delete Session", self._delete, emoji=theme.trashIcon,
                                         style=discord.ButtonStyle.danger))
@@ -400,10 +395,16 @@ class EditSessionView(ui_v2.MenuLayout):
         await self.display(interaction)
 
     async def _delete(self, interaction: discord.Interaction):
-        await ConfirmDeleteView(self).display(interaction)
+        await ui_v2.ConfirmPage(
+            "Delete Session", f"**{self.parent_view.session_name}** and its attendance will be deleted for good.",
+            "Delete", self._delete_for_good, self.display, user_id=self.original_user_id).display(interaction)
 
-    async def _back(self, interaction: discord.Interaction):
-        await self.parent_view.refresh(interaction)
+    async def _delete_for_good(self, interaction: discord.Interaction):
+        from .attendance_ocr_parsers import delete_session
+        session = self.parent_view
+        delete_session(session.session_id)
+        await session.cog.show_session_selection_for_marking(
+            interaction, session.alliance_id, notice=f"{theme.verifiedIcon} **{session.session_name}** deleted.")
 
 
 class EventDateModal(discord.ui.Modal, title="Session Date"):
@@ -443,31 +444,6 @@ class RenameSessionModal(discord.ui.Modal, title="Rename Session"):
         await self.parent_view.save(interaction, "Session renamed.", session_name=name)
 
 
-class ConfirmDeleteView(ui_v2.MenuLayout):
-    def __init__(self, parent_view: EditSessionView):
-        super().__init__(timeout=confirm_timeout())
-        self.parent_view = parent_view
-        self.original_user_id = parent_view.original_user_id
-        self.show(
-            ui_v2.header(theme.warnIcon, "Delete Session"),
-            ui_v2.text(f"**{parent_view.parent_view.session_name}** and its attendance will be deleted for good."),
-            ui_v2.separator(),
-            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
-                      ui_v2.button("Delete", self._delete, emoji=theme.trashIcon,
-                                   style=discord.ButtonStyle.danger)),
-            color=theme.emColor2)
-
-    async def _delete(self, interaction: discord.Interaction):
-        from .attendance_ocr_parsers import delete_session
-        session = self.parent_view.parent_view
-        delete_session(session.session_id)
-        await session.cog.show_session_selection_for_marking(
-            interaction, session.alliance_id, notice=f"{theme.verifiedIcon} **{session.session_name}** deleted.")
-
-    async def _back(self, interaction: discord.Interaction):
-        await self.parent_view.display(interaction)
-
-
 class PlayerFilterModal(discord.ui.Modal, title="Search Players"):
     def __init__(self, parent_view):
         super().__init__()
@@ -501,7 +477,7 @@ class PlayerSelectView(ui_v2.MenuLayout):
         self.event_date = event_date
         self.event_subtype = event_subtype
         self.selected_players = {
-            fid: {'nickname': nickname, 'attendance_type': status, 'points': points, 'last_event_attendance': None}
+            fid: {'nickname': nickname, 'attendance_type': status, 'points': points}
             for fid, nickname, _, status, points in players} if is_edit else {}
         self.pending_selections = set()  # picked in the dropdown, on any page
         self.filter_text = ""
@@ -524,7 +500,7 @@ class PlayerSelectView(ui_v2.MenuLayout):
         present, absent = statuses.count('present'), statuses.count('absent')
         picked = len(self.pending_selections)
         options = [discord.SelectOption(
-            label=nickname[:100], value=str(fid), emoji=self.cog._get_status_emoji(self._status(fid)),
+            label=nickname[:100], value=str(fid), emoji=status_icon(self._status(fid)),
             description=f"ID {fid} · {format_furnace_level(level)}",
             default=fid in self.pending_selections) for fid, nickname, level, _, _ in players]
         lines = [f"**{self.session_name}** · {event_text(self.event_type, self.event_subtype)}",
@@ -594,8 +570,7 @@ class PlayerSelectView(ui_v2.MenuLayout):
         """Gives every picked player the same status and points."""
         names = {p[0]: p[1] for p in self.players}
         for fid in self.pending_selections:
-            self.selected_players[fid] = {'nickname': names[fid], 'attendance_type': status, 'points': points,
-                                          'last_event_attendance': None}
+            self.selected_players[fid] = {'nickname': names[fid], 'attendance_type': status, 'points': points}
         notice = f"{theme.verifiedIcon} {count_text(len(self.pending_selections), 'player')} marked {status}"
         self.pending_selections.clear()
         await self.refresh(interaction, notice + (f" with {points:,} points." if points else "."))
@@ -605,8 +580,7 @@ class PlayerSelectView(ui_v2.MenuLayout):
 
     async def _preview(self, interaction: discord.Interaction):
         await self.cog.bot.get_cog("AttendanceReport").show_attendance_report(
-            interaction, self.alliance_id, self.session_name, session_id=self.session_id, is_preview=True,
-            selected_players=self.selected_players, marking_view=self)
+            interaction, self.alliance_id, self.session_name, marking_view=self)
 
     async def _save(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -639,45 +613,11 @@ class Attendance(commands.Cog):
         self.bot = bot
         self.setup_database()
 
-    def _get_status_emoji(self, status):
-        """Helper to get status emoji"""
-        return {"present": f"{theme.verifiedIcon}", "absent": f"{theme.deniedIcon}", "not_recorded": "⚪"}.get(status, "❓")
-
-    async def _get_alliance_name(self, alliance_id):
-        """Helper to get alliance name"""
-        with sqlite3.connect('db/alliance.sqlite') as db:
-            cursor = db.cursor()
-            cursor.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,))
-            result = cursor.fetchone()
-            return result[0] if result else "Unknown Alliance"
-
-    def _get_alliances_with_counts(self, alliances):
-        """Get alliance member counts with optimized single query"""
-        alliance_ids = [aid for aid, _ in alliances]
-        alliances_with_counts = []
-
-        # Validate that all alliance IDs are integers to prevent SQL injection
-        if alliance_ids and not all(isinstance(aid, int) for aid in alliance_ids):
-            raise ValueError("Invalid alliance IDs detected - all IDs must be integers")
-
-        if alliance_ids:
-            with sqlite3.connect('db/users.sqlite') as db:
-                cursor = db.cursor()
-                placeholders = ','.join('?' * len(alliance_ids))
-                cursor.execute(f"""
-                    SELECT alliance, COUNT(*)
-                    FROM users
-                    WHERE alliance IN ({placeholders})
-                    GROUP BY alliance
-                """, [str(aid) for aid in alliance_ids])
-                counts = dict(cursor.fetchall())
-
-            alliances_with_counts = [
-                (aid, name, counts.get(str(aid), 0))
-                for aid, name in alliances
-            ]
-
-        return alliances_with_counts
+    def _with_member_counts(self, alliances):
+        """[(id, name)] with each alliance's member count added."""
+        with sqlite3.connect('db/users.sqlite') as db:
+            counts = dict(db.execute("SELECT alliance, COUNT(*) FROM users GROUP BY alliance"))
+        return [(aid, name, counts.get(str(aid), 0)) for aid, name in alliances]
 
     def get_report_preferences(self, user_id) -> tuple[str, str]:
         """The user's (report type, sort order)."""
@@ -694,17 +634,11 @@ class Attendance(commands.Cog):
                        f"ON CONFLICT(user_id) DO UPDATE SET {name} = excluded.{name}", (user_id, value))
 
     def setup_database(self):
-        """Set up simplified attendance database with single table"""
         try:
-            # Create attendance database if it doesn't exist
-            if not os.path.exists("db/attendance.sqlite"):
-                os.makedirs("db", exist_ok=True)
-                sqlite3.connect("db/attendance.sqlite").close()
-            
+            os.makedirs("db", exist_ok=True)
             with sqlite3.connect('db/attendance.sqlite') as attendance_db:
                 cursor = attendance_db.cursor()
-                
-                # Create unified attendance records table
+
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS attendance_records (
                         record_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -725,37 +659,11 @@ class Attendance(commands.Cog):
                         UNIQUE(session_id, player_id)
                     )
                 """)
-                
-                # Create indices for performance
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_attendance_session ON attendance_records(session_id)")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_attendance_alliance ON attendance_records(alliance_id)")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_attendance_created ON attendance_records(created_at)")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_attendance_player ON attendance_records(player_id)")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_attendance_event_type ON attendance_records(event_type)")
-
-                # Migration: Add event_subtype column for legion tracking (Legion 1, Legion 2), NULL is unset
-                try:
-                    cursor.execute("SELECT event_subtype FROM attendance_records LIMIT 1")
-                except sqlite3.OperationalError:
-                    cursor.execute("ALTER TABLE attendance_records ADD COLUMN event_subtype TEXT DEFAULT NULL")
-                    cursor.execute("CREATE INDEX IF NOT EXISTS idx_attendance_event_subtype ON attendance_records(event_subtype)")
-
-                try:
-                    cursor.execute("SELECT was_walk_in FROM attendance_records LIMIT 1")
-                except sqlite3.OperationalError:
-                    cursor.execute("ALTER TABLE attendance_records ADD COLUMN was_walk_in INTEGER DEFAULT 0")
-
-                try:
-                    cursor.execute("SELECT alliance_rank FROM attendance_records LIMIT 1")
-                except sqlite3.OperationalError:
-                    cursor.execute("ALTER TABLE attendance_records ADD COLUMN alliance_rank INTEGER")
-
-                # No-Shows: per-incident excuse flag + optional reason.
-                try:
-                    cursor.execute("SELECT excused FROM attendance_records LIMIT 1")
-                except sqlite3.OperationalError:
-                    cursor.execute("ALTER TABLE attendance_records ADD COLUMN excused INTEGER DEFAULT 0")
-                    cursor.execute("ALTER TABLE attendance_records ADD COLUMN excused_reason TEXT")
 
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS attendance_sessions (
@@ -825,30 +733,6 @@ class Attendance(commands.Cog):
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_session_mvps_fid "
                                "ON attendance_session_mvps(mvp_fid)")
 
-                # alliance_rank column on attendance_sessions (the alliance's own
-                # standing in the event, separate from rows in the scoreboard).
-                try:
-                    cursor.execute("SELECT alliance_rank FROM attendance_sessions LIMIT 1")
-                except sqlite3.OperationalError:
-                    cursor.execute("ALTER TABLE attendance_sessions ADD COLUMN alliance_rank INTEGER")
-
-                # event_time column on attendance_sessions (HH:MM UTC; the
-                # specific time slot the event ran at, separate from event_date).
-                try:
-                    cursor.execute("SELECT event_time FROM attendance_sessions LIMIT 1")
-                except sqlite3.OperationalError:
-                    cursor.execute("ALTER TABLE attendance_sessions ADD COLUMN event_time TEXT")
-
-                # origin column: NULL for legacy manually-marked sessions,
-                # 'ocr' for sessions created via Screenshot Upload. The legacy
-                # Mark Attendance UI redirects 'ocr' sessions to re-upload
-                # instead of trying to edit fields it doesn't understand.
-                try:
-                    cursor.execute("SELECT origin FROM attendance_sessions LIMIT 1")
-                except sqlite3.OperationalError:
-                    cursor.execute("ALTER TABLE attendance_sessions ADD COLUMN origin TEXT")
-
-                # Create user preferences table
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS user_preferences (
                         user_id INTEGER PRIMARY KEY,
@@ -857,17 +741,27 @@ class Attendance(commands.Cog):
                     )
                 """)
 
-                # Migration: Add sort_preference column if it doesn't exist
-                try:
-                    cursor.execute("SELECT sort_preference FROM user_preferences LIMIT 1")
-                except sqlite3.OperationalError:
-                    # Column doesn't exist, add it
-                    cursor.execute("ALTER TABLE user_preferences ADD COLUMN sort_preference TEXT DEFAULT 'points_desc'")
-                    logger.info("Added sort_preference column to user_preferences table")
-
-                attendance_db.commit()
-                
-        except Exception as e:
+                # Columns that older versions don't have yet.
+                add_missing_columns(cursor, "attendance_records", {
+                    "event_subtype": "TEXT DEFAULT NULL",  # Legion 1, Legion 2 or unset
+                    "was_walk_in": "INTEGER DEFAULT 0",
+                    "alliance_rank": "INTEGER",
+                    # No-Shows: per-incident excuse flag and optional reason.
+                    "excused": "INTEGER DEFAULT 0",
+                    "excused_reason": "TEXT",
+                })
+                add_missing_columns(cursor, "attendance_sessions", {
+                    # The alliance's own standing in the event, separate from the scoreboard rows.
+                    "alliance_rank": "INTEGER",
+                    # HH:MM UTC, the time slot the event ran at.
+                    "event_time": "TEXT",
+                    # NULL for sessions marked by hand, 'ocr' for Screenshot Upload, 'bear' for bear hunts.
+                    "origin": "TEXT",
+                })
+                add_missing_columns(cursor, "user_preferences", {"sort_preference": "TEXT DEFAULT 'points_desc'"})
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_attendance_event_subtype "
+                               "ON attendance_records(event_subtype)")
+        except Exception:
             pass
 
     async def show_attendance_menu(self, interaction: discord.Interaction):
@@ -884,11 +778,11 @@ class Attendance(commands.Cog):
     async def show_attendance_hub(self, interaction: discord.Interaction, alliance_id=None):
         alliances, _ = PermissionManager.get_admin_alliances(interaction.user.id, interaction.guild.id)
         await AttendanceHubView(self, interaction.user.id, alliance_id,
-                                self._get_alliances_with_counts(alliances)).display(interaction)
+                                self._with_member_counts(alliances)).display(interaction)
 
     async def show_player_history_for(self, interaction: discord.Interaction, alliance_id: int):
         from .attendance_history import history_players, HistoryPlayerSelectView
-        alliance_name = await self._get_alliance_name(alliance_id)
+        alliance_name = get_alliance_name(alliance_id)
         players = await asyncio.to_thread(history_players, alliance_id)
         await HistoryPlayerSelectView(self, interaction.user.id, alliance_id, alliance_name,
                                       players).display(interaction)
@@ -900,12 +794,12 @@ class Attendance(commands.Cog):
         if not is_global and alliance_id not in alliance_ids:
             await ui_v2.tell(interaction, f"{theme.deniedIcon} You don't manage this alliance.")
             return
-        view = NoShowsView(self, interaction.user.id, alliance_id, await self._get_alliance_name(alliance_id))
+        view = NoShowsView(self, interaction.user.id, alliance_id, get_alliance_name(alliance_id))
         await view.reload(interaction)
 
     async def show_session_selection_for_marking(self, interaction: discord.Interaction, alliance_id: int,
                                                  notice: str = ""):
-        await SessionSelectView(self, interaction.user.id, alliance_id, await self._get_alliance_name(alliance_id),
+        await SessionSelectView(self, interaction.user.id, alliance_id, get_alliance_name(alliance_id),
                                 list_sessions(alliance_id), notice=notice).display(interaction)
 
     def _session_origin(self, session_id) -> tuple[str | None, str | None]:
@@ -971,113 +865,43 @@ class Attendance(commands.Cog):
 
     async def process_attendance_results(self, interaction: discord.Interaction, marking: PlayerSelectView):
         """Saves what was marked and shows the result. The interaction is already deferred."""
-        selected_players, session_id, is_edit = marking.selected_players, marking.session_id, marking.is_edit
         session_name, alliance_id, alliance_name = marking.session_name, marking.alliance_id, marking.alliance_name
         event_type, event_subtype, event_date = marking.event_type, marking.event_subtype, marking.event_date
+        marked = {fid: player for fid, player in marking.selected_players.items()
+                  if player['attendance_type'] != 'not_recorded'}
+        session_id = marking.session_id if marking.is_edit else str(uuid.uuid4())
+        now = datetime.utcnow().isoformat()
         try:
-            # Count attendance types
-            present_count = sum(1 for p in selected_players.values() if p['attendance_type'] == 'present')
-            absent_count = sum(1 for p in selected_players.values() if p['attendance_type'] == 'absent')
+            with sqlite3.connect('db/users.sqlite') as db:
+                members = db.execute("SELECT fid, nickname FROM users WHERE alliance = ? ORDER BY nickname",
+                                     (alliance_id,)).fetchall()
 
-            # Create new session ID if not editing
-            if not is_edit:
-                # Create new session
-                session_id = str(uuid.uuid4())
-
-            # Save attendance records
             with sqlite3.connect('db/attendance.sqlite') as db:
-                cursor = db.cursor()
-                
-                # First, if creating new session, insert all players as not_recorded
-                if not is_edit:
-                    # Get all alliance members
-                    with sqlite3.connect('db/users.sqlite') as users_db:
-                        users_cursor = users_db.cursor()
-                        users_cursor.execute("""
-                            SELECT fid, nickname, furnace_lv 
-                            FROM users 
-                            WHERE alliance = ? 
-                            ORDER BY nickname
-                        """, (alliance_id,))
-                        all_members = users_cursor.fetchall()
-                    
-                    # Insert all members as not_recorded initially
-                    for member in all_members:
-                        member_fid, member_nickname, member_furnace_lv = member
-                        cursor.execute("""
-                            INSERT INTO attendance_records
-                            (player_id, player_name, session_id, session_name, alliance_id, alliance_name,
-                             status, points, event_type, event_subtype, event_date,
-                             marked_at, marked_by, marked_by_username)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, (
-                            str(member_fid), member_nickname, session_id, session_name,
-                            str(alliance_id), alliance_name,
-                            'not_recorded', 0,
-                            event_type, event_subtype,
-                            event_date.isoformat() if event_date else datetime.utcnow().isoformat(),
-                            datetime.utcnow().isoformat(),
-                            str(interaction.user.id), interaction.user.name
-                        ))
-                
-                # Now update with actual attendance data
-                for fid, player_data in selected_players.items():
-                    if player_data['attendance_type'] != 'not_recorded':
-                        # First check if the player exists in attendance_records
-                        cursor.execute("""
-                            SELECT COUNT(*) FROM attendance_records
-                            WHERE player_id = ? AND session_id = ?
-                        """, (str(fid), session_id))
-                        
-                        exists = cursor.fetchone()[0] > 0
-                        
-                        if exists:
-                            # Update the record with actual attendance
-                            cursor.execute("""
-                                UPDATE attendance_records 
-                                SET status = ?, points = ?, marked_at = ?
-                                WHERE player_id = ? AND session_id = ?
-                            """, (
-                                player_data['attendance_type'], 
-                                player_data['points'],
-                                datetime.utcnow().isoformat(),
-                                str(fid), 
-                                session_id
-                            ))
-                        else:
-                            # Player doesn't exist (newly added to alliance), insert them
-                            cursor.execute("""
-                                INSERT INTO attendance_records 
-                                (player_id, player_name, session_id, session_name, alliance_id, alliance_name,
-                                 status, points, event_type, event_date, 
-                                 marked_at, marked_by, marked_by_username)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """, (
-                                str(fid), player_data['nickname'], session_id, session_name, 
-                                str(alliance_id), alliance_name,
-                                player_data['attendance_type'], player_data['points'], 
-                                event_type, 
-                                event_date.isoformat() if event_date else datetime.utcnow().isoformat(),
-                                datetime.utcnow().isoformat(), 
-                                str(interaction.user.id), interaction.user.name
-                            ))
-                
-                db.commit()
-            
-            # Calculate total players
-            if not is_edit:
-                total_players = len(all_members)
-            else:
-                # For edit mode, get total count from the database
-                with sqlite3.connect('db/users.sqlite') as users_db:
-                    users_cursor = users_db.cursor()
-                    users_cursor.execute("""
-                        SELECT COUNT(*) FROM users WHERE alliance = ?
-                    """, (alliance_id,))
-                    total_players = users_cursor.fetchone()[0]
-            
-            actual_not_recorded = total_players - present_count - absent_count
-            
+                def add(fid, nickname, status, points, legion):
+                    db.execute("""
+                        INSERT INTO attendance_records
+                        (player_id, player_name, session_id, session_name, alliance_id, alliance_name,
+                         status, points, event_type, event_subtype, event_date,
+                         marked_at, marked_by, marked_by_username)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (str(fid), nickname, session_id, session_name, str(alliance_id), alliance_name,
+                          status, points, event_type, legion, event_date.isoformat() if event_date else now,
+                          now, str(interaction.user.id), interaction.user.name))
+
+                if not marking.is_edit:
+                    for fid, nickname in members:
+                        add(fid, nickname, 'not_recorded', 0, event_subtype)
+                for fid, player in marked.items():
+                    updated = db.execute(
+                        "UPDATE attendance_records SET status = ?, points = ?, marked_at = ? "
+                        "WHERE player_id = ? AND session_id = ?",
+                        (player['attendance_type'], player['points'], now, str(fid), session_id)).rowcount
+                    if not updated:  # joined the alliance after the session was made
+                        add(fid, player['nickname'], player['attendance_type'], player['points'], None)
+
+            present_count = sum(player['attendance_type'] == 'present' for player in marked.values())
+            absent_count = sum(player['attendance_type'] == 'absent' for player in marked.values())
+
             async def back(i: discord.Interaction):
                 await self.show_session_selection_for_marking(i, alliance_id)
 
@@ -1087,7 +911,7 @@ class Attendance(commands.Cog):
                 f"{event_text(event_type, event_subtype)} · {date_text(event_date) if event_date else 'Today'}\n\n"
                 f"{theme.verifiedIcon} **Present:** {present_count}\n"
                 f"{theme.deniedIcon} **Absent:** {absent_count}\n"
-                f"⚪ **Not marked:** {actual_not_recorded}",
+                f"⚪ **Not marked:** {len(members) - present_count - absent_count}",
                 back, user_id=interaction.user.id, color=theme.emColor3).display(interaction)
 
         except Exception as e:

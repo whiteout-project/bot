@@ -3,33 +3,29 @@ redeemed / failed) for a chosen code, paginated and filterable by alliance."""
 
 import asyncio
 import sqlite3
-import logging
+from collections import Counter
+from contextlib import closing
 
 import discord
 
 from . import ui_v2
+# The RTL helpers: an LRM prefix keeps the whole line left-to-right (so icons/numbers/parens
+# stay in order) while each RTL name is wrapped in an FSI…PDI isolate.
+from .bear_track import _isolate_rtl, _ltr_line
 from .pimp_my_bot import theme, menu_timeout, count_text
 from .permission_handler import PermissionManager
 
-logger = logging.getLogger('gift')
-
 PAGE_SIZE = 20
 
-# Reuse the proven RTL helpers shared with bear_track / attendance: an LRM prefix
-# keeps the whole line left-to-right (so icons/numbers/parens stay in order) while
-# each RTL name is wrapped in an FSI…PDI isolate.
-from .bear_track import _isolate_rtl, _ltr_line
 
+# Every other status is a failure. 'code': the code itself is bad/expired, not a
+# per-account outcome, so it's shown as a banner.
+STATUS_BUCKETS = {
+    "SUCCESS": "success", "SAME TYPE EXCHANGE": "success", "RECEIVED": "already",
+    "CDK_NOT_FOUND": "code", "USAGE_LIMIT": "code", "TIME_ERROR": "code",
+}
 
-SUCCESS_STATUSES = {"SUCCESS", "SAME TYPE EXCHANGE"}
-ALREADY_STATUSES = {"RECEIVED"}
-# The code itself is bad/expired — not a per-account outcome. Shown as a banner.
-CODE_LEVEL_STATUSES = {"CDK_NOT_FOUND", "USAGE_LIMIT", "TIME_ERROR"}
-
-STATUS_LABELS = {
-    "SUCCESS": "Redeemed",
-    "SAME TYPE EXCHANGE": "Redeemed",
-    "RECEIVED": "Already redeemed",
+FAILURE_LABELS = {
     "CONNECTION_ERROR": "Connection error",
     "CAPTCHA_INVALID": "Captcha failed",
     "ERROR": "Error",
@@ -42,64 +38,36 @@ STATUS_LABELS = {
     "DB_UNAVAILABLE": "Bot couldn't read its database",
 }
 
-BUCKET_ORDER = ("success", "already", "failed")
-BUCKET_META = {
+BUCKETS = {
     "success": ("Redeemed", "verifiedIcon"),
     "already": ("Already Redeemed", "giftIcon"),
     "failed": ("Failed", "deniedIcon"),
 }
 
 
-def _bucket(status: str) -> str:
-    if status in SUCCESS_STATUSES:
-        return "success"
-    if status in ALREADY_STATUSES:
-        return "already"
-    if status in CODE_LEVEL_STATUSES:
-        return "code"
-    return "failed"
-
-
-def _load_results(giftcode: str, cursor_rows):
-    """Merge redemption rows (giftcode.sqlite) with nicknames/alliance."""
-    fids = [r[0] for r in cursor_rows]
-    users = {}
-    if fids:
-        with sqlite3.connect('db/users.sqlite', timeout=30.0) as uconn:
-            ucur = uconn.cursor()
-            for i in range(0, len(fids), 500):
-                chunk = fids[i:i + 500]
-                placeholders = ",".join("?" * len(chunk))
-                ucur.execute(
-                    f"SELECT fid, nickname, alliance FROM users WHERE fid IN ({placeholders})",
-                    chunk,
-                )
-                for fid, nickname, alliance in ucur.fetchall():
-                    users[fid] = (nickname, alliance)
-
+def _load_results(redemptions):
+    """Merge [(fid, status)] (giftcode.sqlite) with nicknames/alliance."""
+    with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn:
+        users = {fid: (nickname, alliance)
+                 for fid, nickname, alliance in conn.execute("SELECT fid, nickname, alliance FROM users")}
     rows = []
-    for fid, status, ts in cursor_rows:
+    for fid, status in redemptions:
         nickname, alliance = users.get(fid, (None, None))
         rows.append({
             "fid": fid,
             "nickname": nickname or str(fid),
             "alliance": str(alliance) if alliance is not None else None,
             "status": status,
-            "bucket": _bucket(status),
-            "ts": ts,
+            "bucket": STATUS_BUCKETS.get(status, "failed"),
         })
     return rows
 
 
 async def show_redeem_results(cog, interaction: discord.Interaction):
     """Entry point from the main Gift Code menu."""
-    is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-    if not is_admin:
-        msg = f"{theme.deniedIcon} Only bot admins can view redeem history."
-        if interaction.response.is_done():
-            await interaction.followup.send(msg, ephemeral=True)
-        else:
-            await interaction.response.send_message(msg, ephemeral=True)
+    if not PermissionManager.is_admin(interaction.user.id)[0]:
+        await interaction.response.send_message(
+            f"{theme.deniedIcon} Only bot admins can view redeem history.", ephemeral=True)
         return
 
     cog.cursor.execute("SELECT giftcode, date FROM gift_codes ORDER BY date DESC")
@@ -126,24 +94,9 @@ class RedeemHistoryView(ui_v2.MenuLayout):
         self.selected_code = None
         self.all_rows = []                  # permission-scoped rows for selected code
         self.alliance_filter = None         # None => all accessible
-        self.active_buckets = set(BUCKET_ORDER)
+        self.active_buckets = set(BUCKETS)
         self.page = self.code_page = self.alliance_page = 0
         self._build()
-
-    # --- data helpers ---------------------------------------------------
-    def _alliance_rows(self):
-        if self.alliance_filter is None:
-            return self.all_rows
-        return [r for r in self.all_rows if r["alliance"] == self.alliance_filter]
-
-    def _counts(self, rows):
-        counts = {"success": 0, "already": 0, "failed": 0, "code": 0}
-        for r in rows:
-            counts[r["bucket"]] = counts.get(r["bucket"], 0) + 1
-        return counts
-
-    def _visible_rows(self, rows):
-        return [r for r in rows if r["bucket"] in self.active_buckets]
 
     # --- rendering ------------------------------------------------------
     def _build(self):
@@ -158,7 +111,7 @@ class RedeemHistoryView(ui_v2.MenuLayout):
             *(self._result_blocks() if self.selected_code is not None
               else [ui_v2.text("Pick a gift code to see who redeemed it, already had it, or failed.")]),
             ui_v2.separator(),
-            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
+            ui_v2.row(ui_v2.button("Back", self.cog.show_gift_menu, emoji=theme.backIcon)))
 
     def _result_blocks(self) -> list:
         blocks = []
@@ -171,25 +124,25 @@ class RedeemHistoryView(ui_v2.MenuLayout):
                                       default=str(aid) == self.alliance_filter) for aid, name in self.alliances],
                 self._on_alliance, self.alliance_page, self._turn_alliances, name="Alliances", extra=everyone)
 
-        rows = self._alliance_rows()
-        counts, visible = self._counts(rows), self._visible_rows(rows)
+        rows = [r for r in self.all_rows if self.alliance_filter in (None, r["alliance"])]
+        counts = Counter(r["bucket"] for r in rows)
+        visible = [r for r in rows if r["bucket"] in self.active_buckets]
         pages = max(1, -(-len(visible) // PAGE_SIZE))
         self.page = max(0, min(self.page, pages - 1))
 
         blocks.append(ui_v2.row(*(
-            ui_v2.button(f"{BUCKET_META[bucket][0]} ({counts[bucket]})", self._make_toggle(bucket),
-                         emoji=getattr(theme, BUCKET_META[bucket][1]),
+            ui_v2.button(f"{label} ({counts[bucket]})", self._make_toggle(bucket), emoji=getattr(theme, icon),
                          style=discord.ButtonStyle.success if bucket in self.active_buckets
                          else discord.ButtonStyle.secondary)
-            for bucket in BUCKET_ORDER)))
+            for bucket, (label, icon) in BUCKETS.items())))
         blocks.append(ui_v2.separator())
         if counts["code"]:
             blocks.append(ui_v2.text(f"{theme.warnIcon} The code was invalid or expired for "
                                      f"{count_text(counts['code'], 'player')}."))
         lines = [
-            _ltr_line(f"{getattr(theme, BUCKET_META[r['bucket']][1])} **{_isolate_rtl(r['nickname'])}** "
+            _ltr_line(f"{getattr(theme, BUCKETS[r['bucket']][1])} **{_isolate_rtl(r['nickname'])}** "
                       f"(`{r['fid']}`)"
-                      + (f" · {STATUS_LABELS.get(r['status'], r['status'])}" if r["bucket"] == "failed" else ""))
+                      + (f" · {FAILURE_LABELS.get(r['status'], r['status'])}" if r["bucket"] == "failed" else ""))
             for r in visible[self.page * PAGE_SIZE:(self.page + 1) * PAGE_SIZE]]
         blocks.append(ui_v2.listing(lines or ["No players match these filters."]))
         return blocks + ui_v2.pager(self.page, pages, self._prev, self._next)
@@ -203,17 +156,11 @@ class RedeemHistoryView(ui_v2.MenuLayout):
         self.selected_code = interaction.data["values"][0]
         await interaction.response.defer()
         self.cog.cursor.execute(
-            "SELECT fid, status, last_attempt_at FROM user_giftcodes WHERE giftcode = ?",
-            (self.selected_code,),
-        )
-        cursor_rows = self.cog.cursor.fetchall()
-        rows = await asyncio.to_thread(_load_results, self.selected_code, cursor_rows)
-        if self.allowed_ids is None:
-            self.all_rows = rows
-        else:
-            self.all_rows = [r for r in rows if r["alliance"] in self.allowed_ids]
+            "SELECT fid, status FROM user_giftcodes WHERE giftcode = ?", (self.selected_code,))
+        rows = await asyncio.to_thread(_load_results, self.cog.cursor.fetchall())
+        self.all_rows = [r for r in rows if self.allowed_ids is None or r["alliance"] in self.allowed_ids]
         self.alliance_filter = None
-        self.active_buckets = set(BUCKET_ORDER)
+        self.active_buckets = set(BUCKETS)
         self.page = 0
         await self.refresh(interaction)
 
@@ -245,6 +192,3 @@ class RedeemHistoryView(ui_v2.MenuLayout):
     async def _next(self, interaction: discord.Interaction):
         self.page += 1
         await self.refresh(interaction)
-
-    async def _back(self, interaction: discord.Interaction):
-        await self.cog.show_gift_menu(interaction)

@@ -121,7 +121,7 @@ def test_generate_time_list_survives_deleted_account():
     cog.users_cursor = users.cursor()
     cog.alliance_conn = alliance
 
-    time_list, booked = cog.generate_time_list(GUILD, {"00:00": (123, 5, None)})
+    time_list = cog.generate_time_list(GUILD, {"00:00": (123, 5, None)})
 
     joined = "\n".join(time_list)
     assert "123" in joined
@@ -197,7 +197,7 @@ def test_minister_list_shows_signup_only_player_by_name_and_tag():
     signup.upsert_player(svs, 99, nickname="Outsider", alliance_tag="ABC")
     cog = _schedule_cog(svs, users, alliance)
 
-    time_list, _ = cog.generate_time_list(GUILD, {"00:00": (99, 0, None), "00:30": (1, 5, None)})
+    time_list = cog.generate_time_list(GUILD, {"00:00": (99, 0, None), "00:30": (1, 5, None)})
 
     assert time_list[0] == "`00:00` - [ABC] \u202aOutsider\u202c - 99"
     assert time_list[1] == "`00:30` - [TestAlli] \u202aAlice\u202c - 1"
@@ -209,7 +209,7 @@ def test_minister_list_without_tag_or_alliance_shows_no_label():
     signup.upsert_player(svs, 99, nickname="Outsider")
     cog = _schedule_cog(svs, users, alliance)
 
-    time_list, _ = cog.generate_time_list(GUILD, {"00:00": (99, 0, None)})
+    time_list = cog.generate_time_list(GUILD, {"00:00": (99, 0, None)})
 
     assert time_list[0] == "`00:00` - \u202aOutsider\u202c - 99"
 
@@ -283,7 +283,7 @@ def test_minister_list_prefers_the_booking_tag():
     svs, users, alliance = _dbs()
     signup.upsert_player(svs, 99, nickname="Outsider", alliance_tag="OLD")
     cog = _schedule_cog(svs, users, alliance)
-    time_list, _ = cog.generate_time_list(GUILD, {"00:00": (99, 0, "NEW")})
+    time_list = cog.generate_time_list(GUILD, {"00:00": (99, 0, "NEW")})
     assert time_list[0] == "`00:00` - [NEW] \u202aOutsider\u202c - 99"
 
 
@@ -297,7 +297,7 @@ def test_list_and_day_post_agree_tag_before_alliance_name():
     svs, users, alliance = _dbs()
     cog = _schedule_cog(svs, users, alliance)
     signup.upsert_player(svs, 1, alliance_tag="SIR")
-    time_list, _ = cog.generate_time_list(GUILD, {"00:00": (1, 5, None), "00:30": (2, 5, None)})
+    time_list = cog.generate_time_list(GUILD, {"00:00": (1, 5, None), "00:30": (2, 5, None)})
     assert time_list[0].startswith("`00:00` - [SIR]") and time_list[1].startswith("`00:30` - [TestAlli]")
     assert signup.slot_label("TestAlli", "SIR") == "[SIR]"
 

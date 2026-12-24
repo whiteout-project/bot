@@ -6,7 +6,6 @@ from discord.ext import commands
 import sqlite3
 import asyncio
 import logging
-from typing import Optional
 from datetime import datetime, timezone
 import os
 import csv
@@ -18,17 +17,13 @@ from .permission_handler import PermissionManager
 from .pimp_my_bot import theme, count_text
 from .process_queue import MEMBER_ADD, PreemptedException
 from .bot_level_mapping import parse_furnace_level
+from .alliance_menu import show_alliance_screen
+from .db_helpers import alliance_name_of
 from .alliance import resolve_alliance_kid, state_lock_reason, STATE_CHECK_UNAVAILABLE
 from .alliance_api_sync import api_available_async, look_up_new_member, store_new_member
 from .alliance_member_edit import apply_edit_lines, edit_result, enqueue_catchups, parse_edit_line, parse_power
 
 logger = logging.getLogger('alliance')
-
-
-def alliance_name_of(alliance_id) -> str | None:
-    with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as db:
-        row = db.execute("SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,)).fetchone()
-    return row[0] if row else None
 
 
 _ID_HEADERS = {"id", "fid", "player id", "player_id"}
@@ -87,35 +82,37 @@ def state_skip_line(target_name, locked_kid, skipped) -> str:
             f"**{target_name}** only accepts State {locked_kid}: {_join_names(skipped, 500)}")
 
 
-def _extract_profiles_from_csv(text: str) -> dict:
-    """{fid: (name, level, state, power, combat_power)} from an export-shaped CSV; {} without a header row."""
+def _csv_table(text: str) -> tuple[list[str], list[list[str]]]:
+    """(lowercase header, the rows below it)."""
     rows = list(csv.reader(io.StringIO(text.strip())))
-    if len(rows) < 2:
-        return {}
-    header = [h.strip().lower() for h in rows[0]]
+    return ([cell.strip().lower() for cell in rows[0]], rows[1:]) if rows else ([], [])
 
-    def _col(names):
-        return next((i for i, h in enumerate(header) if h in names), None)
 
-    id_col = _col(_ID_HEADERS)
-    if id_col is None:
-        return {}
-    cols = [_col(_NAME_HEADERS), _col(_LEVEL_HEADERS), _col(_STATE_HEADERS),
-            _col(_POWER_HEADERS), _col(_COMBAT_POWER_HEADERS)]
-    if all(c is None for c in cols):
-        return {}
+def _column(header, names) -> int | None:
+    return next((i for i, cell in enumerate(header) if cell in names), None)
 
-    def _cell(row, col):
+
+def _player_rows(text: str, *columns) -> list[tuple]:
+    """(player ID, one cell per wanted column) for every row with an ID, in file order. Each column is given
+    as the set of headers it can have. Nothing without an ID column and at least one of the wanted ones."""
+    header, rows = _csv_table(text)
+    id_col = _column(header, _ID_HEADERS)
+    wanted = [_column(header, names) for names in columns]
+    if id_col is None or all(col is None for col in wanted):
+        return []
+
+    def cell(row, col):
         return row[col].strip() if col is not None and len(row) > col else ""
 
+    return [(cell(row, id_col), *(cell(row, col) for col in wanted))
+            for row in rows if cell(row, id_col).isdigit()]
+
+
+def _extract_profiles_from_csv(text: str) -> dict:
+    """{fid: (name, level, state, power, combat_power)} from an export-shaped CSV; {} without a header row."""
     profiles = {}
-    for row in rows[1:]:
-        if len(row) <= id_col:
-            continue
-        fid = row[id_col].strip()
-        if not fid.isdigit():
-            continue
-        name, level, state, power, combat_power = (_cell(row, c) for c in cols)
+    for fid, name, level, state, power, combat_power in _player_rows(
+            text, _NAME_HEADERS, _LEVEL_HEADERS, _STATE_HEADERS, _POWER_HEADERS, _COMBAT_POWER_HEADERS):
         profile = (name, level, state, _power_cell(power), _power_cell(combat_power))
         if any(profile):
             profiles[fid] = profile
@@ -127,45 +124,15 @@ def _extract_ids_from_csv(text: str) -> list[str]:
     only that column is read (so the export's other columns don't leak in as
     bogus ids); otherwise every numeric cell is taken (plain ID lists). Order
     preserved, deduplicated."""
-    rows = list(csv.reader(io.StringIO(text.strip())))
-    if not rows:
-        return []
-    header = [h.strip().lower() for h in rows[0]]
-    id_col = next((i for i, h in enumerate(header) if h in _ID_HEADERS), None)
-    if id_col is not None:
-        cells = (r[id_col] for r in rows[1:] if len(r) > id_col)
-    else:
-        cells = (cell for r in rows for cell in r)
-    seen: set[str] = set()
-    out: list[str] = []
-    for cell in cells:
-        v = cell.strip()
-        if v.isdigit() and v not in seen:
-            seen.add(v)
-            out.append(v)
-    return out
-
-
-def _csv_rows(text: str):
-    return list(csv.reader(io.StringIO((text or "").strip())))
-
-
-def _header_index(header, names):
-    return next((i for i, cell in enumerate(header) if cell in names), None)
-
-
-def _csv_cell(row, index) -> str:
-    if index is None or len(row) <= index:
-        return ""
-    return row[index].strip()
+    header, rows = _csv_table(text)
+    id_col = _column(header, _ID_HEADERS)
+    cells = (cell for row in [header, *rows] for cell in (row if id_col is None else row[id_col:id_col + 1]))
+    return list(dict.fromkeys(fid for fid in map(str.strip, cells) if fid.isdigit()))
 
 
 def _discord_user_id(cell: str):
     """A Discord user ID, or None when the cell is not one."""
-    text = (cell or "").strip()
-    if text.isascii() and text.isdigit() and len(text) in _DISCORD_ID_LENGTHS:
-        return int(text)
-    return None
+    return int(cell) if cell.isascii() and cell.isdigit() and len(cell) in _DISCORD_ID_LENGTHS else None
 
 
 def _discord_cells(text: str) -> list[tuple[str, str]]:
@@ -175,21 +142,7 @@ def _discord_cells(text: str) -> list[tuple[str, str]]:
     included so the caller can leave the current link. A file without this
     column returns nothing.
     """
-    rows = _csv_rows(text)
-    if len(rows) < 2:
-        return []
-    header = [cell.strip().lower() for cell in rows[0]]
-    id_col = _header_index(header, _ID_HEADERS)
-    discord_col = _header_index(header, _DISCORD_HEADERS)
-    if id_col is None or discord_col is None:
-        return []
-    found = []
-    for row in rows[1:]:
-        fid = _csv_cell(row, id_col)
-        if not fid.isdigit():
-            continue
-        found.append((fid, _csv_cell(row, discord_col)))
-    return found
+    return _player_rows(text, _DISCORD_HEADERS)
 
 
 def _rounded_by_spreadsheet(cell: str, stored) -> bool:
@@ -243,11 +196,10 @@ def _apply_member_csv(text, alliance_id, server_id, known):
     pending, blocked = {}, set()
 
     for fid in _extract_ids_from_csv(text):
-        has_discord = fid in discord_by_fid
-        cell = (discord_by_fid.get(fid) or "").strip() if has_discord else ""
-        if fid in known and cell and _rounded_by_spreadsheet(cell, stored.get(fid)):
+        cell = discord_by_fid.get(fid, "")
+        if fid in known and _rounded_by_spreadsheet(cell, stored.get(fid)):
             cell = ""
-        discord_id = _discord_user_id(cell) if cell else None
+        discord_id = _discord_user_id(cell)
         profile = profiles.get(fid)
         line = f"{fid}, {', '.join(profile)}" if profile else ""
 
@@ -257,7 +209,7 @@ def _apply_member_csv(text, alliance_id, server_id, known):
             if isinstance(parsed, str):
                 errors.append(parsed)
                 continue
-        if has_discord and cell and discord_id is None:
+        if cell and discord_id is None:
             errors.append(_discord_id_error(fid, cell))
             blocked.add(fid)
             continue
@@ -266,25 +218,23 @@ def _apply_member_csv(text, alliance_id, server_id, known):
                 pending[fid] = discord_id
             continue
 
-        edit_changed = False
+        changed = False
         if line:
             row_updated, _, row_errors, row_states = apply_edit_lines(line, alliance_id)
             if row_errors:
                 errors.extend(row_errors)
                 continue
-            edit_changed = bool(row_updated)
+            changed = bool(row_updated)
             state_fids.extend(row_states)
-
-        discord_changed = False
         if discord_id is not None:
             result = _link_member_discord(fid, discord_id, server_id)
             if result in (discord_link.LINKED, discord_link.MOVED):
-                discord_changed = True
+                changed = True
             elif result == discord_link.MISSING:
                 pending[fid] = discord_id
 
-        if line or has_discord:
-            if edit_changed or discord_changed:
+        if line or fid in discord_by_fid:
+            if changed:
                 updated += 1
             else:
                 skipped += 1
@@ -295,7 +245,7 @@ def _apply_member_csv(text, alliance_id, server_id, known):
 def _ids_from_table(ids: str) -> list[str]:
     """IDs from pasted CSV/TSV: the id/fid column, or the first column when there's no header."""
     lines = [line.strip() for line in ids.split('\n') if line.strip()]
-    if not lines or not any(delimiter in lines[0] for delimiter in [',', '\t']):
+    if not lines or not any(delimiter in lines[0] for delimiter in ',\t'):
         return []
     delimiter = '\t' if '\t' in lines[0] else ','
     try:
@@ -304,8 +254,7 @@ def _ids_from_table(ids: str) -> list[str]:
         return []
     if len(rows) <= 1:
         return []
-    headers = [h.strip().lower() for h in rows[0]]
-    id_col = next((i for i, h in enumerate(headers) if h in ['id', 'fid']), None)
+    id_col = _column([cell.strip().lower() for cell in rows[0]], ('id', 'fid'))
     if id_col is None:
         if not (rows[0] and rows[0][0].strip().isdigit()):
             return []
@@ -468,37 +417,22 @@ async def import_member_file(cog, interaction: discord.Interaction, alliance_id,
 class AllianceMemberOperations(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.conn_alliance = sqlite3.connect('db/alliance.sqlite', timeout=30.0, check_same_thread=False)
-        self.c_alliance = self.conn_alliance.cursor()
-
         self.conn_users = sqlite3.connect('db/users.sqlite', timeout=30.0, check_same_thread=False)
         self.c_users = self.conn_users.cursor()
-        
 
-
-        # Log directory for audit logs (member additions)
         self.log_directory = 'log'
-        if not os.path.exists(self.log_directory):
-            os.makedirs(self.log_directory)
+        os.makedirs(self.log_directory, exist_ok=True)
         self.log_file = os.path.join(self.log_directory, 'alliance_memberlog.txt')
-
-    async def _show(self, interaction: discord.Interaction, alliance_id: int, build):
-        """Opens the screen that `build(alliance name)` makes."""
-        name = alliance_name_of(alliance_id)
-        if name is None:
-            await ui_v2.tell(interaction, f"{theme.deniedIcon} Alliance not found.")
-            return
-        await build(name).display(interaction)
 
     async def show_power_rankings_for(self, interaction: discord.Interaction, alliance_id: int):
         from .alliance_members import PowerRankingsView
-        await self._show(interaction, alliance_id,
-                         lambda name: PowerRankingsView(self, interaction.user.id, alliance_id, name))
+        await show_alliance_screen(interaction, alliance_id,
+                                   lambda name: PowerRankingsView(self, interaction.user.id, alliance_id, name))
 
     async def show_manage_members_for(self, interaction: discord.Interaction, alliance_id: int):
         from .alliance_members import ManageMembersView
         player_sync = await api_available_async()
-        await self._show(interaction, alliance_id, lambda name: ManageMembersView(
+        await show_alliance_screen(interaction, alliance_id, lambda name: ManageMembersView(
             self, interaction.user.id, interaction.guild_id, alliance_id, name, player_sync=player_sync))
 
     async def _back_to_alliances(self, interaction: discord.Interaction):
@@ -515,19 +449,11 @@ class AllianceMemberOperations(commands.Cog):
     def _get_queue_size(self) -> int:
         """Get the current ProcessQueue size, or 0 if unavailable."""
         process_queue = self.bot.get_cog('ProcessQueue')
-        if not process_queue:
-            return 0
-        return process_queue.get_queue_info().get('queue_size', 0)
+        return process_queue.get_queue_info().get('queue_size', 0) if process_queue else 0
 
     async def handle_member_add_process(self, process):
         details = process.get('details', {})
-        alliance_id = details.get('alliance_id')
-        alliance_name = details.get('alliance_name')
-        ids = details.get('ids')
-        invoker_id = details.get('invoker_id')
-        invoker_name = details.get('invoker_name', 'unknown')
-
-        if not alliance_id or not ids:
+        if not details.get('alliance_id') or not details.get('ids'):
             logger.error(f"member_add process {process['id']} missing alliance_id or ids")
             return
 
@@ -537,21 +463,15 @@ class AllianceMemberOperations(commands.Cog):
         if message is None:
             logger.info(f"member_add process {process['id']}: running headless (no live message)")
 
-        await self._process_add_user(
-            message, alliance_id, alliance_name, ids, invoker_id, invoker_name,
-            process_id=process['id'], resumed_state=details.get('resumed_state'),
-            profiles=details.get('profiles'),
-            discord_ids=details.get('discord_ids'),
-            discord_server_id=details.get('discord_server_id'),
-        )
+        await self._process_add_user(message, process['id'], details)
 
     async def add_user(self, interaction: discord.Interaction, alliance_id: str, ids: str,
-                       profiles: Optional[dict] = None, discord_ids: Optional[dict] = None,
+                       profiles: dict | None = None, discord_ids: dict | None = None,
                        discord_server_id=None):
         """Queues the entered IDs and shows the progress in a private message."""
         alliance_name = alliance_name_of(alliance_id)
         process_queue = self.bot.get_cog('ProcessQueue')
-        if alliance_name is None or process_queue is None or not await self.is_admin(interaction.user.id):
+        if alliance_name is None or process_queue is None or not PermissionManager.is_admin(interaction.user.id)[0]:
             await ui_v2.tell(interaction, f"{theme.deniedIcon} " + (
                 "Alliance not found." if alliance_name is None else "The process queue isn't loaded."
                 if process_queue is None else "You don't have permission to add members."))
@@ -616,164 +536,131 @@ class AllianceMemberOperations(commands.Cog):
             return member, state_lock_reason(locked_kid, member.kid)
         return member, None
 
-    async def _process_add_user(self, message: Optional[discord.Message], alliance_id: str, alliance_name: str,
-                                ids: str, invoker_id: Optional[int], invoker_name: str,
-                                process_id: Optional[int] = None,
-                                resumed_state: Optional[dict] = None,
-                                profiles: Optional[dict] = None,
-                                discord_ids: Optional[dict] = None,
-                                discord_server_id=None):
+    def _ids_to_add(self, ids_list, added_before, report: MemberAddReport) -> list[str]:
+        """The IDs still to be added. Players who already have an alliance go on the report instead."""
+        with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as db:
+            alliances = {str(alliance_id) for (alliance_id,) in db.execute("SELECT alliance_id FROM alliance_list")}
+        to_add = []
+        for fid in ids_list:
+            existing = self.c_users.execute("SELECT nickname, alliance FROM users WHERE fid=?", (fid,)).fetchone()
+            if existing:
+                nickname, home = existing
+                if not home or str(home) in alliances:
+                    (report.added if fid in added_before else report.existing).append((fid, nickname))
+                    continue
+                # Orphan (alliance deleted): drop stale row so the ID can be re-added.
+                self.c_users.execute("DELETE FROM users WHERE fid=?", (fid,))
+                self.conn_users.commit()
+            if fid not in report.failed:
+                to_add.append(fid)
+        return to_add
+
+    def _log_add(self, text: str):
+        with open(os.path.join(self.log_directory, 'add_memberlog.txt'), 'a', encoding='utf-8') as log_file:
+            log_file.write(f"{text}\n")
+
+    async def _add_member(self, fid, alliance_id, kid_ok, locked_kid, profile, report: MemberAddReport):
+        """Looks one player up and adds them, and notes on the report how it went."""
+        try:
+            member, state_error = await self._resolve_new_member(fid, alliance_id, kid_ok, locked_kid, profile)
+            if state_error:
+                self._log_add(f"REJECTED: ID {fid} - {state_error}")
+                report.failed.append(fid)
+                return
+            # State comes from the add-path check above so locks still apply;
+            # CSV state only updates existing members.
+            *_, csv_power, csv_combat_power = profile or _NO_PROFILE
+            self._insert_member(fid, member.nickname, member.furnace_lv, member.kid, alliance_id,
+                                member.power or parse_power(csv_power), parse_power(csv_combat_power))
+            report.added.append((fid, member.nickname))
+            await store_new_member(member, fid)
+            with open(self.log_file, 'a', encoding='utf-8') as f:
+                f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] Successfully added member - "
+                        f"ID: {fid}, State: {member.kid}\n")
+        except sqlite3.IntegrityError as e:
+            self._log_add(f"ERROR: Member already exists (race condition?) - ID {fid}: {e}")
+            report.existing.append((fid, member.nickname))
+        except Exception as e:
+            self._log_add(f"ERROR: Request failed for ID {fid}: {e}")
+            if not (report.added and report.added[-1][0] == fid):
+                report.failed.append(fid)
+
+    async def _process_add_user(self, message: discord.Message | None, process_id: int, details: dict):
+        alliance_id, alliance_name = details['alliance_id'], details.get('alliance_name')
+        invoker_id, invoker_name = details.get('invoker_id'), details.get('invoker_name', 'unknown')
+        profiles = details.get('profiles') or {}
         progress = _MemberAddProgress(message)
-        ids_list = parse_member_ids(ids)
+        ids_list = parse_member_ids(details['ids'])
         report = MemberAddReport(alliance_name, len(ids_list))
 
         # On resume after preempt, members added by the earlier run count as added, not as already there.
-        prior_added_fids = set(resumed_state.get('added_fids', [])) if resumed_state else set()
-        report.failed = list(resumed_state.get('error_fids', [])) if resumed_state else []
-
-        fids_to_process = []
-        for fid in ids_list:
-            self.c_users.execute("SELECT nickname, alliance FROM users WHERE fid=?", (fid,))
-            existing = self.c_users.fetchone()
-            if existing:
-                nickname, home = existing
-                self.c_alliance.execute("SELECT 1 FROM alliance_list WHERE alliance_id=?", (home,))
-                if home and self.c_alliance.fetchone() is None:
-                    # Orphan (alliance deleted): drop stale row so the ID can be re-added.
-                    self.c_users.execute("DELETE FROM users WHERE fid=?", (fid,))
-                    self.conn_users.commit()
-                else:
-                    (report.added if fid in prior_added_fids else report.existing).append((fid, nickname))
-                    continue
-            if fid not in report.failed:
-                fids_to_process.append(fid)
+        resumed = details.get('resumed_state') or {}
+        report.failed = list(resumed.get('error_fids', []))
+        to_add = self._ids_to_add(ids_list, set(resumed.get('added_fids', [])), report)
 
         async def show_progress():
             waiting = self._get_queue_size()
             await progress.edit(report.progress(
                 *([f"-# {count_text(waiting, 'other task')} waiting"] if waiting else [])))
 
-        log_file_path = os.path.join(self.log_directory, 'add_memberlog.txt')
-
-        def log(text: str):
-            with open(log_file_path, 'a', encoding='utf-8') as log_file:
-                log_file.write(f"{text}\n")
-
         try:
             shown_ids = ', '.join(ids_list[:20]) + (f"... ({len(ids_list)} total)" if len(ids_list) > 20 else "")
-            log(f"\n{'='*50}\n"
-                f"Date: {datetime.now():%Y-%m-%d %H:%M:%S}\n"
-                f"Administrator: {invoker_name} (ID: {invoker_id})\n"
-                f"Alliance: {alliance_name} (ID: {alliance_id})\n"
-                f"IDs to Process: {shown_ids}\n"
-                f"Operations in Queue: {self._get_queue_size()}\n{'-'*50}")
+            self._log_add(f"\n{'='*50}\n"
+                          f"Date: {datetime.now():%Y-%m-%d %H:%M:%S}\n"
+                          f"Administrator: {invoker_name} (ID: {invoker_id})\n"
+                          f"Alliance: {alliance_name} (ID: {alliance_id})\n"
+                          f"IDs to Process: {shown_ids}\n"
+                          f"Operations in Queue: {self._get_queue_size()}\n{'-'*50}")
             await show_progress()
 
-            # Cooperative preemption: yield to higher-priority work between members
-            process_queue_cog = self.bot.get_cog('ProcessQueue')
-
+            process_queue = self.bot.get_cog('ProcessQueue')
             # Resolve the alliance's state lock once for the whole batch.
             kid_ok, locked_kid = resolve_alliance_kid(alliance_id)
 
-            for fid in fids_to_process:
-                if process_queue_cog and process_queue_cog.stop_requested():
+            for fid in to_add:
+                if process_queue and process_queue.stop_requested():
                     logger.info(f"AllianceMemberOps: member add for {alliance_name} stopped by an admin")
                     break
-                if process_queue_cog and process_queue_cog.should_preempt():
+                # Cooperative preemption: yield to higher-priority work between members
+                if process_queue and process_queue.should_preempt():
                     logger.info(f"AllianceMemberOps: Preempting member add for {alliance_name} - higher priority work waiting")
-                    self._checkpoint_member_add_state(
-                        process_queue_cog, process_id, alliance_id, alliance_name,
-                        ids, invoker_id, invoker_name, report.added, report.failed,
-                        profiles=profiles, discord_ids=discord_ids,
-                        discord_server_id=discord_server_id,
-                    )
+                    self._checkpoint(process_queue, process_id, details, report)
                     raise PreemptedException()
-
-                try:
-                    profile = (profiles or {}).get(str(fid))
-                    member, state_error = await self._resolve_new_member(
-                        fid, alliance_id, kid_ok, locked_kid, profile)
-                    if state_error:
-                        log(f"REJECTED: ID {fid} - {state_error}")
-                        report.failed.append(fid)
-                    else:
-                        # State comes from the add-path check above so locks still apply;
-                        # CSV state only updates existing members.
-                        *_, csv_power, csv_combat_power = profile or _NO_PROFILE
-                        self._insert_member(fid, member.nickname, member.furnace_lv, member.kid, alliance_id,
-                                            member.power or parse_power(csv_power), parse_power(csv_combat_power))
-                        report.added.append((fid, member.nickname))
-                        await store_new_member(member, fid)
-                        with open(self.log_file, 'a', encoding='utf-8') as f:
-                            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] Successfully added member - "
-                                    f"ID: {fid}, State: {member.kid}\n")
-                except sqlite3.IntegrityError as e:
-                    log(f"ERROR: Member already exists (race condition?) - ID {fid}: {e}")
-                    report.existing.append((fid, member.nickname))
-                except Exception as e:
-                    log(f"ERROR: Request failed for ID {fid}: {e}")
-                    if not (report.added and report.added[-1][0] == fid):
-                        report.failed.append(fid)
+                await self._add_member(fid, alliance_id, kid_ok, locked_kid, profiles.get(str(fid)), report)
                 await show_progress()
 
-            self._apply_pending_discord_links(discord_ids, discord_server_id)
+            for fid, discord_id in (details.get('discord_ids') or {}).items():
+                _link_member_discord(fid, discord_id, details.get('discord_server_id'))
 
             # After the loop: a GIFT_REDEEM catch-up would preempt this MEMBER_ADD.
-            if report.added:
-                caught = enqueue_catchups(self.bot, [fid for fid, _ in report.added])
-                if caught:
-                    logger.info(f"member_add: queued code catch-up for {caught} new member(s) "
-                                f"in alliance {alliance_id}")
+            caught = enqueue_catchups(self.bot, [fid for fid, _ in report.added])
+            if caught:
+                logger.info(f"member_add: queued code catch-up for {caught} new member(s) in alliance {alliance_id}")
 
             await _post_alliance_log(self.bot, alliance_id, report.log(invoker_name, invoker_id))
-            log(f"\nFinal Results:\nSuccessfully Added: {len(report.added)}\nFailed: {len(report.failed)}\n"
-                f"Already Exists: {len(report.existing)}\n{'='*50}")
+            self._log_add(f"\nFinal Results:\nSuccessfully Added: {len(report.added)}\nFailed: {len(report.failed)}\n"
+                          f"Already Exists: {len(report.existing)}\n{'='*50}")
 
         except PreemptedException:
             raise
         except Exception as e:
             logger.error(f"member_add: adding members to {alliance_name} failed: {e}")
-            log(f"CRITICAL ERROR: {e}\n{'='*50}")
+            self._log_add(f"CRITICAL ERROR: {e}\n{'='*50}")
 
         await progress.edit(report.result())
         await self._notify_invoker_if_headless(progress.message, invoker_id, report)
 
-    def _apply_pending_discord_links(self, discord_ids, server_id):
-        """Link players added from a Discord User ID column. Other players stay."""
-        if not discord_ids:
-            return
-        for fid, discord_id in discord_ids.items():
-            _link_member_discord(fid, discord_id, server_id)
-
-    def _checkpoint_member_add_state(self, process_queue_cog, process_id: Optional[int],
-                                     alliance_id: str, alliance_name: str, ids: str,
-                                     invoker_id: Optional[int], invoker_name: str,
-                                     added_users: list, error_users: list,
-                                     profiles: Optional[dict] = None,
-                                     discord_ids: Optional[dict] = None,
-                                     discord_server_id=None):
-        if process_queue_cog is None or process_id is None:
-            return
+    def _checkpoint(self, process_queue, process_id: int, details: dict, report: MemberAddReport):
         try:
-            process_queue_cog.update_details(process_id, {
-                'alliance_id': str(alliance_id),
-                'alliance_name': alliance_name,
-                'ids': ids,
-                'invoker_id': invoker_id,
-                'invoker_name': invoker_name,
-                'profiles': profiles or {},
-                'discord_ids': discord_ids or {},
-                'discord_server_id': discord_server_id,
-                'resumed_state': {
-                    'added_fids': [fid for (fid, _) in added_users],
-                    'error_fids': list(error_users),
-                },
-            })
+            process_queue.update_details(process_id, {**details, 'resumed_state': {
+                'added_fids': [fid for fid, _ in report.added],
+                'error_fids': list(report.failed),
+            }})
         except Exception as e:
             logger.warning(f"member_add: failed to checkpoint state for process {process_id} ({e})")
 
-    async def _notify_invoker_if_headless(self, message: Optional[discord.Message],
-                                          invoker_id: Optional[int], report: MemberAddReport):
+    async def _notify_invoker_if_headless(self, message: discord.Message | None,
+                                          invoker_id: int | None, report: MemberAddReport):
         """Sends the result as a direct message when the progress message can't be reached anymore."""
         if message is not None or not invoker_id:
             return
@@ -783,10 +670,6 @@ class AllianceMemberOperations(commands.Cog):
                 "-# Sent here because the progress message could no longer be updated"))
         except Exception as e:
             logger.warning(f"member_add: could not DM invoker {invoker_id} with headless result ({e})")
-
-    async def is_admin(self, user_id):
-        is_admin, _ = PermissionManager.is_admin(user_id)
-        return is_admin
 
     def register_queue_handlers(self, process_queue_cog):
         process_queue_cog.register_handler('member_add', self.handle_member_add_process)
@@ -810,7 +693,6 @@ class AllianceMemberOperations(commands.Cog):
 
     async def cog_unload(self):
         self.conn_users.close()
-        self.conn_alliance.close()
 
 
 async def setup(bot):

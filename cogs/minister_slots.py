@@ -6,8 +6,8 @@ from typing import NamedTuple
 from .minister_points import POINTS_LABEL
 from .minister_schedule import LEADER_SOURCE
 from .minister_signup import (
-    advanced_scoring, book_slot, booked_time, free_slot, get_fields, known_players, member_alliance, parse_player_id,
-    player_tag, set_draft_time, upsert_player, usual_slot,
+    advanced_scoring, book_slot, booked_time, delete_booking, free_slot, get_application, get_fields, known_players,
+    member_alliance, parse_player_id, player_tag, set_draft_time, upsert_player, usual_slot,
 )
 from .minister_suggest import rank_key, suggest
 
@@ -98,19 +98,16 @@ def apply_publish(conn: sqlite3.Connection, guild_id: int, appointment_type: str
     rows = application_rows(conn, guild_id, appointment_type)
     plan = _plan(rows, _appointments(conn, guild_id, appointment_type))
     kept = {fid for fid, _ in plan.kept}
-    applicants = [row["fid"] for row in rows]
     with conn:
-        conn.executemany(
-            "DELETE FROM appointments WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
-            [(guild_id, fid, appointment_type) for fid in applicants if fid not in kept],
-        )
+        for row in rows:
+            if row["fid"] not in kept:
+                delete_booking(conn, guild_id, row["fid"], appointment_type)
         for fid, time in plan.placements:
-            alliance = member_alliance(users_conn, fid)
             conn.execute(
                 """INSERT INTO appointments
                    (guild_id, fid, appointment_type, time, alliance, alliance_tag, source)
                    VALUES (?, ?, ?, ?, ?, ?, 'apply')""",
-                (guild_id, fid, appointment_type, time, alliance, player_tag(conn, fid)),
+                (guild_id, fid, appointment_type, time, member_alliance(users_conn, fid), player_tag(conn, fid)),
             )
         conn.executemany(
             """UPDATE minister_applications SET flagged_time = ?
@@ -134,21 +131,10 @@ def suggest_draft(conn: sqlite3.Connection, guild_id: int, appointment_type: str
     taken = {time: fid for fid, time in _appointments(conn, guild_id, appointment_type).items() if fid not in fids}
     placements, didnt_fit = suggest(slots, applicants, taken)
     with conn:
-        conn.executemany(
-            """UPDATE minister_applications SET draft_time = ?
-               WHERE guild_id = ? AND fid = ? AND appointment_type = ?""",
-            [(placements.get(ap["fid"]), guild_id, ap["fid"], appointment_type)
-             for ap in applicants if not ap["locked_time"]],
-        )
+        for applicant in applicants:
+            if not applicant["locked_time"]:
+                set_draft_time(conn, guild_id, applicant["fid"], appointment_type, placements.get(applicant["fid"]))
     return placements, didnt_fit
-
-
-def is_applicant(conn: sqlite3.Connection, guild_id: int, fid: int, appointment_type: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM minister_applications WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
-        (guild_id, fid, appointment_type),
-    ).fetchone()
-    return row is not None
 
 
 def board(conn: sqlite3.Connection, guild_id: int, appointment_type: str, mode: str) -> dict[str, SlotEntry]:
@@ -176,14 +162,13 @@ def _place(conn: sqlite3.Connection, guild_id: int, appointment_type: str, entry
            swapping_with: int | None = None) -> list[Change]:
     if _time_owners(conn, guild_id, appointment_type, time) - {entry.fid, swapping_with}:
         raise SlotTaken(time)
+    set_draft_time(conn, guild_id, entry.fid, appointment_type, time)
     if entry.draft:
-        set_draft_time(conn, guild_id, entry.fid, appointment_type, time)
         return []
     conn.execute(
         "UPDATE appointments SET time = ? WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
         (time, guild_id, entry.fid, appointment_type),
     )
-    set_draft_time(conn, guild_id, entry.fid, appointment_type, time)
     return [Change(entry.fid, entry.time, time)]
 
 
@@ -212,16 +197,13 @@ def toggle_lock(conn: sqlite3.Connection, guild_id: int, appointment_type: str, 
                WHERE guild_id = ? AND fid = ? AND appointment_type = ?""",
             (guild_id, fid, appointment_type),
         )
-    row = conn.execute(
-        "SELECT locked FROM minister_applications WHERE guild_id = ? AND fid = ? AND appointment_type = ?",
-        (guild_id, fid, appointment_type),
-    ).fetchone()
-    return bool(row and row[0])
+    application = get_application(conn, guild_id, fid, appointment_type)
+    return bool(application and application["locked"])
 
 
 def leader_book(conn: sqlite3.Connection, guild_id: int, users_conn: sqlite3.Connection, appointment_type: str,
                 fid: int, time: str, mode: str, tag: str | None) -> list[Change] | None:
-    applicant = mode == "apply" and is_applicant(conn, guild_id, fid, appointment_type)
+    applicant = mode == "apply" and get_application(conn, guild_id, fid, appointment_type) is not None
     old = booked_time(conn, guild_id, fid, appointment_type)
     if applicant and old is None:
         if _time_owners(conn, guild_id, appointment_type, time) - {fid}:
@@ -294,14 +276,11 @@ def apply_fill(conn: sqlite3.Connection, guild_id: int, users_conn: sqlite3.Conn
                WHERE guild_id = ? AND appointment_type = ?""",
             (guild_id, appointment_type),
         )
-        conn.executemany(
-            """UPDATE minister_applications SET draft_time = ?
-               WHERE guild_id = ? AND fid = ? AND appointment_type = ?""",
-            [(time, guild_id, fid, appointment_type) for fid, time in placements],
-        )
+        for fid, time in placements:
+            set_draft_time(conn, guild_id, fid, appointment_type, time)
     removed = [Change(fid, time, None) for fid, (time, _) in old.items() if fid not in new]
-    return removed + [Change(fid, old.get(fid, (None,))[0], time) for fid, time in placements
-                      if old.get(fid, (None,))[0] != time]
+    moved = [Change(fid, old.get(fid, (None,))[0], time) for fid, time in placements]
+    return removed + [change for change in moved if change.old_time != change.new_time]
 
 
 def move_link(conn: sqlite3.Connection, fid: int, discord_id: int) -> None:

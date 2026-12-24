@@ -203,3 +203,9 @@ async def send(target, layout: MenuLayout, **extra) -> discord.Message:
 async def change(message: discord.Message, layout: MenuLayout):
     """Replaces a sent message. Also works when an older version of the bot sent it as an embed."""
     await message.edit(content=None, embed=None, view=layout)
+
+
+def progress_bar(current: int, total: int) -> str:
+    width = max(min(total, 12), 6)
+    filled = max(0, min(width, round(current / total * width))) if total else 0
+    return "▰" * filled + "▱" * (width - filled)

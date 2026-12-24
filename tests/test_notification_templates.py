@@ -214,7 +214,7 @@ def test_resetting_a_phase_restores_that_phase_default(make_templates_cog):
 
 def test_browser_lists_sub_events_under_their_parent(make_templates_cog):
     cog = make_templates_cog()
-    names = [t["template_name"] for t in cog.get_templates_by_event_type()]
+    names = [t["template_name"] for t in cog.get_all_templates()]
     phase_positions = [names.index(_row(cog, PHASE_EVENT, p)["template_name"]) for p in PHASES]
 
     assert names.index(PHASE_EVENT) < min(phase_positions)

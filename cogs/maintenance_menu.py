@@ -9,9 +9,11 @@ import discord
 
 from . import ui_v2
 from .permission_handler import PermissionManager
-from .pimp_my_bot import count_text, menu_timeout, theme
+from .pimp_my_bot import count_text, menu_timeout, require_global_admin, theme
 
 logger = logging.getLogger('bot')
+
+NOT_ALLOWED = "Only Global Admins can change this."
 
 
 class MaintenanceView(ui_v2.MenuLayout):
@@ -48,7 +50,7 @@ class MaintenanceView(ui_v2.MenuLayout):
         ]
         self.show(ui_v2.header(theme.robotIcon, "Maintenance"), *([ui_v2.text(notice)] if notice else []),
                   ui_v2.separator(), *rows, ui_v2.separator(),
-                  ui_v2.row(ui_v2.button("Main Menu", self._main_menu, emoji=theme.homeIcon)))
+                  ui_v2.row(ui_v2.button("Main Menu", cog.show_main_menu, emoji=theme.homeIcon)))
 
     @staticmethod
     def _ocr_is_on() -> bool:
@@ -62,13 +64,8 @@ class MaintenanceView(ui_v2.MenuLayout):
         return open_screen
 
     async def _edit_ocr(self, interaction: discord.Interaction):
-        if not PermissionManager.is_admin(interaction.user.id)[1]:
-            await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can change this.")
-            return
-        await interaction.response.send_modal(ExternalOcrModal(self.cog))
-
-    async def _main_menu(self, interaction: discord.Interaction):
-        await self.cog.show_main_menu(interaction)
+        if await require_global_admin(interaction, NOT_ALLOWED):
+            await interaction.response.send_modal(ExternalOcrModal(self.cog))
 
 
 class ExternalOcrModal(discord.ui.Modal, title="External OCR Service"):
@@ -89,8 +86,7 @@ class ExternalOcrModal(discord.ui.Modal, title="External OCR Service"):
         self.add_item(self.url_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not PermissionManager.is_admin(interaction.user.id)[1]:
-            await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can change this.")
+        if not await require_global_admin(interaction, NOT_ALLOWED):
             return
         from .bear_track import invalidate_remote_ocr_cache
         url = self.url_input.value.strip().rstrip("/")

@@ -138,7 +138,7 @@ class Plan:
                 done[event][await self._save_one(one, user_id)] += 1
         schedule = self.system.bot.get_cog("NotificationSchedule")
         if schedule:
-            await schedule.on_notification_created(self.guild_id, self.channel_id)
+            await schedule.on_notifications_changed("created", self.guild_id, [self.channel_id])
         self.load(self.channel_id)
         return {event: counts for event, counts in done.items() if counts}
 
@@ -152,14 +152,13 @@ class Plan:
             timezone=self.timezone if event in LOCAL_TIME_EVENTS else "UTC", description=ready.description,
             notification_type=self.send_type, mention_type=self.mention, repeat_minutes=repeat,
             selected_weekdays=sorted(self.weekdays) if repeat == -1 else None, event_type=event,
-            instance_identifier=one.instance, skip_board_update=True)
+            instance_identifier=one.instance, embed_data=embed)
         if one.id is None:
-            self.system.current_embed_data = embed
             await self.system.save_notification(
                 guild_id=self.guild_id, channel_id=self.channel_id, created_by=user_id, repeat_enabled=repeat != 0,
-                wizard_batch_id=self.batch, **fields)
+                wizard_batch_id=self.batch, skip_board_update=True, **fields)
             return "added"
-        updated = await self.system.update_notification(notification_id=one.id, embed_data=embed, **fields)
+        updated = await self.system.update_notification(notification_id=one.id, **fields)
         if updated and not one.enabled:
             await self.system.toggle_notification(one.id, enabled=True, skip_board_update=True)
             return "turned on again"

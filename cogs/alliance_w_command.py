@@ -7,6 +7,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from .pimp_my_bot import theme
+from .db_helpers import alliance_name_of
 from .alliance_member_edit import new_member_name
 from .bot_level_mapping import format_furnace_level
 from . import alliance_api_sync, ui_v2
@@ -27,22 +28,9 @@ def _relative_age(iso_ts: str | None) -> str:
         return ""
 
 
-def _format_big_int(n) -> str:
-    try:
-        return f"{int(n):,}"
-    except (TypeError, ValueError):
-        return str(n)
-
 class WCommand(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.conn = sqlite3.connect('db/changes.sqlite', timeout=30.0, check_same_thread=False)
-        self.c = self.conn.cursor()
-        
-
-    async def cog_unload(self):
-        if hasattr(self, 'conn'):
-            self.conn.close()
 
     @discord.app_commands.command(name='w', description='Fetches user info using ID.')
     @discord.app_commands.rename(fid='id')
@@ -53,22 +41,14 @@ class WCommand(commands.Cog):
     async def autocomplete_fid(self, interaction: discord.Interaction, current: str):
         try:
             def _read():
-                with sqlite3.connect('db/users.sqlite', timeout=30.0) as users_db:
+                with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as users_db:
                     return users_db.execute("SELECT fid, nickname FROM users").fetchall()
             users = await asyncio.to_thread(_read)
 
-            choices = [
-                discord.app_commands.Choice(name=f"{nickname} ({fid})", value=str(fid)) 
-                for fid, nickname in users
-            ]
+            names = [(f"{nickname} ({fid})", str(fid)) for fid, nickname in users]
+            return [discord.app_commands.Choice(name=name, value=fid)
+                    for name, fid in names if current.lower() in name.lower()][:25]
 
-            if current:
-                filtered_choices = [choice for choice in choices if current.lower() in choice.name.lower()][:25]
-            else:
-                filtered_choices = choices[:25]
-
-            return filtered_choices
-        
         except Exception as e:
             logger.error(f"Autocomplete could not be loaded: {e}")
             print(f"Autocomplete could not be loaded: {e}")
@@ -94,14 +74,7 @@ class WCommand(commands.Cog):
             ).fetchone()
         if not row:
             return None
-        alliance_name = None
-        if row[2]:
-            with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as alliance_db:
-                found = alliance_db.execute(
-                    "SELECT name FROM alliance_list WHERE alliance_id=?", (row[2],)
-                ).fetchone()
-            alliance_name = found[0] if found else None
-        return row, alliance_name
+        return row, alliance_name_of(row[2])
 
     async def _live_profile(self, fid: str, user_id: int) -> ui_v2.MenuLayout:
         is_admin, _ = await asyncio.to_thread(PermissionManager.is_admin, user_id)
@@ -131,7 +104,7 @@ def render_fields(entries) -> str:
 def power_text(power, age="") -> str | None:
     if power is None:
         return None
-    return f"`{_format_big_int(power)}`" + (f" · updated {age}" if age else "")
+    return f"`{power:,}`" + (f" · updated {age}" if age else "")
 
 
 def troops_text(troops: dict) -> str | None:
@@ -171,18 +144,15 @@ def live_profile(fid, found: dict) -> ui_v2.MenuLayout:
 def stored_profile(fid, row, alliance_name) -> ui_v2.MenuLayout:
     (nickname, kid, _alliance, power_val, power_ts, combat_power_val, combat_power_ts,
      discord_id_val, discord_id_ts, furnace_lv, avatar_url, synced_at, *troop_values) = row
-    power_age = _relative_age(power_ts)
-    combat_age = _relative_age(combat_power_ts)
     linked_age = _relative_age(discord_id_ts)
-    synced = _relative_age(synced_at)
     entries = [(f"{theme.allianceIcon} Alliance", f"`{alliance_name}`" if alliance_name else None)]
-    entries += api_entries(furnace_lv, power_val, power_age, dict(zip(alliance_api_sync.TROOP_COLUMNS, troop_values)))
+    entries += api_entries(furnace_lv, power_val, _relative_age(power_ts), dict(zip(alliance_api_sync.TROOP_COLUMNS, troop_values)))
     entries += [
-        (f"{theme.shieldIcon} Combat Power", power_text(combat_power_val, combat_age)),
+        (f"{theme.shieldIcon} Combat Power", power_text(combat_power_val, _relative_age(combat_power_ts))),
         (f"{theme.chatIcon} Discord",
          f"<@{discord_id_val}>" + (f" · linked {linked_age}" if linked_age else "")
          if discord_id_val else None),
-        (f"{theme.timeIcon} Last synced", synced or None),
+        (f"{theme.timeIcon} Last synced", _relative_age(synced_at) or None),
     ]
     return profile_page(new_member_name(nickname, fid), fid, kid, entries, f"Stored profile {theme.verifiedIcon}",
                         avatar_url)

@@ -14,7 +14,6 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable
 
-import discord
 from discord.ext import commands, tasks
 
 logger = logging.getLogger('bot')
@@ -54,25 +53,21 @@ def _detect_memory_limit_mb() -> "int | None":
     """Smallest readable cgroup memory limit in MB, or None if none is set. Reads
     this process's own cgroup too, so a host-namespace container (whose
     /sys/fs/cgroup/memory.max is the unlimited host root) is still detected."""
-    best = None
+    limits = []
     for path in _cgroup_limit_paths():
         try:
             with open(path) as f:
                 raw = f.read().strip()
         except OSError:
             continue
-        if not raw or raw == "max":
-            continue
         try:
-            val = int(raw)
+            val = int(raw)  # cgroup v2 says "max" when memory is unlimited
         except ValueError:
             continue
         # cgroup v1 reports a near-INT64 sentinel when memory is unlimited.
         if 0 < val < (1 << 62):
-            mb = val // (1024 * 1024)
-            if best is None or mb < best:
-                best = mb
-    return best
+            limits.append(val // (1024 * 1024))
+    return min(limits, default=None)
 
 
 def _resolve_low_mem() -> "tuple[bool, int | None]":
@@ -126,12 +121,8 @@ async def _evict_other_idle_models(keep_name: str) -> None:
     for name, m in list(_REGISTRY.items()):
         if name == keep_name or m.pinned:
             continue
-        async with m._lock:
-            if m._model is not None and m._refcount == 0:
-                m._model = None
-                m._unload_pending_since = None
-                logger.info(f"OCR model evicted (low-mem, single-engine): {name}")
-                drained = True
+        if await m.evict_if_unused("OCR model evicted (low-mem, single-engine)"):
+            drained = True
     if drained:
         await _drain_and_collect()
 
@@ -231,8 +222,7 @@ class LazyOnnxModel:
             self._refcount += 1
             self._last_used = datetime.now(timezone.utc)
             self._unload_pending_since = None
-            model = self._model
-        return model
+            return self._model
 
     async def release(self) -> None:
         """Decrement refcount. When it reaches zero, schedule unload."""
@@ -273,6 +263,16 @@ class LazyOnnxModel:
         await _drain_and_collect()
         return True
 
+    async def evict_if_unused(self, reason: str) -> bool:
+        """Drop the loaded model right away unless a caller holds it."""
+        async with self._lock:
+            if self._model is None or self._refcount > 0:
+                return False
+            self._model = None
+            self._unload_pending_since = None
+            logger.info(f"{reason}: {self.name}")
+        return True
+
     def status(self) -> dict:
         return {
             'name': self.name,
@@ -298,18 +298,10 @@ class OnnxLifecycle(commands.Cog):
         # Force-evict idle models on unload so memory is freed before reload. Active models left alone.
         for model in list(_REGISTRY.values()):
             try:
-                async with model._lock:
-                    if model._model is not None and model._refcount == 0:
-                        model._model = None
-                        model._unload_pending_since = None
-                        logger.info(f"OCR model force-unloaded on cog unload: {model.name}")
+                await model.evict_if_unused("OCR model force-unloaded on cog unload")
             except Exception as e:
                 logger.warning(f"Force-unload error ({model.name}): {e}")
-        try:
-            await asyncio.to_thread(lambda: None)
-        except Exception:
-            pass
-        gc.collect()
+        await _drain_and_collect()
 
     @tasks.loop(seconds=SWEEP_INTERVAL_SECONDS)
     async def sweeper(self):

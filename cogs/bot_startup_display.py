@@ -9,13 +9,10 @@ import sys
 import random
 
 # Detect if we can use Unicode box-drawing characters
-_can_unicode = True
 try:
-    if sys.stdout and hasattr(sys.stdout, 'encoding') and sys.stdout.encoding:
-        '╔═╗║╚╝✓✗◦└·'.encode(sys.stdout.encoding)
-    else:
-        _can_unicode = False
-except (UnicodeEncodeError, LookupError):
+    '╔═╗║╚╝✓✗◦└·'.encode(sys.stdout.encoding)
+    _can_unicode = True
+except (UnicodeEncodeError, LookupError, AttributeError, TypeError):  # the last two: no console, or no encoding
     _can_unicode = False
 
 # Character sets
@@ -37,50 +34,40 @@ _BOX_WIDTH = 46
 
 DISCORD_LINK = "discord.gg/apYByj6K2m"
 
-def _get_ready_messages():
-    """Build ready messages using theme icons at call time."""
-    try:
-        from cogs.pimp_my_bot import theme
-        return [
-            f"{theme.startupGiftIcon} Ready to redeem those codes faster than all the other bots!",
-            f"{theme.startupBoxingIcon} Ready to rumble like Discord isn't rate limiting us again!",
-            f"{theme.startupRocketIcon} Systems nominal. Ethics optional. Proceeding anyway.",
-            f"{theme.startupLockIcon} Locked and loaded. Confidence high, accuracy pending.",
-            f"{theme.startupSwordsIcon} Standing by for duty and looking busy, Chief. That's half the job.",
-            f"{theme.startupIceIcon} Warmed up and ready to suppress any errors like they never happened.",
-            f"{theme.startupCashIcon} Morally bankrupt, but rich in redeemable codes. Let's do this!",
-        ]
-    except Exception:
-        return [
-            "🎁 Ready to redeem those codes faster than all the other bots!",
-            "🥊 Ready to rumble like Discord isn't rate limiting us again!",
-            "🚀 Systems nominal. Ethics optional. Proceeding anyway.",
-            "🔒 Locked and loaded. Confidence high, accuracy pending.",
-            "⚔️ Standing by for duty and looking busy, Chief. That's half the job.",
-            "🧊 Warmed up and ready to suppress any errors like they never happened.",
-            "💸 Morally bankrupt, but rich in redeemable codes. Let's do this!",
-        ]
+# (theme icon, icon when the theme can't be loaded, message)
+_READY_MESSAGES = [
+    ("startupGiftIcon", "🎁", "Ready to redeem those codes faster than all the other bots!"),
+    ("startupBoxingIcon", "🥊", "Ready to rumble like Discord isn't rate limiting us again!"),
+    ("startupRocketIcon", "🚀", "Systems nominal. Ethics optional. Proceeding anyway."),
+    ("startupLockIcon", "🔒", "Locked and loaded. Confidence high, accuracy pending."),
+    ("startupSwordsIcon", "⚔️", "Standing by for duty and looking busy, Chief. That's half the job."),
+    ("startupIceIcon", "🧊", "Warmed up and ready to suppress any errors like they never happened."),
+    ("startupCashIcon", "💸", "Morally bankrupt, but rich in redeemable codes. Let's do this!"),
+]
+_SHUTDOWN_MESSAGES = [
+    ("shutdownStopIcon", "🛑", "Ctrl+C detected! The bot is powering down... beep boop!"),
+    ("shutdownHandIcon", "👋", "Caught Ctrl+C! Time for the bot to take a nap. Sweet dreams!"),
+    ("shutdownPlugIcon", "🔌", "Ctrl+C pressed! Unplugging the bot. See you next time!"),
+    ("shutdownDoorIcon", "🚪", "Exit signal received! The bot has left the building..."),
+    ("shutdownZzzIcon", "💤", "Ctrl+C! The bot is going to sleep. Wake me up when you need me!"),
+    ("shutdownClapperIcon", "🎬", "And that's a wrap! Bot shutting down gracefully."),
+    ("shutdownMoonIcon", "🌙", "Trying to turn the bot off and not on again. Ctrl+C ya later!"),
+    ("shutdownSparkleIcon", "✨", "Ctrl+C and poof! The bot vanishes into thin air..."),
+]
 
 
-def _get_shutdown_messages():
-    """Build shutdown messages using theme icons at call time."""
+def _icon(name, fallback):
+    """A theme icon. The theme needs the installed packages, so it can't be loaded early in the startup."""
     try:
         from cogs.pimp_my_bot import theme
-        return [
-            f"{theme.shutdownStopIcon} Ctrl+C detected! The bot is powering down... beep boop!",
-            f"{theme.shutdownHandIcon} Caught Ctrl+C! Time for the bot to take a nap. Sweet dreams!",
-            f"{theme.shutdownPlugIcon} Ctrl+C pressed! Unplugging the bot. See you next time!",
-            f"{theme.shutdownDoorIcon} Exit signal received! The bot has left the building...",
-            f"{theme.shutdownZzzIcon} Ctrl+C! The bot is going to sleep. Wake me up when you need me!",
-            f"{theme.shutdownClapperIcon} And that's a wrap! Bot shutting down gracefully.",
-            f"{theme.shutdownMoonIcon} Trying to turn the bot off and not on again. Ctrl+C ya later!",
-            f"{theme.shutdownSparkleIcon} Ctrl+C and poof! The bot vanishes into thin air...",
-        ]
+        return getattr(theme, name)
     except Exception:
-        return [
-            "🛑 Ctrl+C detected! The bot is powering down... beep boop!",
-            "👋 Caught Ctrl+C! Time for the bot to take a nap. Sweet dreams!",
-        ]
+        return fallback
+
+
+def _random_message(messages):
+    name, fallback, message = random.choice(messages)
+    return f"{_icon(name, fallback)} {message}"
 
 
 def _center(text, width):
@@ -140,9 +127,8 @@ def phase_start(message):
 def phase_fail(message, details=None, fix=None):
     """Display a failed phase with optional details and fix suggestion."""
     print(f"  {_FAIL} {message}")
-    if details:
-        for detail in details:
-            print(f"{_SUB}{detail}")
+    for detail in details or ():
+        print(f"{_SUB}{detail}")
     if fix:
         print(f"      Run: {fix}")
 
@@ -172,32 +158,26 @@ def venv_instructions(venv_python, platform):
     print(f"\n  {_OK} Virtual environment created")
     print()
     if platform == "win32":
-        print(f"  To continue, run the bot with the venv Python:")
+        print("  To continue, run the bot with the venv Python:")
         print(f"    {venv_python} {sys.argv[0] if sys.argv else 'main.py'}")
     else:
-        print(f"  Restarting in virtual environment...")
+        print("  Restarting in virtual environment...")
     print()
 
 
 def venv_exists_instructions(venv_python, platform):
     """Display instructions when venv exists but user isn't in it."""
-    print(f"\n  A virtual environment exists but you're not using it.")
-    print(f"  Run the bot with:")
+    print("\n  A virtual environment exists but you're not using it.")
+    print("  Run the bot with:")
     print(f"    {venv_python} {sys.argv[0] if sys.argv else 'main.py'}")
     print()
 
 
 def summary(servers, alliances, members, alliance_details=None):
     """Display the summary line with optional per-alliance breakdown."""
-    try:
-        from cogs.pimp_my_bot import theme
-        icon = theme.chartIcon
-    except Exception:
-        icon = '📊'
-    print(f"\n  {icon} Servers: {servers} {_DOT} Alliances: {alliances} {_DOT} Members: {members}")
-    if alliance_details:
-        for name, count in alliance_details:
-            print(f"      {name}: {count} members")
+    print(f"\n  {_icon('chartIcon', '📊')} Servers: {servers} {_DOT} Alliances: {alliances} {_DOT} Members: {members}")
+    for name, count in alliance_details or ():
+        print(f"      {name}: {count} members")
 
 
 def api_status(name, status, detail=None):
@@ -217,34 +197,23 @@ def api_status(name, status, detail=None):
 
 def info(message):
     """Display an informational line (no status symbol)."""
-    try:
-        from cogs.pimp_my_bot import theme
-        icon = theme.chatIcon
-    except Exception:
-        icon = '💬'
-    print(f"\n  {icon} {message}")
+    print(f"\n  {_icon('chatIcon', '💬')} {message}")
 
 
 def warn(message):
     """Display a warning line."""
-    try:
-        from cogs.pimp_my_bot import theme
-        icon = theme.warnIcon
-    except Exception:
-        icon = '⚠️'
-    print(f"  {icon} {message}")
+    print(f"  {_icon('warnIcon', '⚠️')} {message}")
 
 
 def ready():
     """Display the final ready message and usage hint."""
-    message = random.choice(_get_ready_messages())
-    print(f"\n  {message}")
-    print(f"   ↳ Run /settings in Discord to configure the bot.")
+    print(f"\n  {_random_message(_READY_MESSAGES)}")
+    print("   ↳ Run /settings in Discord to configure the bot.")
 
 
 def shutdown():
     """Return a random shutdown message."""
-    return random.choice(_get_shutdown_messages())
+    return _random_message(_SHUTDOWN_MESSAGES)
 
 
 def python_too_old(required, current):

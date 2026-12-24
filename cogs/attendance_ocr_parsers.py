@@ -13,7 +13,7 @@ from typing import Optional
 
 import discord
 
-from . import ui_v2
+from . import ocr_resume, ui_v2
 from .pimp_my_bot import theme, menu_timeout, count_text
 from .permission_handler import can_edit_upload
 from . import alliance_power_changes
@@ -118,8 +118,6 @@ def detect_kind(event_type: str, ocr_text: str) -> Optional[str]:
 def classify_event(ocr_text: str, enabled_events: list[str]
                    ) -> Optional[tuple[str, str]]:
     """Classify text to `(event_type, kind)` or None via fingerprint regex."""
-    if not ocr_text or not enabled_events:
-        return None
     for event_type in enabled_events:
         kind = detect_kind(event_type, ocr_text)
         if kind is not None:
@@ -151,7 +149,6 @@ def resolve_event_date(mail_date_local: date, event_type: str,
 _HEADER_DATE_RE = re.compile(r"(?<!\d)(\d{4})[-./](\d{2})[-./](\d{2})(?!\d{3})")
 _LEGION_RE = re.compile(r"\[?\s*Legion\s+(\d)\s*\]?", re.IGNORECASE)
 _SCOREBOARD_ID_RE = re.compile(r"#(\d{1,5})")
-_SCOREBOARD_NAME_RE = re.compile(r"\[([^\]]{1,8})\]\s*([^\d\[\n]{1,40}?)(?=\s*(?:\[|#|\d{1,3}(?:,\d{3})+|\d{4,}|Stats|MVP|Legion|$))")
 
 # Stat labels we extract from the result mail's stats panel. Order matters for
 # zipping with MVP names when OCR flattens the two columns into one line.
@@ -285,17 +282,14 @@ def _parse_alliance_scoreboard(text: str) -> list[dict]:
     scores = [int(m.group(0).replace(",", ""))
               for m in re.finditer(r"\d{1,3}(?:,\d{3})+|\d{4,}", segment)]
 
-    n = min(len(ids), len(scores)) if scores else 0
-    rows = []
-    for i in range(n):
-        rows.append({
-            "rank": ids[i],
-            "legion": f"Legion {legions[i]}" if i < len(legions) else None,
-            "tag": tag_matches[i].group(1) if i < len(tag_matches) else None,
-            "name": names[i] if i < len(names) else None,
-            "score": scores[i],
-        })
-    rows.sort(key=lambda r: -(r["score"] or 0))
+    rows = [{
+        "rank": rank,
+        "legion": f"Legion {legions[i]}" if i < len(legions) else None,
+        "tag": tag_matches[i].group(1) if i < len(tag_matches) else None,
+        "name": names[i] if i < len(names) else None,
+        "score": score,
+    } for i, (rank, score) in enumerate(zip(ids, scores))]
+    rows.sort(key=lambda r: -r["score"])
     return rows
 
 
@@ -337,16 +331,10 @@ def _parse_alliance_scoreboard_spatial(blocks: list) -> list[dict]:
     """Box-aware scoreboard parser: cluster chunks into alliance cards by each
     `[TAG]`'s x-position, bounded vertically by the score so footer/stats text
     can't leak into a name."""
-    if not blocks:
-        return []
     enriched = []
     for text, box in blocks:
-        c = _box_centroid(box)
-        if c is None:
-            continue
-        enriched.append({"text": text.strip(), "cx": c[0], "cy": c[1]})
-    if not enriched:
-        return []
+        if c := _box_centroid(box):
+            enriched.append({"text": text.strip(), "cx": c[0], "cy": c[1]})
 
     # Real alliance tags only — skip [Legion N] which appears in mail body text.
     anchors = []
@@ -358,8 +346,6 @@ def _parse_alliance_scoreboard_spatial(blocks: list) -> list[dict]:
         if _LEGION_TAG_RE.match(tag):
             continue
         anchors.append({**b, "tag": tag})
-    if not anchors:
-        return []
     anchors.sort(key=lambda a: a["cx"])
 
     DEFAULT_HALF = 150.0
@@ -368,27 +354,19 @@ def _parse_alliance_scoreboard_spatial(blocks: list) -> list[dict]:
         half_left = (anchor["cx"] - anchors[i - 1]["cx"]) / 2 if i > 0 else DEFAULT_HALF
         half_right = (anchors[i + 1]["cx"] - anchor["cx"]) / 2 if i + 1 < len(anchors) else DEFAULT_HALF
         col_min, col_max = anchor["cx"] - half_left, anchor["cx"] + half_right
+        column = [b for b in enriched if col_min <= b["cx"] <= col_max]
 
         # Pass 1: find this card's score — the topmost formatted number
         # below the tag in this column. Acts as the bottom edge of the card.
-        score = None
-        score_cy = None
-        for b in enriched:
-            if not (col_min <= b["cx"] <= col_max):
-                continue
-            if _SCORE_TOKEN_RE.match(b["text"]) and b["cy"] > anchor["cy"]:
-                if score_cy is None or b["cy"] < score_cy:
-                    score = int(b["text"].replace(",", ""))
-                    score_cy = b["cy"]
+        scores = [b for b in column if b["cy"] > anchor["cy"] and _SCORE_TOKEN_RE.match(b["text"])]
         # Without a score this isn't a real scoreboard card — drop it.
-        if score is None:
+        if not scores:
             continue
+        score_box = min(scores, key=lambda b: b["cy"])
 
         rank = legion = None
         name_parts: list[tuple[float, str]] = []
-        for b in enriched:
-            if not (col_min <= b["cx"] <= col_max):
-                continue
+        for b in column:
             t = b["text"]
             if (m := _RANK_TOKEN_RE.match(t)) and b["cy"] < anchor["cy"]:
                 rank = int(m.group(1))
@@ -397,11 +375,9 @@ def _parse_alliance_scoreboard_spatial(blocks: list) -> list[dict]:
                 legion = f"Legion {m.group(1)}"
                 continue
             # Name fragments must sit strictly between the tag and the score.
-            if not (anchor["cy"] - 5 <= b["cy"] < score_cy):
+            if not (anchor["cy"] - 5 <= b["cy"] < score_box["cy"]):
                 continue
-            if _SCORE_TOKEN_RE.match(t):
-                continue
-            if _is_non_name_text(t):
+            if _SCORE_TOKEN_RE.match(t) or _is_non_name_text(t):
                 continue
             stripped = _TAG_TOKEN_RE.sub("", t).strip(" .,")
             if stripped:
@@ -411,21 +387,17 @@ def _parse_alliance_scoreboard_spatial(blocks: list) -> list[dict]:
         # a space, word-boundary wraps join with one.
         name_parts.sort()
         name = ""
-        for j, (_, part) in enumerate(name_parts):
-            if j == 0:
-                name = part
-            elif name and name[-1].islower() and part[0].islower():
-                name += part
-            else:
-                name += " " + part
+        for _, part in name_parts:
+            mid_word = name[-1:].islower() and part[0].islower()
+            name += part if mid_word or not name else " " + part
 
         rows.append({
             "rank": rank, "legion": legion, "tag": anchor["tag"],
-            "name": name or anchor["tag"], "score": score,
+            "name": name or anchor["tag"], "score": int(score_box["text"].replace(",", "")),
         })
     # `rank` is the alliance number (#449, #312, etc.) — a permanent
     # identifier, not the event placement. Placement is by score desc.
-    rows.sort(key=lambda r: -(r["score"] or 0))
+    rows.sort(key=lambda r: -r["score"])
     return rows
 
 
@@ -477,17 +449,11 @@ def _parse_mvps(text: str) -> list[dict]:
     used_candidate_idxs: set[int] = set()
     for stat_start, stat_end, stat_key in stat_spans:
         anchor = (stat_start + stat_end) // 2
-        best_idx = None
-        best_dist = 10**9
-        for idx, (c_start, c_end, _name, _value) in enumerate(candidates):
-            if idx in used_candidate_idxs:
-                continue
-            mid = (c_start + c_end) // 2
-            dist = abs(mid - anchor)
-            if dist < best_dist and dist <= 150:
-                best_dist = dist
-                best_idx = idx
-        if best_idx is None:
+        distances = [(abs((c_start + c_end) // 2 - anchor), idx)
+                     for idx, (c_start, c_end, _name, _value) in enumerate(candidates)
+                     if idx not in used_candidate_idxs]
+        best_dist, best_idx = min(distances, default=(None, None))
+        if best_idx is None or best_dist > 150:
             continue
         _, _, name, value = candidates[best_idx]
         parsed = _parse_compact_int(value)
@@ -566,20 +532,17 @@ def _trim_to_data_section(text: str) -> str:
     """Trim start to the rightmost section marker and end to the earliest
     end marker. If no markers match, leave the corresponding boundary alone."""
     text_lower = text.lower()
-    best_start = 0
+    start, end = 0, len(text)
     for marker in _SECTION_MARKERS:
         idx = text_lower.rfind(marker.lower())
         if idx != -1:
-            end_of_marker = idx + len(marker)
-            if end_of_marker > best_start:
-                best_start = end_of_marker
+            start = max(start, idx + len(marker))
     # End trim: first end-marker AFTER the start trim wins.
-    best_end = len(text)
     for marker in _END_MARKERS:
-        idx = text_lower.find(marker.lower(), best_start)
-        if idx != -1 and idx < best_end:
-            best_end = idx
-    return text[best_start:best_end]
+        idx = text_lower.find(marker.lower(), start)
+        if idx != -1:
+            end = min(end, idx)
+    return text[start:end]
 
 
 def _alliance_ocr_langs(alliance_id, names) -> tuple[str, list]:
@@ -632,39 +595,30 @@ async def ocr_value_rows(image_bytes: bytes, *, roster, alliance_id, session=Non
             if not is_unfilled(r):
                 continue
             for fr in fb_by_value.get(r["value"], ()):
-                if fr.get("name"):
-                    fid, _ = fuzzy_match_name(fr["name"], roster, alliance_id=alliance_id)
-                    if fid is not None:
-                        r["name"] = fr["name"]
-                        break
-        # Box alignment: pair primary/fallback rows geometrically and fill the
-        # name from the aligned fallback row. Attendance keys by 'value'; the box
-        # merge keys by 'damage', so alias value->damage for the call.
-        if any(is_unfilled(r) for r in rows) and primary_boxed and fb_boxed:
-            by_damage = {}
-            for r in rows:
-                r["damage"] = r["value"]
-                by_damage[r["value"]] = r
-            try:
+                if not is_unfilled(fr):
+                    r["name"] = fr["name"]
+                    break
+        if not any(is_unfilled(r) for r in rows):
+            return
+        # Bear's merges below read a row's number from 'damage' and mutate 'name'.
+        for r in rows:
+            r["damage"] = r["value"]
+        try:
+            # Box alignment: pair primary/fallback rows geometrically and fill the
+            # name from the aligned fallback row.
+            if primary_boxed and fb_boxed:
                 bear_track.merge_fallback_rows_by_boxes(
-                    by_damage, primary_boxed, fb_boxed, roster, _lang)
-            finally:
-                for r in rows:
-                    r.pop("damage", None)
-        # Non-Latin engines read names well but mangle numbers, so value-merge
-        # usually misses them. Fall back to bear's anchor-based position fill
-        # (Latin names from the primary pass anchor the script substrings). It
-        # sorts on 'damage' and mutates 'name', so alias 'damage' to our value.
-        if any(is_unfilled(r) for r in rows):
-            for r in rows:
-                r["damage"] = r["value"]
-            try:
+                    {r["value"]: r for r in rows}, primary_boxed, fb_boxed, roster, _lang)
+            # Non-Latin engines read names well but mangle numbers, so value-merge
+            # usually misses them. Fall back to bear's anchor-based position fill
+            # (Latin names from the primary pass anchor the script substrings).
+            if any(is_unfilled(r) for r in rows):
                 # id() keys so rows sharing a value aren't collapsed.
                 bear_track.fill_unfilled_by_position(
                     {id(r): r for r in rows}, fb_text, _lang, "attendance", roster)
-            finally:
-                for r in rows:
-                    r.pop("damage", None)
+        finally:
+            for r in rows:
+                del r["damage"]
 
     return await bear_track.ocr_rows_with_fallback(
         image_bytes, primary_lang=primary, fallback_langs=fallbacks,
@@ -679,6 +633,11 @@ def find_formatted_numbers(text: str) -> list[tuple[int, int, int]]:
         if value is not None:
             out.append((m.start(), m.end(), value))
     return out
+
+
+def _is_name_token(token: str) -> bool:
+    return (len(token) >= 2 and any(c.isalpha() for c in token)
+            and token.lower() not in _PARSE_STOPWORDS)
 
 
 def _parse_player_value_rows(text: str, *, capture_tail: bool = False) -> list[dict]:
@@ -700,18 +659,10 @@ def _parse_player_value_rows(text: str, *, capture_tail: bool = False) -> list[d
         # would shatter an OCR-garbled power value ("A36,17o,548") that the
         # number regex missed, hiding the row boundary it marks.
         chunk = re.sub(r"[:;!?]+", " ", chunk)
-        tokens = [
-            t for t in chunk.split()
-            if t.lower() not in _PARSE_STOPWORDS
-            and any(c.isalpha() for c in t)
-            and len(t) >= 2
-        ]
-        if not tokens:
-            continue
         # Keep the full trailing name (no last-3 cap that dropped "Bow" from
         # "Bow to thy Lord"), but split off any previous-row bleed at a garbled
         # number boundary.
-        name = _name_from_tokens(tokens)
+        name = _name_from_tokens([t for t in chunk.split() if _is_name_token(t)])
         if len(name) < 2:
             continue
         rows.append({"name": name, "value": value})
@@ -742,8 +693,7 @@ def _parse_tail_rows(tail: str) -> list[dict]:
                 if len(name) >= 2:
                     rows.append({"name": name, "value": value})
                 name_toks = []
-        elif (len(t) >= 2 and any(c.isalpha() for c in t)
-              and t.lower() not in _PARSE_STOPWORDS):
+        elif _is_name_token(t):
             name_toks.append(t)
         i += 1
     return rows
@@ -751,7 +701,7 @@ def _parse_tail_rows(tail: str) -> list[dict]:
 
 def _name_noise(name: str) -> int:
     """Count digit-bearing tokens — a proxy for OCR junk like '48Z' or 'lII3'."""
-    return sum(1 for t in (name or "").split() if any(c.isdigit() for c in t))
+    return sum(1 for t in name.split() if any(c.isdigit() for c in t))
 
 
 # Name-like: a letter then word chars only ("BB_300", "lord235342323"). A
@@ -788,22 +738,18 @@ def _dedup_into(target: list[dict], new_row: dict) -> None:
     """Append with smart dedup: same value + overlapping (substring) names means
     the same player — keep the cleaner capture (fewer digit-noise tokens, then
     the longer name)."""
-    new_name_norm = _normalize_for_match(new_row.get("name") or "")
-    new_val = new_row.get("value")
+    def untidiness(row):
+        return _name_noise(row["name"]), -len(row["name"])
+
+    new_name_norm = _normalize_for_match(new_row["name"])
     for i, r in enumerate(target):
-        if r.get("value") != new_val:
+        if r["value"] != new_row["value"]:
             continue
-        existing_norm = _normalize_for_match(r.get("name") or "")
+        existing_norm = _normalize_for_match(r["name"])
         if not new_name_norm or not existing_norm:
             continue
-        if (new_name_norm == existing_norm
-                or new_name_norm in existing_norm
-                or existing_norm in new_name_norm):
-            new_noise = _name_noise(new_row["name"])
-            old_noise = _name_noise(r["name"])
-            if (new_noise < old_noise
-                    or (new_noise == old_noise
-                        and len(new_row["name"]) > len(r["name"]))):
+        if new_name_norm in existing_norm or existing_norm in new_name_norm:
+            if untidiness(new_row) < untidiness(r):
                 target[i] = new_row
             return
     target.append(new_row)
@@ -818,26 +764,13 @@ def load_alliance_roster(alliance_id: int) -> list[tuple[int, str]]:
     return [(int(fid), nick or "") for fid, nick in rows if fid]
 
 
-_skeleton_fn = None
-
-
-def _skeleton(s: str) -> str:
-    """Fold decorated-gamertag homoglyphs (Greek/Cyrillic/styled lookalikes) to
-    their Latin equivalents, reusing bear_track's table so the two stay in sync.
-    Bound lazily to respect the module's deferred bear_track import."""
-    global _skeleton_fn
-    if _skeleton_fn is None:
-        from . import bear_track
-        _skeleton_fn = bear_track._skeleton
-    return _skeleton_fn(s)
-
-
 @functools.lru_cache(maxsize=8192)
 def _normalize_for_match(s: str) -> str:
     """Fold homoglyphs to Latin, lowercase, drop non-alphanumeric noise — so a
     decorated 'ROγAL' matches 'ROYAL'. Genuine non-Latin scripts (Arabic, CJK)
     have no Latin lookalike and pass through unchanged."""
-    return re.sub(r"[^\w]", "", _skeleton(s), flags=re.UNICODE).casefold()
+    from .bear_track import _skeleton  # shares bear_track's table so the two stay in sync
+    return re.sub(r"\W", "", _skeleton(s)).casefold()
 
 
 def _score_status(score: float) -> Optional[str]:
@@ -924,7 +857,7 @@ def assign_unique_fids(raw_rows: list[dict], roster: list[tuple[int, str]],
     entries. Rows (need `name`/`value`) come back enriched with
     `fid`/`nickname`/`status`/`candidates`; higher-value rows win ties, and
     distinct same-named players resolve to distinct fids."""
-    nick_by_fid = {f: n for f, n in roster}
+    nick_by_fid = dict(roster)
     enriched: list[dict] = []
     for raw in raw_rows:
         cands = fuzzy_match_candidates(raw["name"], roster, alliance_id=alliance_id)
@@ -994,9 +927,7 @@ def fuzzy_match_name(detected: str, roster: list[tuple[int, str]],
     """Single-best fuzzy match against the roster as `(fid, status)` — a
     convenience wrapper over `fuzzy_match_candidates` for callers that don't
     need multi-candidate dedup."""
-    if not detected:
-        return None, "no_name"
-    if not _normalize_for_match(detected):
+    if not detected or not _normalize_for_match(detected):
         return None, "no_name"
     candidates = fuzzy_match_candidates(detected, roster, limit=1, alliance_id=alliance_id)
     if not candidates:
@@ -1005,30 +936,23 @@ def fuzzy_match_name(detected: str, roster: list[tuple[int, str]],
     return fid, status
 
 
-def update_users_power(fid: int, power: int, ts_iso: str) -> None:
+def _update_user_stat(column: str, fid: int, value: int, ts_iso: str) -> None:
     with sqlite3.connect(_USERS_DB, timeout=30.0) as conn:
-        row = conn.execute("SELECT power FROM users WHERE fid = ?", (fid,)).fetchone()
-        old = row[0] if row else None
+        row = conn.execute(f"SELECT {column} FROM users WHERE fid = ?", (fid,)).fetchone()
         conn.execute(
-            "UPDATE users SET power = ?, power_updated_at = ? WHERE fid = ?",
-            (power, ts_iso, fid),
+            f"UPDATE users SET {column} = ?, {column}_updated_at = ? WHERE fid = ?",
+            (value, ts_iso, fid),
         )
         conn.commit()
-    alliance_power_changes.record_change(fid, "power", old, power, ts_iso)
+    alliance_power_changes.record_change(fid, column, row[0] if row else None, value, ts_iso)
+
+
+def update_users_power(fid: int, power: int, ts_iso: str) -> None:
+    _update_user_stat("power", fid, power, ts_iso)
 
 
 def update_users_combat_power(fid: int, combat_power: int, ts_iso: str) -> None:
-    with sqlite3.connect(_USERS_DB, timeout=30.0) as conn:
-        row = conn.execute(
-            "SELECT combat_power FROM users WHERE fid = ?", (fid,)
-        ).fetchone()
-        old = row[0] if row else None
-        conn.execute(
-            "UPDATE users SET combat_power = ?, combat_power_updated_at = ? WHERE fid = ?",
-            (combat_power, ts_iso, fid),
-        )
-        conn.commit()
-    alliance_power_changes.record_change(fid, "combat_power", old, combat_power, ts_iso)
+    _update_user_stat("combat_power", fid, combat_power, ts_iso)
 
 
 # ── attendance session DB helpers ─────────────────────────────────────────
@@ -1142,6 +1066,7 @@ def rematch_unmatched_rows(session_id: str, alliance_id: int) -> int:
     roster = load_alliance_roster(alliance_id)
     if not roster:
         return 0
+    nick_by_fid = dict(roster)
     resolved = 0
     with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
         rows = conn.execute(
@@ -1162,66 +1087,44 @@ def rematch_unmatched_rows(session_id: str, alliance_id: int) -> int:
             fid, status = fuzzy_match_name(pname, roster, alliance_id=alliance_id)
             if fid is None or status != "auto" or fid in taken:
                 continue  # only reattribute on a confident, unambiguous match
-            nick = next((n for f, n in roster if f == fid), None)
             conn.execute(
                 "UPDATE attendance_records SET player_id = ?, player_name = ? "
                 "WHERE session_id = ? AND player_id = ?",
-                (str(fid), nick or pname, session_id, pid))
+                (str(fid), nick_by_fid[fid] or pname, session_id, pid))
             taken.add(fid)
             resolved += 1
         conn.commit()
     return resolved
 
 
-def _record_session(*, session_id, event_type, event_date, date_confidence,
-                    event_subtype, alliance_id, awaiting_result=1):
+def _match_session(*, awaiting_result: int, max_days: int, event_type, event_date, event_subtype,
+                   alliance_id) -> Optional[str]:
+    """The session of this event dated closest to event_date, at most max_days away."""
+    if event_date is None:
+        return None
     with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
-        conn.execute(
-            "INSERT INTO attendance_sessions "
-            "(session_id, event_type, event_date, event_date_confidence, "
-            " event_subtype, alliance_id, awaiting_result, origin) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'ocr')",
-            (session_id, event_type,
-             event_date.isoformat() if event_date else None,
-             date_confidence, event_subtype, alliance_id, awaiting_result),
-        )
-        conn.commit()
+        row = conn.execute(
+            "SELECT session_id FROM attendance_sessions "
+            "WHERE event_type = ? AND alliance_id = ? AND awaiting_result = ? "
+            "AND COALESCE(event_subtype, '') = COALESCE(?, '') "
+            "AND ABS(julianday(event_date) - julianday(?)) <= ? "
+            "ORDER BY ABS(julianday(event_date) - julianday(?)) LIMIT 1",
+            (event_type, alliance_id, awaiting_result, event_subtype,
+             event_date.isoformat(), max_days, event_date.isoformat()),
+        ).fetchone()
+    return row[0] if row else None
 
 
-def _find_closed_session(*, event_type, event_date, event_subtype, alliance_id) -> Optional[str]:
+def _find_closed_session(**event) -> Optional[str]:
     """Return the session_id of an already-closed session matching this event,
     or None. Lets re-uploads of a finished event reopen its review."""
-    if event_date is None:
-        return None
-    with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
-        row = conn.execute(
-            "SELECT session_id FROM attendance_sessions "
-            "WHERE event_type = ? AND alliance_id = ? AND awaiting_result = 0 "
-            "AND COALESCE(event_subtype, '') = COALESCE(?, '') "
-            "AND ABS(julianday(event_date) - julianday(?)) <= 1 "
-            "ORDER BY ABS(julianday(event_date) - julianday(?)) LIMIT 1",
-            (event_type, alliance_id, event_subtype,
-             event_date.isoformat(), event_date.isoformat()),
-        ).fetchone()
-    return row[0] if row else None
+    return _match_session(awaiting_result=0, max_days=1, **event)
 
 
-def _find_open_session(*, event_type, event_date, event_subtype, alliance_id) -> Optional[str]:
+def _find_open_session(**event) -> Optional[str]:
     """Read-only lookup of an OPEN session_id matching this event (or None), so a
     result upload picks up the registered roster from its registration session."""
-    if event_date is None:
-        return None
-    with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
-        row = conn.execute(
-            "SELECT session_id FROM attendance_sessions "
-            "WHERE event_type = ? AND alliance_id = ? AND awaiting_result = 1 "
-            "AND COALESCE(event_subtype, '') = COALESCE(?, '') "
-            "AND ABS(julianday(event_date) - julianday(?)) <= 3 "
-            "ORDER BY ABS(julianday(event_date) - julianday(?)) LIMIT 1",
-            (event_type, alliance_id, event_subtype,
-             event_date.isoformat(), event_date.isoformat()),
-        ).fetchone()
-    return row[0] if row else None
+    return _match_session(awaiting_result=1, max_days=3, **event)
 
 
 def _load_existing_session_data(session_id: str) -> dict:
@@ -1237,7 +1140,7 @@ def _load_existing_session_data(session_id: str) -> dict:
         "alliance_scores": [],
         "stats": {},
         "mvps": [],
-        "rows": [],                # status='present'
+        "rows": [],                # status='present' or 'absent'
         "registered_rows": [],     # status='registered' — pre-event combatants
     }
     with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
@@ -1248,123 +1151,89 @@ def _load_existing_session_data(session_id: str) -> dict:
         ).fetchone()
         if hdr is None:
             return out
-        out["alliance_rank"] = hdr[0]
-        out["event_time"] = hdr[1]
-        if hdr[2]:
+        out["alliance_rank"], out["event_time"], event_date, out["event_subtype"] = hdr
+        if event_date:
             try:
-                out["event_date"] = date.fromisoformat(hdr[2])
+                out["event_date"] = date.fromisoformat(event_date)
             except ValueError:
-                out["event_date"] = None
-        out["event_subtype"] = hdr[3]
+                pass
 
         out["alliance_scores"] = [
-            {"rank": r[0], "legion": r[1], "tag": r[2],
-             "name": r[3], "score": r[4]}
-            for r in conn.execute(
+            {"rank": rank, "legion": legion, "tag": tag, "name": name, "score": score}
+            for rank, legion, tag, name, score in conn.execute(
                 "SELECT rank, legion, tag, name, score FROM attendance_session_scoreboard "
                 "WHERE session_id = ? ORDER BY rank",
                 (session_id,),
-            ).fetchall()
+            )
         ]
-
-        out["stats"] = {
-            k: v for k, v in conn.execute(
-                "SELECT stat_key, stat_value FROM attendance_session_stats "
-                "WHERE session_id = ?",
-                (session_id,),
-            ).fetchall()
-        }
-
+        out["stats"] = dict(conn.execute(
+            "SELECT stat_key, stat_value FROM attendance_session_stats WHERE session_id = ?",
+            (session_id,),
+        ))
         out["mvps"] = [
-            {"stat_key": r[0], "name": r[1], "value": r[2],
-             "fid_str": r[3]}  # carry forward for fidelity; usually re-resolved at submit
-            for r in conn.execute(
-                "SELECT stat_key, mvp_name, mvp_value, mvp_fid FROM attendance_session_mvps "
+            {"stat_key": stat_key, "name": name, "value": value}
+            for stat_key, name, value in conn.execute(
+                "SELECT stat_key, mvp_name, mvp_value FROM attendance_session_mvps "
                 "WHERE session_id = ? ORDER BY stat_key",
                 (session_id,),
-            ).fetchall()
+            )
         ]
-
-        out["rows"] = [
-            {"fid": int(r[0]) if r[0] and str(r[0]).lstrip("-").isdigit() else None,
-             "name": r[1], "value": int(r[2]) if r[2] is not None else 0,
-             "saved_status": r[3]}
-            for r in conn.execute(
-                "SELECT player_id, player_name, points, status FROM attendance_records "
-                "WHERE session_id = ? AND status IN ('present', 'absent') "
-                "ORDER BY points DESC",
-                (session_id,),
-            ).fetchall()
-        ]
-        out["registered_rows"] = [
-            {"fid": int(r[0]) if r[0] and str(r[0]).lstrip("-").isdigit() else None,
-             "name": r[1], "value": int(r[2]) if r[2] is not None else 0}
-            for r in conn.execute(
-                "SELECT player_id, player_name, points FROM attendance_records "
-                "WHERE session_id = ? AND status = 'registered' ORDER BY points DESC",
-                (session_id,),
-            ).fetchall()
-        ]
+        for pid, name, points, status in conn.execute(
+            "SELECT player_id, player_name, points, status FROM attendance_records "
+            "WHERE session_id = ? AND status IN ('present', 'absent', 'registered') "
+            "ORDER BY points DESC",
+            (session_id,),
+        ):
+            row = {"fid": int(pid) if pid and str(pid).lstrip("-").isdigit() else None,
+                   "name": name or "", "value": int(points or 0)}
+            if status == "registered":
+                out["registered_rows"].append(row)
+            else:
+                out["rows"].append({**row, "saved_status": status})
     return out
 
 
-def _find_or_create_session(*, event_type, event_date, event_subtype, alliance_id,
-                            date_confidence):
-    if event_date is None:
-        sid = str(uuid.uuid4())
-        _record_session(
-            session_id=sid, event_type=event_type, event_date=event_date,
-            date_confidence=date_confidence, event_subtype=event_subtype,
-            alliance_id=alliance_id,
-        )
-        return sid
+def _find_or_create_session(*, date_confidence, **event) -> str:
+    session_id = _match_session(awaiting_result=1, max_days=2, **event)
+    if session_id:
+        return session_id
+    session_id = str(uuid.uuid4())
+    event_date = event["event_date"]
     with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
-        row = conn.execute(
-            "SELECT session_id FROM attendance_sessions "
-            "WHERE event_type = ? AND alliance_id = ? AND awaiting_result = 1 "
-            "AND COALESCE(event_subtype, '') = COALESCE(?, '') "
-            "AND ABS(julianday(event_date) - julianday(?)) <= 2 "
-            "ORDER BY ABS(julianday(event_date) - julianday(?)) LIMIT 1",
-            (event_type, alliance_id, event_subtype,
-             event_date.isoformat(), event_date.isoformat()),
-        ).fetchone()
-    if row:
-        return row[0]
-    sid = str(uuid.uuid4())
-    _record_session(
-        session_id=sid, event_type=event_type, event_date=event_date,
-        date_confidence=date_confidence, event_subtype=event_subtype,
-        alliance_id=alliance_id,
-    )
-    return sid
+        conn.execute(
+            "INSERT INTO attendance_sessions "
+            "(session_id, event_type, event_date, event_date_confidence, "
+            " event_subtype, alliance_id, awaiting_result, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, 'ocr')",
+            (session_id, event["event_type"],
+             event_date.isoformat() if event_date else None,
+             date_confidence, event["event_subtype"], event["alliance_id"]),
+        )
+        conn.commit()
+    return session_id
 
 
 def _ocr_session_label(event_date, event_subtype) -> str:
     """Friendly prefix shown in the legacy Attendance UI's session list. The
     legacy UI appends ` [event_type]` after this, so we deliberately omit the
     event_type to avoid the duplicated `canyon_clash 2026-05-16 [canyon_clash]`."""
-    bits = []
-    if event_subtype:
-        bits.append(event_subtype)
-    if event_date:
-        bits.append(event_date.isoformat() if hasattr(event_date, "isoformat") else str(event_date))
-    return " · ".join(bits) if bits else "Screenshot Upload"
+    bits = [event_subtype, event_date.isoformat() if event_date else None]
+    return " · ".join(filter(None, bits)) or "Screenshot Upload"
 
 
 def _record_attendance_row(*, session_id, event_type, event_date, event_subtype,
-                           alliance_id, fid, name, status, points,
-                           alliance_rank=None):
+                           alliance_id, fid, name, status, points):
     session_name = _ocr_session_label(event_date, event_subtype)
     with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
         conn.execute(
             "INSERT OR IGNORE INTO attendance_records "
             "(session_id, session_name, event_type, event_date, player_id, player_name, "
-            " alliance_id, alliance_name, status, points, event_subtype, alliance_rank) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " alliance_id, alliance_name, status, points, event_subtype) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (session_id, session_name, event_type,
              event_date.isoformat() if event_date else None,
              str(fid), name, str(alliance_id), "", status, points,
-             event_subtype, alliance_rank),
+             event_subtype),
         )
         conn.commit()
 
@@ -1398,29 +1267,26 @@ def _upsert_attendance_row(*, session_id, event_type, event_date, event_subtype,
         conn.commit()
 
 
-def _mark_registered_as_absent(session_id: str, except_fids: set[int]) -> list[dict]:
-    no_shows = []
+def _mark_registered_as_absent(session_id: str, except_fids: set[int]) -> None:
     with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
         rows = conn.execute(
-            "SELECT player_id, player_name FROM attendance_records "
+            "SELECT player_id FROM attendance_records "
             "WHERE session_id = ? AND status = 'registered'",
             (session_id,),
         ).fetchall()
-        for pid, pname in rows:
+        for (pid,) in rows:
             try:
                 fid = int(pid)
             except (TypeError, ValueError):
                 continue
             if fid in except_fids:
                 continue
-            no_shows.append({"fid": fid, "name": pname})
             conn.execute(
                 "UPDATE attendance_records SET status = 'absent' "
                 "WHERE session_id = ? AND player_id = ?",
                 (session_id, pid),
             )
         conn.commit()
-    return no_shows
 
 
 def _close_session(session_id: str) -> None:
@@ -1510,17 +1376,34 @@ def _unmatched_id_floor(session_id: str) -> int:
 # ── base session class ────────────────────────────────────────────────────
 
 class OcrUploadSession:
-    """Generic OCR upload session: collects screenshots, runs subclass-provided parsing/review."""
+    """One upload: collects screenshots, lets the event's subclass parse them, then shows the review."""
 
-    event_label = "OCR Upload"
+    registration_value_label = "Power"
+    result_value_label = "Points"
+    simple_results = False        # True: no registration / present-absent concept
+    power_only_snapshot = False   # True: Submit updates users.power, writes no attendance
+    timeout_seconds = DEFAULT_TIMEOUT_SECONDS
 
     def __init__(self, *, cog, channel: discord.TextChannel, uploader_id: int,
-                 event_type: str, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS):
+                 event_type: str, alliance_id: int):
         self.cog = cog
         self.channel = channel
         self.uploader_id = uploader_id
         self.event_type = event_type
-        self.timeout_seconds = timeout_seconds
+        self.alliance_id = alliance_id
+
+        # What the screenshots said so far. An event without a scoreboard, stats
+        # or MVPs leaves those empty, which the shared review/persist skips.
+        self.registered_rows: list[dict] = []
+        self.result_rows: list[dict] = []
+        self.detected_date: Optional[date] = None
+        self.detected_legion: Optional[str] = None
+        self.detected_time: Optional[str] = None
+        self.date_confidence: Optional[str] = None
+        self.alliance_rank: Optional[int] = None
+        self.alliance_scores: list[dict] = []
+        self.stats: dict[str, int] = {}
+        self.mvps: list[dict] = []
 
         self.image_attachments: list[discord.Attachment] = []
         self.progress_message: Optional[discord.Message] = None
@@ -1561,7 +1444,7 @@ class OcrUploadSession:
             self.current_lang = None
             await self.render_progress()
 
-    async def finalize(self, *, timed_out: bool = False):
+    async def finalize(self):
         if self.finalized or self.cancelled:
             return
         self.finalized = True
@@ -1570,7 +1453,7 @@ class OcrUploadSession:
             # Wait for any in-flight batch so we render the full parsed set, not a
             # partial one (e.g. Done clicked while a second batch is still OCRing).
             async with self._lock:
-                await self.render_review(timed_out=timed_out)
+                await self.render_review()
             # Delete the crash-resume snapshot only on success so a restart can recover after errors.
             self.delete_snapshot()
         except Exception:
@@ -1587,7 +1470,7 @@ class OcrUploadSession:
             await ui_v2.change(self.progress_message, _ProgressView(
                 self, f"{theme.warnIcon} The review couldn't be put together. Click **Done Uploading** to try again, "
                       "or upload the screenshots again."))
-        except (discord.NotFound, discord.HTTPException):
+        except discord.HTTPException:
             pass
 
     async def cancel(self, *, by_user: bool = False):
@@ -1620,8 +1503,7 @@ class OcrUploadSession:
     async def _timer_run(self):
         try:
             await asyncio.sleep(self.timeout_seconds)
-            if not self.finalized and not self.cancelled:
-                await self.finalize(timed_out=True)
+            await self.finalize()
         except asyncio.CancelledError:
             pass
 
@@ -1638,7 +1520,7 @@ class OcrUploadSession:
         if self.current_image_idx is not None and self.known_total_images:
             phase = "second try" if self.current_phase == 'fallback' else "reading"
             language = self._short_lang_label(self.current_lang)
-            lines.append(f"{self._progress_bar(self.current_image_idx, self.known_total_images)} "
+            lines.append(f"{ui_v2.progress_bar(self.current_image_idx, self.known_total_images)} "
                          f"**{self.current_image_idx} of {self.known_total_images}** "
                          f"{theme.processingIcon} {phase}{f' ({language})' if language else ''}…")
         else:
@@ -1654,12 +1536,6 @@ class OcrUploadSession:
         await self.render_progress()
 
     @staticmethod
-    def _progress_bar(current: int, total: int) -> str:
-        width = max(min(total, 12), 6)
-        filled = max(0, min(width, round(current / total * width))) if total else 0
-        return "▰" * filled + "▱" * (width - filled)
-
-    @staticmethod
     def _short_lang_label(lang: Optional[str]) -> str:
         if not lang:
             return ""
@@ -1667,61 +1543,41 @@ class OcrUploadSession:
 
     # --- Crash resume: snapshot parsed state after each image, restore on restart ---
     _SNAPSHOT_SKIP = {'cog', 'channel', 'progress_message', '_timer_task', '_lock',
-                      'image_attachments', 'session_view'}
+                      'image_attachments'}
 
     def _snapshot_key(self) -> str:
         return f"att:{self.channel.id}:{self.uploader_id}"
 
     def snapshot_payload(self) -> dict:
-        import datetime as _dt
-        import json as _json
         p: dict = {'channel_id': self.channel.id}
         # Kept so resume() can revive the original message instead of posting a duplicate.
         if self.progress_message is not None:
             p['progress_message_id'] = self.progress_message.id
         for k, v in self.__dict__.items():
-            if k in self._SNAPSHOT_SKIP:
-                continue
-            if isinstance(v, (_dt.date, _dt.datetime)):
-                p[k] = {'__date__': v.isoformat()}
-            elif isinstance(v, (str, int, float, bool, type(None), list, dict)):
-                try:
-                    _json.dumps(v)
-                    p[k] = v
-                except Exception:
-                    pass
+            if k not in self._SNAPSHOT_SKIP:
+                p[k] = {'__date__': v.isoformat()} if isinstance(v, date) else v
         return p
 
     def restore_payload(self, p: dict) -> None:
-        import datetime as _dt
         for k, v in p.items():
             if k == 'channel_id':
                 continue
             if isinstance(v, dict) and '__date__' in v:
-                try:
-                    v = _dt.date.fromisoformat(v['__date__'])
-                except Exception:
-                    try:
-                        v = _dt.datetime.fromisoformat(v['__date__'])
-                    except Exception:
-                        continue
+                v = date.fromisoformat(v['__date__'])
             setattr(self, k, v)
 
     def save_snapshot(self) -> None:
         if self.finalized or self.cancelled:
             # In-flight batches must not re-create a deleted snapshot (phantom recovery).
             return
-        from . import ocr_resume
         ocr_resume.save(self._snapshot_key(), 'attendance', self.snapshot_payload())
 
     def delete_snapshot(self) -> None:
-        from . import ocr_resume
         ocr_resume.delete(self._snapshot_key())
 
     async def resume(self) -> None:
         """Re-post the progress message for a session recovered after a restart."""
-        kept = len(getattr(self, 'rows', None) or []) + len(getattr(self, 'result_rows', None) or []) \
-            + len(getattr(self, 'registered_rows', None) or [])
+        kept = len(getattr(self, 'rows', [])) + len(self.result_rows) + len(self.registered_rows)
         view = _ProgressView(self, f"{theme.refreshIcon} The bot restarted. {count_text(kept, 'row')} kept. Upload the "
                                    "screenshots that are still missing, or click **Done Uploading**.")
         msg_id = getattr(self, 'progress_message_id', None)
@@ -1730,11 +1586,10 @@ class OcrUploadSession:
                 msg = await self.channel.fetch_message(msg_id)
                 await ui_v2.change(msg, view)
                 self.progress_message = msg
-                self.restart_timer()
-                return
-            except (discord.NotFound, discord.HTTPException):
+            except discord.HTTPException:
                 pass
-        self.progress_message = await ui_v2.send(self.channel, view)
+        if self.progress_message is None:
+            self.progress_message = await ui_v2.send(self.channel, view)
         self.restart_timer()
 
     def extra_progress_lines(self) -> str:
@@ -1743,8 +1598,34 @@ class OcrUploadSession:
     async def _process_attachments(self, attachments: list[discord.Attachment]):
         raise NotImplementedError
 
-    async def render_review(self, *, timed_out: bool):
-        raise NotImplementedError
+    async def _read_each(self, attachments: list[discord.Attachment], read):
+        """Yields (image bytes, await read(bytes)) for every image, skipping the ones that can't
+        be read, and keeps the progress message and the crash snapshot up to date in between."""
+        for att in attachments:
+            if self.cancelled:
+                break
+            self.current_image_idx = self.processed_images + 1
+            await self.render_progress()
+            try:
+                data = await att.read()
+                found = await read(data)
+            except Exception:
+                self.processed_images += 1
+                continue
+            yield data, found
+            self.processed_images += 1
+            await self.render_progress()
+            self.save_snapshot()
+
+    async def render_review(self, **saved_sessions):
+        """Turns the progress message into the review; `saved_sessions` as EventReviewView takes them."""
+        from .attendance_ocr_review import EventReviewView
+        view = EventReviewView(self, **saved_sessions)
+        if self.progress_message:
+            try:
+                await ui_v2.change(self.progress_message, view)
+            except discord.NotFound:
+                pass
 
 
 async def _safe_defer(interaction: discord.Interaction) -> None:
@@ -1802,7 +1683,7 @@ class _ProgressView(ui_v2.MenuLayout):
 
     async def _done(self, interaction: discord.Interaction):
         await _safe_defer(interaction)
-        await self.session.finalize(timed_out=False)
+        await self.session.finalize()
 
     async def _cancel(self, interaction: discord.Interaction):
         await _safe_defer(interaction)
@@ -1817,7 +1698,7 @@ class _ProgressView(ui_v2.MenuLayout):
             await ui_v2.change(sess.progress_message, ui_v2.notice(
                 "Nothing happened for a while. Upload the screenshots again to start over.",
                 title=f"{theme.hourglassIcon} Upload Expired"))
-        except (discord.NotFound, discord.HTTPException):
+        except discord.HTTPException:
             pass
         sess.cog.end_session(sess.channel.id, sess.uploader_id)
 
@@ -1830,52 +1711,25 @@ class PowerRankingsSession(OcrUploadSession):
     no attendance). Rows dedup by value + overlapping name across the stitched
     scroll screenshots."""
 
-    db_event_type = "power_rankings"
-    registration_value_label = "Power"   # unused — no sign-up phase
     result_value_label = "Power"
-    simple_results = True                # no registration / present-absent concept
-    power_only_snapshot = True           # Submit updates users.power, writes no attendance
+    simple_results = True
+    power_only_snapshot = True
 
-    def __init__(self, *, alliance_id: int, **kwargs):
+    def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.alliance_id = alliance_id
         self.rows: list[dict] = []
-        self.result_rows: list[dict] = []
-        self.registered_rows: list[dict] = []
         # A power snapshot reflects the roster's power right now — default to
         # today (editable via Set Date); the screens carry no event date.
         self.detected_date = datetime.now(timezone.utc).date()
-        self.detected_legion = None
-        self.detected_time = None
-        self.date_confidence = None
-        self.alliance_rank: Optional[int] = None
-        # Empty so the shared review/persist treats this as a plain result-only
-        # event (no scoreboard / battle stats / MVPs).
-        self.alliance_scores: list = []
-        self.stats: dict = {}
-        self.mvps: list = []
 
     async def _process_attachments(self, attachments: list[discord.Attachment]):
-        roster = load_alliance_roster(self.alliance_id)
-        for att in attachments:
-            if self.cancelled:
-                break
-            self.current_image_idx = self.processed_images + 1
-            await self.render_progress()
-            try:
-                data = await att.read()
-                rows, _text = await ocr_value_rows(
-                    data, roster=roster, alliance_id=self.alliance_id,
-                    parse=_parse_power_rows, progress_callback=self._phase_callback)
-            except Exception:
-                self.processed_images += 1
-                continue
+        read = functools.partial(
+            ocr_value_rows, roster=load_alliance_roster(self.alliance_id), alliance_id=self.alliance_id,
+            parse=_parse_power_rows, progress_callback=self._phase_callback)
+        async for _data, (rows, _text) in self._read_each(attachments, read):
             # Dedup by value + overlapping name (keep distinct same-power players).
             for row in rows:
                 _dedup_into(self.rows, row)
-            self.processed_images += 1
-            await self.render_progress()
-            self.save_snapshot()
         # Sorted by power desc — the canonical ranking — for the review.
         self.result_rows = [
             {"name": r["name"], "value": r["power"]}
@@ -1884,19 +1738,6 @@ class PowerRankingsSession(OcrUploadSession):
 
     def extra_progress_lines(self) -> str:
         return f"**{theme.listIcon} Players parsed so far:** `{len(self.rows)}`\n"
-
-    async def render_review(self, *, timed_out: bool):
-        from .attendance_ocr_review import EventReviewView
-        view = EventReviewView(
-            self,
-            registration_value_label=self.registration_value_label,
-            result_value_label=self.result_value_label,
-        )
-        if self.progress_message:
-            try:
-                await ui_v2.change(self.progress_message, view)
-            except discord.NotFound:
-                pass
 
 
 def _parse_power_rows(text: str) -> list[dict]:
@@ -1915,25 +1756,14 @@ def _parse_power_rows(text: str) -> list[dict]:
         rank = None
         m = _RANK_PREFIX_RE.match(chunk)
         if m:
-            try:
-                rank = int(m.group(1))
-            except ValueError:
-                rank = None
-            if rank is not None and rank > 1000:
+            rank = int(m.group(1))
+            if rank > 1000:
                 continue
             chunk = chunk[m.end():].strip()
         chunk = re.sub(r"\bR\d+\b", "", chunk)
-        tokens = [
-            t for t in chunk.split()
-            if t.lower() not in _PARSE_STOPWORDS
-            and any(c.isalpha() for c in t)
-            and len(t) >= 2
-        ]
-        if not tokens:
-            continue
         # Full trailing name (no last-3 cap), with previous-row bleed split off
         # at a garbled-number boundary.
-        name = _name_from_tokens(tokens)
+        name = _name_from_tokens([t for t in chunk.split() if _is_name_token(t)])
         if len(name) < 2:
             continue
         # `value` mirrors `power` so the shared OCR fallback merge/match (keyed on
@@ -1949,45 +1779,22 @@ class _PointsSession(OcrUploadSession):
     in one upload and routes each parsed row into `registered_rows` or
     `result_rows` by per-attachment kind detection."""
 
-    db_event_type: str = ""
-    registration_value_label: str = "Power"
-    result_value_label: str = "Points"
-
-    def __init__(self, *, alliance_id: int, **kwargs):
+    def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.alliance_id = alliance_id
-        self.registered_rows: list[dict] = []
-        self.result_rows: list[dict] = []
         self._last_kind: Optional[str] = None
-        self.detected_date = None
-        self.detected_legion = None
-        self.detected_time: Optional[str] = None
-        self.date_confidence = None
-        self.alliance_rank: Optional[int] = None
-        self.alliance_scores: list[dict] = []
-        self.stats: dict[str, int] = {}
-        self.mvps: list[dict] = []
 
     async def _process_attachments(self, attachments: list[discord.Attachment]):
         from . import bear_track
         roster = load_alliance_roster(self.alliance_id)
-        for att in attachments:
-            if self.cancelled:
-                break
-            self.current_image_idx = self.processed_images + 1
-            await self.render_progress()
-            try:
-                data = await att.read()
-                await self._phase_callback('ocr', bear_track.DEFAULT_OCR_LANG)
-                blocks = await bear_track.ocr_bytes_with_boxes(
-                    data, lang=bear_track.DEFAULT_OCR_LANG)
-                text = " ".join(t for t, _ in blocks)
-            except Exception:
-                self.processed_images += 1
-                continue
 
+        async def read(data):
+            await self._phase_callback('ocr', bear_track.DEFAULT_OCR_LANG)
+            return await bear_track.ocr_bytes_with_boxes(data, lang=bear_track.DEFAULT_OCR_LANG)
+
+        async for data, blocks in self._read_each(attachments, read):
+            text = " ".join(t for t, _ in blocks)
             # Scroll pages match no fingerprint — inherit the last classified kind.
-            kind = detect_kind(self.db_event_type, text)
+            kind = detect_kind(self.event_type, text)
             if kind is None:
                 kind = self._last_kind or "result"
             else:
@@ -1997,64 +1804,44 @@ class _PointsSession(OcrUploadSession):
                 d = extract_header_date(text)
                 if d:
                     self.detected_date, self.date_confidence = resolve_event_date(
-                        d, self.db_event_type, registration=(kind == "registration"))
+                        d, self.event_type, registration=(kind == "registration"))
             if self.detected_legion is None:
                 self.detected_legion = extract_legion(text)
 
-            target = self.result_rows if kind == "result" else self.registered_rows
-            header_page = False
+            target = self.registered_rows
             if kind == "result":
-                self._merge_result_metadata(text, blocks=blocks)
-                header_page = _is_result_header_page(text)
-            # Header pages would yield bogus rows from alliance-level totals.
-            if not header_page:
-                # Multi-language fallback so non-Latin names (e.g. Arabic) read
-                # correctly instead of OCRing as garbage that splits one player
-                # into duplicate unmatched rows across overlapping screenshots.
-                # Tail 0-capture only for results (0 = absent); registration CP is
-                # always present so a tail row there is just a misread, not a 0.
-                parse = (lambda t: _parse_player_value_rows(t, capture_tail=True)) \
-                    if kind == "result" else _parse_player_value_rows
-                try:
-                    rows, _ = await ocr_value_rows(
-                        data, roster=roster, alliance_id=self.alliance_id,
-                        parse=parse, primary_text=text, progress_callback=self._phase_callback)
-                except Exception:
-                    rows = parse(text)
-                for row in rows:
-                    _dedup_into(target, row)
-            self.processed_images += 1
-            await self.render_progress()
-            self.save_snapshot()
+                target = self.result_rows
+                self._merge_result_metadata(text, blocks)
+                # Header pages would yield bogus rows from alliance-level totals.
+                if _is_result_header_page(text):
+                    continue
+            # Multi-language fallback so non-Latin names (e.g. Arabic) read
+            # correctly instead of OCRing as garbage that splits one player
+            # into duplicate unmatched rows across overlapping screenshots.
+            # Tail 0-capture only for results (0 = absent); registration CP is
+            # always present so a tail row there is just a misread, not a 0.
+            parse = functools.partial(_parse_player_value_rows, capture_tail=kind == "result")
+            try:
+                rows, _ = await ocr_value_rows(
+                    data, roster=roster, alliance_id=self.alliance_id,
+                    parse=parse, primary_text=text, progress_callback=self._phase_callback)
+            except Exception:
+                rows = parse(text)
+            for row in rows:
+                _dedup_into(target, row)
 
-    def _merge_result_metadata(self, text: str, blocks: Optional[list] = None):
+    def _merge_result_metadata(self, text: str, blocks: list):
         """Capture alliance rank / scoreboard / stats / MVPs from a result-mail header."""
         if self.alliance_rank is None:
             m = _ALLIANCE_RANK_RE.search(text)
-            if m:
-                try:
-                    self.alliance_rank = int(m.group(1))
-                except ValueError:
-                    pass
-            else:
-                # Foundry has no "ranked No. N" — derive 1/2 from win/loss wording.
-                self.alliance_rank = _foundry_rank_from_outcome(text)
+            # Foundry has no "ranked No. N" — derive 1/2 from win/loss wording.
+            self.alliance_rank = int(m.group(1)) if m else _foundry_rank_from_outcome(text)
         if not self.alliance_scores:
-            scoreboard = []
-            if blocks:
-                scoreboard = _parse_alliance_scoreboard_spatial(blocks)
-            if not scoreboard:
-                scoreboard = _parse_alliance_scoreboard(text)
-            if scoreboard:
-                self.alliance_scores = scoreboard
+            self.alliance_scores = _parse_alliance_scoreboard_spatial(blocks) or _parse_alliance_scoreboard(text)
         if not self.stats:
-            parsed_stats = _parse_stats_panel(text)
-            if parsed_stats:
-                self.stats = parsed_stats
+            self.stats = _parse_stats_panel(text)
         if not self.mvps:
-            parsed_mvps = _parse_mvps(text)
-            if parsed_mvps:
-                self.mvps = parsed_mvps
+            self.mvps = _parse_mvps(text)
 
     def extra_progress_lines(self) -> str:
         # Order: event identity first (legion / date / rank), then row counts —
@@ -2073,65 +1860,41 @@ class _PointsSession(OcrUploadSession):
             bits.append(f"**{theme.listIcon} Results:** `{len(self.result_rows)}`")
         return "\n".join(bits) + "\n" if bits else ""
 
-    async def render_review(self, *, timed_out: bool):
-        from .attendance_ocr_review import EventReviewView
-
+    async def render_review(self):
         # Enrichment paths: re-uploading a CLOSED session, OR uploading
         # registration AFTER the result already closed the event (out-of-order)
         # — both merge into that session. Uploading the result that closes an
         # OPEN registration is the common in-order workflow.
-        existing_closed_id = (
-            _find_closed_session(
-                event_type=self.db_event_type,
-                event_date=self.detected_date,
-                event_subtype=self.detected_legion,
-                alliance_id=self.alliance_id,
-            ) if (self.result_rows or self.registered_rows) else None
-        )
-        existing_open_id = None
-        if existing_closed_id is None and self.result_rows:
-            existing_open_id = _find_open_session(
-                event_type=self.db_event_type,
-                event_date=self.detected_date,
-                event_subtype=self.detected_legion,
-                alliance_id=self.alliance_id,
-            )
+        event = {"event_type": self.event_type, "event_date": self.detected_date,
+                 "event_subtype": self.detected_legion, "alliance_id": self.alliance_id}
+        closed_id = open_id = None
+        if self.result_rows or self.registered_rows:
+            closed_id = _find_closed_session(**event)
+        if closed_id is None and self.result_rows:
+            open_id = _find_open_session(**event)
 
-        if existing_closed_id:
-            self._merge_existing(_load_existing_session_data(existing_closed_id))
-        elif existing_open_id:
-            self._merge_open_registration(_load_existing_session_data(existing_open_id))
+        if closed_id:
+            self._merge_existing(_load_existing_session_data(closed_id))
+        elif open_id:
+            self._merge_open_registration(_load_existing_session_data(open_id))
+        await super().render_review(existing_session_id=closed_id, enriching_open_session_id=open_id)
 
-        view = EventReviewView(
-            self,
-            registration_value_label=self.registration_value_label,
-            result_value_label=self.result_value_label,
-            existing_session_id=existing_closed_id,
-            enriching_open_session_id=existing_open_id,
-        )
-        if self.progress_message:
-            try:
-                await ui_v2.change(self.progress_message, view)
-            except discord.NotFound:
-                pass
+    def _fill_event_info(self, existing: dict):
+        """Takes over the saved header fields that these screenshots didn't show."""
+        for attribute, key in (("alliance_rank", "alliance_rank"), ("detected_time", "event_time"),
+                               ("detected_date", "event_date"), ("detected_legion", "event_subtype")):
+            if getattr(self, attribute) is None:
+                setattr(self, attribute, existing[key])
 
     def _merge_existing(self, existing: dict):
         """Overlay newly-OCR'd data on top of an existing CLOSED session's data; new wins."""
-        if self.alliance_rank is None:
-            self.alliance_rank = existing.get("alliance_rank")
-        if self.detected_time is None:
-            self.detected_time = existing.get("event_time")
-        if self.detected_date is None:
-            self.detected_date = existing.get("event_date")
-        if self.detected_legion is None:
-            self.detected_legion = existing.get("event_subtype")
-
+        self._fill_event_info(existing)
         if not self.alliance_scores:
-            self.alliance_scores = existing.get("alliance_scores", [])
+            self.alliance_scores = existing["alliance_scores"]
         if not self.stats:
-            self.stats = existing.get("stats", {})
+            self.stats = existing["stats"]
         if not self.mvps:
-            self.mvps = existing.get("mvps", [])
+            self.mvps = existing["mvps"]
 
         merged = list(self.result_rows)
         seen_fids = {r["fid"] for r in self.result_rows if r.get("fid")}
@@ -2139,45 +1902,34 @@ class _PointsSession(OcrUploadSession):
             _normalize_for_match(r.get("name") or "")
             for r in self.result_rows if not r.get("fid")
         }
-        for r in existing.get("rows", []):
-            fid = r.get("fid")
-            name_key = _normalize_for_match(r.get("name") or "")
+        for r in existing["rows"]:
+            fid = r["fid"]
+            name_key = _normalize_for_match(r["name"])
             if fid and fid in seen_fids:
                 continue
             if not fid and name_key in seen_names:
                 continue
-            merged.append({"name": r.get("name") or "", "value": int(r.get("value") or 0)})
+            merged.append({"name": r["name"], "value": r["value"]})
         self.result_rows = merged
 
     def _merge_open_registration(self, existing: dict):
         """A result mail for an event with registration already on file: pull the
         registered roster + header fields from the DB so the review is complete
         and submit closes that session instead of forking a parallel one."""
-        if self.alliance_rank is None:
-            self.alliance_rank = existing.get("alliance_rank")
-        if self.detected_time is None:
-            self.detected_time = existing.get("event_time")
-        if self.detected_date is None:
-            self.detected_date = existing.get("event_date")
-        if self.detected_legion is None:
-            self.detected_legion = existing.get("event_subtype")
-
+        self._fill_event_info(existing)
         if not self.registered_rows:
             self.registered_rows = [
-                {"name": r.get("name") or "", "value": int(r.get("value") or 0)}
-                for r in existing.get("registered_rows", [])
+                {"name": r["name"], "value": r["value"]}
+                for r in existing["registered_rows"]
             ]
 
 
 class FoundryBattleSession(_PointsSession):
-    db_event_type = "foundry_battle"
     registration_value_label = "Combat Power"
     result_value_label = "Personal Arsenal Points"
 
 
 class CanyonClashSession(_PointsSession):
-    db_event_type = "canyon_clash"
-    registration_value_label = "Power"
     result_value_label = "Personal Points"
 
 
@@ -2205,42 +1957,14 @@ class AllianceShowdownSession(OcrUploadSession):
     the shared review (result-only) for the same fix-at-upload + edit-later
     lifecycle as Foundry/Canyon."""
 
-    db_event_type = "alliance_showdown"
-    registration_value_label = "Power"        # unused — Showdown has no sign-up phase
     result_value_label = "Showdown Points"
-    simple_results = True                      # no registration / present-absent concept
-
-    def __init__(self, *, alliance_id: int, **kwargs):
-        super().__init__(**kwargs)
-        self.alliance_id = alliance_id
-        self.registered_rows: list[dict] = []
-        self.result_rows: list[dict] = []
-        self.detected_date = None
-        self.detected_legion = None
-        self.detected_time = None
-        self.date_confidence = None
-        self.alliance_rank: Optional[int] = None
-        # Empty so the shared review/persist treats this as a plain result-only
-        # event (no scoreboard / battle stats / MVPs).
-        self.alliance_scores: list = []
-        self.stats: dict = {}
-        self.mvps: list = []
+    simple_results = True
 
     async def _process_attachments(self, attachments: list[discord.Attachment]):
-        roster = load_alliance_roster(self.alliance_id)
-        for att in attachments:
-            if self.cancelled:
-                break
-            self.current_image_idx = self.processed_images + 1
-            await self.render_progress()
-            try:
-                data = await att.read()
-                rows, text = await ocr_value_rows(
-                    data, roster=roster, alliance_id=self.alliance_id,
-                    progress_callback=self._phase_callback)
-            except Exception:
-                self.processed_images += 1
-                continue
+        read = functools.partial(
+            ocr_value_rows, roster=load_alliance_roster(self.alliance_id), alliance_id=self.alliance_id,
+            progress_callback=self._phase_callback)
+        async for _data, (rows, text) in self._read_each(attachments, read):
             if self.detected_date is None:
                 d = extract_header_date(text)
                 if d:
@@ -2249,28 +1973,12 @@ class AllianceShowdownSession(OcrUploadSession):
             # not an alliance-vs-alliance rank — irrelevant, so we don't capture it.
             for row in rows:
                 _dedup_into(self.result_rows, row)
-            self.processed_images += 1
-            await self.render_progress()
-            self.save_snapshot()
 
     def extra_progress_lines(self) -> str:
         bits = [f"**{theme.listIcon} Players parsed:** `{len(self.result_rows)}`"]
         if self.detected_date:
             bits.append(f"**{theme.calendarIcon} Event date:** `{self.detected_date.isoformat()}`")
         return "\n".join(bits) + "\n"
-
-    async def render_review(self, *, timed_out: bool):
-        from .attendance_ocr_review import EventReviewView
-        view = EventReviewView(
-            self,
-            registration_value_label=self.registration_value_label,
-            result_value_label=self.result_value_label,
-        )
-        if self.progress_message:
-            try:
-                await ui_v2.change(self.progress_message, view)
-            except discord.NotFound:
-                pass
 
 
 # ── factory ───────────────────────────────────────────────────────────────

@@ -16,9 +16,10 @@ from .alliance import STATE_CHECK_UNAVAILABLE
 from .alliance_api_sync import TROOP_COLUMNS, TROOPS
 from .alliance_member_edit import BulkMemberEditModal, MemberEditModal, build_prefill, is_placeholder_name
 from .alliance_member_operations import (
-    alliance_name_of, import_member_file, parse_member_ids, post_member_action, state_skip_line, transfer_members,
+    import_member_file, parse_member_ids, post_member_action, state_skip_line, transfer_members,
 )
-from .alliance_menu import alliance_options, may_manage
+from .alliance_menu import AllianceLayout, alliance_options, may_manage
+from .db_helpers import alliance_name_of
 from .bear_track import _isolate_rtl, _ltr_line
 from .bot_level_mapping import format_furnace_level
 from .permission_handler import PermissionManager
@@ -174,19 +175,15 @@ class ImportMembersModal(discord.ui.Modal, title="Import Members"):
             interaction, *await import_member_file(self.view.cog, interaction, self.view.alliance_id, text))
 
 
-class ManageMembersView(ui_v2.MenuLayout):
+class ManageMembersView(AllianceLayout):
     """The member list of one alliance: filter, sort and pick members, then change them."""
 
     PAGE_SIZE = 15
 
     def __init__(self, cog, user_id: int, guild_id: int | None, alliance_id: int, alliance_name: str, *,
                  player_sync: bool = False):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.original_user_id = user_id
+        super().__init__(user_id, alliance_id, cog, alliance_name)
         self.guild_id = guild_id
-        self.alliance_id = alliance_id
-        self.alliance_name = alliance_name
         self.player_sync = player_sync
         self.can_transfer = len(alliance_options(user_id, guild_id)) > 1
         self.page = 0
@@ -195,9 +192,6 @@ class ManageMembersView(ui_v2.MenuLayout):
         self.only_unnamed = False
         self.picked: set[int] = set()
         self._build()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await super().interaction_check(interaction) and await may_manage(interaction, self.alliance_id)
 
     # --- The list ---
 
@@ -359,9 +353,6 @@ class ManageMembersView(ui_v2.MenuLayout):
     async def _on_unnamed(self, interaction: discord.Interaction):
         self.only_unnamed, self.page = not self.only_unnamed, 0
         await self.refresh(interaction)
-
-    async def _back(self, interaction: discord.Interaction):
-        await self.cog.bot.get_cog("MainMenu").show_alliance_hub(interaction, self.alliance_id)
 
     # --- Picking members ---
 
@@ -686,7 +677,8 @@ class ExportMembersView(ui_v2.MenuLayout):
         self.members = members
         self.name = name
         self.alliance = self.ALL
-        self.columns = [key for key in EXPORT_COLUMNS if members is None or key != "alliance"]
+        self.offered = [key for key in EXPORT_COLUMNS if members is None or key != "alliance"]
+        self.columns = self.offered
         self.file_type = "csv"
         self.page = 0
         self._build()
@@ -695,7 +687,6 @@ class ExportMembersView(ui_v2.MenuLayout):
         everyone = discord.SelectOption(label="All alliances", value=self.ALL, emoji=theme.globeIcon or None,
                                         default=self.alliance == self.ALL)
         picked = None if self.alliance == self.ALL else int(self.alliance)
-        offered = [key for key in EXPORT_COLUMNS if self.members is None or key != "alliance"]
         self.show(
             ui_v2.header(theme.exportIcon, "Export Members"),
             *([ui_v2.text(notice)] if notice else []),
@@ -707,7 +698,7 @@ class ExportMembersView(ui_v2.MenuLayout):
             ui_v2.text(f"{theme.listIcon} **Columns**"),
             ui_v2.select("Pick the columns…", [
                 discord.SelectOption(label=EXPORT_COLUMNS[key][0], value=key, default=key in self.columns)
-                for key in offered], self._pick_columns, max_values=len(offered)),
+                for key in self.offered], self._pick_columns, max_values=len(self.offered)),
             ui_v2.text(f"{theme.documentIcon} **File type**"),
             ui_v2.select("File type", [
                 discord.SelectOption(label="CSV", value="csv", description="For Excel, Google Sheets and Import",
@@ -769,24 +760,17 @@ class ExportMembersView(ui_v2.MenuLayout):
 
 # --- Power Rankings ---
 
-class PowerRankingsView(ui_v2.MenuLayout):
+class PowerRankingsView(AllianceLayout):
     """The members of one alliance, strongest first."""
 
     PAGE_SIZE = 20
 
     def __init__(self, cog, user_id: int, alliance_id: int, alliance_name: str):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.original_user_id = user_id
-        self.alliance_id = alliance_id
-        self.alliance_name = alliance_name
+        super().__init__(user_id, alliance_id, cog, alliance_name)
         self.members = sorted(load_members(alliance_id), key=lambda m: (-(m["power"] or 0), _name(m)))
         self.changes = alliance_power_changes.latest_deltas([m["fid"] for m in self.members], "power")
         self.page = 0
         self._build()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await super().interaction_check(interaction) and await may_manage(interaction, self.alliance_id)
 
     def _row(self, number: int, member: dict) -> str:
         line = f"**{number}\\. {_isolate_rtl(member['nickname'] or '(no name)')}** · "
@@ -821,9 +805,6 @@ class PowerRankingsView(ui_v2.MenuLayout):
             self._build()
             await self.display(interaction)
         return go
-
-    async def _back(self, interaction: discord.Interaction):
-        await self.cog.bot.get_cog("MainMenu").show_alliance_hub(interaction, self.alliance_id)
 
 
 def updated_text(timestamp: str | None) -> str:

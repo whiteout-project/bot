@@ -2,20 +2,14 @@
 
 import discord
 import sqlite3
-import logging
+from contextlib import closing
 
 from . import ui_v2
-from .pimp_my_bot import theme, menu_timeout, confirm_timeout, plural
+from .pimp_my_bot import theme, menu_timeout, plural
 from .permission_handler import PermissionManager
-
-logger = logging.getLogger('gift')
 
 DEFAULT_TEST_FID = "45379845"
 
-
-# ---------------------------------------------------------------------------
-# Standalone functions (converted from cog methods: self -> cog)
-# ---------------------------------------------------------------------------
 
 async def update_test_fid(cog, new_fid, kid=None):
     """Set the test ID and its state (needed for redemption/validation)."""
@@ -24,23 +18,12 @@ async def update_test_fid(cog, new_fid, kid=None):
             "INSERT INTO test_fid_settings (test_fid, kid) VALUES (?, ?)", (new_fid, kid))
         cog.settings_conn.commit()
         cog.logger.info(f"Test ID updated to {new_fid} (state {kid})")
-        return True
-
-    except sqlite3.Error as db_err:
-        cog.logger.exception(f"Database error updating test ID: {db_err}")
-        return False
     except Exception as e:
-        cog.logger.exception(f"Unexpected error updating test ID: {e}")
-        return False
+        cog.logger.exception(f"Error updating test ID: {e}")
 
 
 def get_test_fid(cog):
-    """
-    Get the current test ID from the database.
-
-    Returns:
-        str: The current test ID, or DEFAULT_TEST_FID if not found
-    """
+    """The configured test ID, or DEFAULT_TEST_FID without one."""
     try:
         cog.settings_cursor.execute("SELECT test_fid FROM test_fid_settings ORDER BY id DESC LIMIT 1")
         result = cog.settings_cursor.fetchone()
@@ -51,53 +34,33 @@ def get_test_fid(cog):
 
 
 async def get_validation_fid(cog):
-    """Get the best available ID for gift code validation.
+    """(ID, source) to validate gift codes with: the configured test ID ('test_fid'), else a random
+    alliance member ('alliance_member'), else DEFAULT_TEST_FID ('default')."""
+    # A configured test ID is used as-is; a bad/kid-less one just yields NO_STATE
+    # during validation, which rotates to member FIDs.
+    test_fid = get_test_fid(cog)
+    if test_fid != DEFAULT_TEST_FID:
+        cog.logger.info(f"Using configured test ID for validation: {test_fid}")
+        return test_fid, 'test_fid'
 
-    Hierarchy:
-    1. Configured test ID (if valid)
-    2. Random alliance member ID (if no test ID)
-    3. DEFAULT_TEST_FID as fallback
-
-    Returns:
-        tuple: (fid, source) where source is 'test_fid', 'alliance_member', or 'default'
-    """
     try:
-        # First try: Use configured test ID if it's valid
-        test_fid = get_test_fid(cog)
-
-        # Check if test ID is actually configured (not default)
-        cog.settings_cursor.execute("SELECT test_fid FROM test_fid_settings ORDER BY id DESC LIMIT 1")
-        result = cog.settings_cursor.fetchone()
-
-        if result and result[0] != DEFAULT_TEST_FID:
-            # A configured test ID is used as-is; a bad/kid-less one just yields NO_STATE
-            # during validation, which rotates to member FIDs.
-            cog.logger.info(f"Using configured test ID for validation: {test_fid}")
-            return test_fid, 'test_fid'
-
-        # Second try: Use a random alliance member
-        with sqlite3.connect('db/users.sqlite') as users_conn:
-            users_cursor = users_conn.cursor()
-            users_cursor.execute("""
+        with closing(sqlite3.connect('db/users.sqlite')) as users_conn:
+            member = users_conn.execute("""
                 SELECT fid, nickname FROM users
                 WHERE alliance IS NOT NULL AND alliance != ''
                 ORDER BY RANDOM()
                 LIMIT 1
-            """)
-            member = users_cursor.fetchone()
-
-            if member:
-                fid, nickname = member
-                cog.logger.info(f"Using alliance member ID for validation: {fid} ({nickname})")
-                return fid, 'alliance_member'
-
-        # Third try: Fall back to default ID
-        cog.logger.info(f"No alliance members found, using default ID for validation: {DEFAULT_TEST_FID}")
-        return DEFAULT_TEST_FID, 'default'
-
+            """).fetchone()
     except Exception as e:
         cog.logger.exception(f"Error in get_validation_fid: {e}")
         return DEFAULT_TEST_FID, 'default'
+
+    if member:
+        fid, nickname = member
+        cog.logger.info(f"Using alliance member ID for validation: {fid} ({nickname})")
+        return fid, 'alliance_member'
+    cog.logger.info(f"No alliance members found, using default ID for validation: {DEFAULT_TEST_FID}")
+    return DEFAULT_TEST_FID, 'default'
 
 
 def redemption_stats(cog) -> str:
@@ -106,7 +69,7 @@ def redemption_stats(cog) -> str:
     ok, failed = stats["server_validation_success"], stats["server_validation_failure"]
     rate = f" · `{ok / (ok + failed) * 100:.1f}%` passed" if ok + failed else ""
     return (f"{theme.chartIcon} **Redemptions since the bot started**\n"
-            f"`{stats.get('redemption_submissions', 0)}` sent · {theme.verifiedIcon} `{ok}` · "
+            f"`{stats['redemption_submissions']}` sent · {theme.verifiedIcon} `{ok}` · "
             f"{theme.deniedIcon} `{failed}`{rate}")
 
 
@@ -115,10 +78,8 @@ def clear_test_fid(cog):
     try:
         cog.settings_cursor.execute("DELETE FROM test_fid_settings")
         cog.settings_conn.commit()
-        return True
     except Exception as e:
         cog.logger.exception(f"Error clearing test ID: {e}")
-        return False
 
 
 async def show_settings_menu(cog, interaction: discord.Interaction):
@@ -144,27 +105,20 @@ async def show_redemption_priority(cog, interaction: discord.Interaction):
     await RedemptionPriorityView(cog, interaction.user.id, alliances).display(interaction)
 
 
-# ---------------------------------------------------------------------------
-# View and Modal classes (kept as-is, they use self.cog internally)
-# ---------------------------------------------------------------------------
-
 class TestIDModal(discord.ui.Modal, title="Set Test ID"):
     def __init__(self, cog):
         super().__init__()
         self.cog = cog
 
-        try:
-            self.cog.settings_cursor.execute("SELECT test_fid, kid FROM test_fid_settings ORDER BY id DESC LIMIT 1")
-            result = self.cog.settings_cursor.fetchone()
-            current_fid = result[0] if result and result[0] != DEFAULT_TEST_FID else ""
-            current_kid = str(result[1]) if result and result[0] != DEFAULT_TEST_FID and result[1] is not None else ""
-        except Exception:
-            current_fid = current_kid = ""
+        cog.settings_cursor.execute("SELECT test_fid, kid FROM test_fid_settings ORDER BY id DESC LIMIT 1")
+        fid, kid = cog.settings_cursor.fetchone() or (DEFAULT_TEST_FID, None)
+        if fid == DEFAULT_TEST_FID:
+            fid, kid = "", None
 
         self.test_fid = discord.ui.TextInput(
             label="Player ID (blank = rotate members)",
             placeholder="Leave blank to validate with random alliance members",
-            default=current_fid,
+            default=fid,
             required=False,
             max_length=20
         )
@@ -172,7 +126,7 @@ class TestIDModal(discord.ui.Modal, title="Set Test ID"):
         self.test_kid = discord.ui.TextInput(
             label="State # (required when an ID is set)",
             placeholder="The state this player ID is in",
-            default=current_kid,
+            default="" if kid is None else str(kid),
             required=False,
             max_length=10
         )
@@ -217,17 +171,18 @@ class SettingsMenuView(ui_v2.MenuLayout):
 
     def _build(self, notice: str = ""):
         test_id = get_test_fid(self.cog)
-        fixed = test_id and test_id != DEFAULT_TEST_FID
+        fixed = test_id != DEFAULT_TEST_FID
         primary, danger = discord.ButtonStyle.primary, discord.ButtonStyle.danger
         locked = not self.is_global
         self.show(
             ui_v2.header(theme.settingsIcon, "Gift Code Settings"),
             *([ui_v2.text(notice)] if notice else []),
             ui_v2.open_row(theme.allianceIcon, "Alliance Settings",
-                           "Automatic redemption, gift code channel and results", self._alliances),
+                           "Automatic redemption, gift code channel and results",
+                           self.cog.show_alliance_settings),
             ui_v2.separator(),
             ui_v2.setting_row(theme.chartIcon, "Redemption Priority", "Which alliances redeem first",
-                              ui_v2.button("Open", self._priority, style=primary, disabled=locked)),
+                              ui_v2.button("Open", self.cog.show_redemption_priority, style=primary, disabled=locked)),
             ui_v2.setting_row(theme.fidIcon, "Test ID",
                               f"New codes are tried on player {test_id}" if fixed
                               else "New codes are tried on a random member",
@@ -237,22 +192,13 @@ class SettingsMenuView(ui_v2.MenuLayout):
             ui_v2.separator(),
             ui_v2.text(redemption_stats(self.cog)),
             ui_v2.separator(),
-            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
-
-    async def _alliances(self, interaction: discord.Interaction):
-        await self.cog.show_alliance_settings(interaction)
-
-    async def _priority(self, interaction: discord.Interaction):
-        await self.cog.show_redemption_priority(interaction)
+            ui_v2.row(ui_v2.button("Back", self.cog.show_gift_menu, emoji=theme.backIcon)))
 
     async def _test_id(self, interaction: discord.Interaction):
         await interaction.response.send_modal(TestIDModal(self.cog))
 
     async def _clear(self, interaction: discord.Interaction):
         await ClearCacheConfirmView(self.cog, self.original_user_id).display(interaction)
-
-    async def _back(self, interaction: discord.Interaction):
-        await self.cog.show_gift_menu(interaction)
 
 
 class RedemptionPriorityView(ui_v2.MenuLayout):
@@ -286,7 +232,7 @@ class RedemptionPriorityView(ui_v2.MenuLayout):
             *ui_v2.paged_select("Pick an alliance to move…", options, self._pick, self.page, self._turn,
                                 name="Alliances", empty="No alliances"),
             ui_v2.separator(),
-            ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
+            ui_v2.row(ui_v2.button("Back", self.cog.show_settings_menu, emoji=theme.backIcon),
                       ui_v2.button("Move Up", self._up, emoji=theme.upIcon, style=primary, disabled=position <= 0),
                       ui_v2.button("Move Down", self._down, emoji=theme.downIcon, style=primary,
                                    disabled=position in (-1, last))))
@@ -323,27 +269,14 @@ class RedemptionPriorityView(ui_v2.MenuLayout):
         self.cog.conn.commit()
         await self.refresh(interaction)
 
-    async def _back(self, interaction: discord.Interaction):
-        await self.cog.show_settings_menu(interaction)
 
-
-class ClearCacheConfirmView(ui_v2.MenuLayout):
+class ClearCacheConfirmView(ui_v2.ConfirmPage):
     def __init__(self, cog, original_user_id):
-        super().__init__(timeout=confirm_timeout())
+        super().__init__("Clear Redemption Records",
+                         "This deletes the record of who redeemed which gift code, for **every alliance**. "
+                         "Members can then redeem every code again. This can't be undone.",
+                         "Clear Records", self._clear, cog.show_settings_menu, user_id=original_user_id)
         self.cog = cog
-        self.original_user_id = original_user_id
-        self.show(
-            ui_v2.header(theme.warnIcon, "Clear Redemption Records"),
-            ui_v2.text("This deletes the record of who redeemed which gift code, for **every alliance**. "
-                       "Members can then redeem every code again. This can't be undone."),
-            ui_v2.separator(),
-            ui_v2.row(ui_v2.button("Back", self._cancel, emoji=theme.backIcon),
-                      ui_v2.button("Clear Records", self._clear, emoji=theme.trashIcon,
-                                   style=discord.ButtonStyle.danger)),
-            color=theme.emColor2)
-
-    async def _cancel(self, interaction: discord.Interaction):
-        await self.cog.show_settings_menu(interaction)
 
     async def _clear(self, interaction: discord.Interaction):
         try:

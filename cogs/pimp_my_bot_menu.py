@@ -30,7 +30,7 @@ class ThemeMenuView(ui_v2.MenuLayout):
         self.cog = cog
         self.original_user_id = original_user_id
         self.guild_id = guild_id
-        self.selected = selected or theme.get_server_theme_name(guild_id)
+        self.selected = selected or cog.server_theme(guild_id)
         self.page = None
         self._build(notice)
 
@@ -38,9 +38,10 @@ class ThemeMenuView(ui_v2.MenuLayout):
         is_global_admin = PermissionManager.is_admin(self.original_user_id)[1]
         themes = self.cog.list_themes()
         names = [name for name, _, _ in themes]
+        global_theme = next((name for name, is_active, _ in themes if is_active), "default")
+        self.selected = self.selected or global_theme
         if self.selected not in names:
             self.selected = "default"
-        global_theme = next((name for name, is_active, _ in themes if is_active), "default")
         server_theme = self.cog.server_theme(self.guild_id)
         can_edit = self.cog.can_edit_theme(self.selected, self.original_user_id, self.guild_id)
         if self.page is None:  # open on the page with the theme in use

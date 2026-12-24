@@ -10,6 +10,7 @@ import logging
 from contextlib import closing
 from . import ui_v2
 from .alliance_menu import may_manage
+from .db_helpers import add_missing_columns
 from .pimp_my_bot import count_text, theme
 
 logger = logging.getLogger('alliance')
@@ -114,18 +115,28 @@ def delete_alliance_data(alliance_id: int) -> tuple[int, list]:
     return members, id_channels
 
 
-class Alliance(commands.Cog):
-    def __init__(self, bot, conn):
-        self.bot = bot
-        self.conn = conn
+def make_first_admin(user_id: int) -> bool:
+    """Makes this person the Global Admin when the bot has no admins yet."""
+    with closing(sqlite3.connect('db/settings.sqlite', timeout=30.0)) as conn, conn:
+        if conn.execute("SELECT 1 FROM admin LIMIT 1").fetchone():
+            return False
+        conn.execute("INSERT INTO admin (id, is_initial) VALUES (?, 1)", (user_id,))
+        return True
 
+
+def is_stored_admin(user_id: int) -> bool:
+    with closing(sqlite3.connect('db/settings.sqlite', timeout=30.0)) as conn:
+        return conn.execute("SELECT 1 FROM admin WHERE id = ?", (user_id,)).fetchone() is not None
+
+
+class Alliance(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
         self._create_table()
-        self._check_and_add_column()
 
     def _create_table(self):
-        with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
+        with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as conn, conn:
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS alliance_list (
                     alliance_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT UNIQUE NOT NULL,
@@ -133,106 +144,48 @@ class Alliance(commands.Cog):
                     kid INTEGER
                 )
             """)
-            conn.commit()
-
-    def _check_and_add_column(self):
-        with sqlite3.connect('db/alliance.sqlite', timeout=30.0) as conn:
-            cursor = conn.cursor()
-            cursor.execute("PRAGMA table_info(alliance_list)")
-            columns = [info[1] for info in cursor.fetchall()]
-            if "discord_server_id" not in columns:
-                cursor.execute("ALTER TABLE alliance_list ADD COLUMN discord_server_id INTEGER")
-                conn.commit()
-            # Per-alliance state lock. NULL = no restriction (legacy behaviour).
-            if "kid" not in columns:
-                cursor.execute("ALTER TABLE alliance_list ADD COLUMN kid INTEGER")
-                conn.commit()
-
-    async def cog_unload(self):
-        """Close the database connection when the cog is unloaded."""
-        if getattr(self, 'conn', None) is not None:
-            try:
-                self.conn.close()
-            except Exception:
-                pass
+            # kid is the home state, NULL when it isn't set.
+            add_missing_columns(conn, "alliance_list", {"discord_server_id": "INTEGER", "kid": "INTEGER"})
 
     @app_commands.command(name="settings", description="Open settings menu.")
     async def settings(self, interaction: discord.Interaction):
         try:
-            if interaction.guild is not None: # Check bot permissions only if in a guild
-                perm_check = interaction.guild.me
-                if perm_check is None or not perm_check.guild_permissions.administrator:
-                    await interaction.response.send_message(
-                        f"Beeb boop {theme.robotIcon} I need **Administrator** permissions to function. "
-                        "Go to server settings --> Roles --> find my role --> scroll down and turn on Administrator", 
-                        ephemeral=True
-                    )
-                    return
-                
-            with sqlite3.connect('db/settings.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM admin")
-                admin_count = cursor.fetchone()[0]
+            me = interaction.guild.me if interaction.guild else None
+            if interaction.guild and not (me and me.guild_permissions.administrator):
+                await interaction.response.send_message(
+                    f"Beeb boop {theme.robotIcon} I need **Administrator** permissions to function. "
+                    "Go to server settings --> Roles --> find my role --> scroll down and turn on Administrator",
+                    ephemeral=True)
+                return
 
-            user_id = interaction.user.id
-
-            if admin_count == 0:
-                with sqlite3.connect('db/settings.sqlite', timeout=30.0) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("""
-                        INSERT INTO admin (id, is_initial)
-                        VALUES (?, 1)
-                    """, (user_id,))
-                    conn.commit()
-
+            first_time = make_first_admin(interaction.user.id)
+            if first_time:
                 await interaction.response.send_message(view=ui_v2.post(
                     f"{theme.newIcon} First Time Setup",
                     f"The bot had no admins yet, so **{interaction.user.name}** is now its Global Admin.\n"
                     "The Settings Menu opens in a moment."), ephemeral=True)
-                
                 await asyncio.sleep(3)
-                
-            with sqlite3.connect('db/settings.sqlite', timeout=30.0) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT id, is_initial FROM admin WHERE id = ?", (user_id,))
-                admin = cursor.fetchone()
 
-            if admin is None:
+            if not is_stored_admin(interaction.user.id):
                 await interaction.response.send_message(
-                    "You do not have permission to access this menu.",
-                    ephemeral=True
-                )
+                    "You do not have permission to access this menu.", ephemeral=True)
                 return
 
-            # Delegate to MainMenu cog for the actual menu display
-            main_menu_cog = self.bot.get_cog("MainMenu")
-            if main_menu_cog:
-                if admin_count == 0:
-                    # First time setup - need to send initial response then show menu
-                    await main_menu_cog.show_main_menu(interaction)
-                else:
-                    # Normal flow - send menu as initial response
-                    await self._send_initial_main_menu(interaction, main_menu_cog)
-            else:
+            main_menu = self.bot.get_cog("MainMenu")
+            if main_menu is None:
                 await interaction.response.send_message(
-                    f"{theme.deniedIcon} Main Menu module not found.",
-                    ephemeral=True
-                )
+                    f"{theme.deniedIcon} Main Menu module not found.", ephemeral=True)
+            elif first_time:
+                await main_menu.show_main_menu(interaction)
+            else:
+                menu = await main_menu.main_menu(interaction.user.id, interaction.guild_id)
+                await interaction.response.send_message(view=menu, allowed_mentions=ui_v2.NO_PINGS)
 
         except Exception as e:
             if not any(error_code in str(e) for error_code in ["10062", "40060"]):
                 logger.error(f"Settings command error: {e}")
                 print(f"Settings command error: {e}")
-            error_message = "An error occurred while processing your request."
-            if not interaction.response.is_done():
-                await interaction.response.send_message(error_message, ephemeral=True)
-            else:
-                await interaction.followup.send(error_message, ephemeral=True)
-
-    async def _send_initial_main_menu(self, interaction: discord.Interaction, main_menu_cog):
-        """Send the main menu as the initial response (for /settings command)."""
-        menu = await main_menu_cog.main_menu(interaction.user.id, interaction.guild_id)
-        await interaction.response.send_message(view=menu, allowed_mentions=ui_v2.NO_PINGS)
+            await ui_v2.tell(interaction, "An error occurred while processing your request.")
 
     def _alliance(self, alliance_id: int):
         """(name, kid) of an alliance, or None."""
@@ -399,5 +352,4 @@ class EditStateModal(discord.ui.Modal, title="Home State"):
 
 
 async def setup(bot):
-    conn = sqlite3.connect('db/alliance.sqlite')
-    await bot.add_cog(Alliance(bot, conn))
+    await bot.add_cog(Alliance(bot))

@@ -62,82 +62,41 @@ class SupportOperations(commands.Cog):
 
     async def gather_support_logs(self, interaction: discord.Interaction):
         """Gather recent logs and bot info into a zip file"""
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-
-        if not is_admin:
+        if not PermissionManager.is_admin(interaction.user.id)[0]:
             await interaction.response.send_message(
-                f"{theme.deniedIcon} Only admins can gather support logs.",
-                ephemeral=True
-            )
+                f"{theme.deniedIcon} Only admins can gather support logs.", ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True)
 
         try:
-            # Build the zip off the event loop — compression + log reads block.
-            cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
-
-            def _build_support_zip():
-                buffer = io.BytesIO()
-                with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
-                    zf.writestr('bot_info.txt', self._generate_bot_info())
-                    logs_added = 0
-                    if os.path.exists(self.log_path):
-                        for filename in os.listdir(self.log_path):
-                            filepath = os.path.join(self.log_path, filename)
-                            if os.path.isfile(filepath) and filename != 'archive':
-                                try:
-                                    mtime = datetime.fromtimestamp(os.path.getmtime(filepath), timezone.utc)
-                                    if mtime >= cutoff_time:
-                                        zf.write(filepath, f"logs/{filename}")
-                                        logs_added += 1
-                                except Exception as e:
-                                    logger.warning(f"Could not add log file {filename}: {e}")
-                    if logs_added == 0:
-                        zf.writestr('logs/no_recent_logs.txt', 'No log files modified in the last 24 hours.')
-                return buffer, logs_added
-
-            zip_buffer, logs_added = await asyncio.to_thread(_build_support_zip)
-
-            # Check size
-            zip_buffer.seek(0)
-            zip_size = len(zip_buffer.getvalue())
-            zip_size_mb = zip_size / (1024 * 1024)
-
-            if zip_size > 8 * 1024 * 1024:  # 8 MB Discord limit
+            # Off the event loop: compression and log reads block.
+            content, logs_added = await asyncio.to_thread(self._build_support_zip)
+            size_mb = len(content) / (1024 * 1024)
+            if size_mb > 8:  # Discord limit
                 await interaction.followup.send(
-                    f"{theme.warnIcon} Support logs are too large ({zip_size_mb:.1f} MB). "
+                    f"{theme.warnIcon} Support logs are too large ({size_mb:.1f} MB). "
                     f"Please contact support directly and share specific log files.",
                     ephemeral=True
                 )
                 return
 
-            # Create discord file
-            zip_buffer.seek(0)
-            timestamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-            filename = f"support-logs-{timestamp}.zip"
-            file = discord.File(zip_buffer, filename=filename)
-
-            # Try to send via DM first
+            filename = f"support-logs-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
+            contents = f"{size_mb:.2f} MB, {logs_added} log files"
             try:
                 await interaction.user.send(
                     f"{theme.documentIcon} **Support Logs**\n\n"
                     f"Here are your bot's recent logs and system information.\n"
                     f"Share this file when requesting support.",
-                    file=file
+                    file=discord.File(io.BytesIO(content), filename=filename)
                 )
                 await interaction.followup.send(
-                    f"{theme.verifiedIcon} Support logs sent to your DMs! ({zip_size_mb:.2f} MB, {logs_added} log files)",
-                    ephemeral=True,
-                )
-            except discord.Forbidden:
-                # DMs closed, send in channel as ephemeral
-                zip_buffer.seek(0)
-                file = discord.File(zip_buffer, filename=filename)
+                    f"{theme.verifiedIcon} Support logs sent to your DMs! ({contents})", ephemeral=True)
+            except discord.Forbidden:  # DMs closed
                 await interaction.followup.send(
-                    f"{theme.documentIcon} **Support Logs** ({zip_size_mb:.2f} MB, {logs_added} log files)\n\n"
+                    f"{theme.documentIcon} **Support Logs** ({contents})\n\n"
                     f"Could not send via DM. Download this file and share it when requesting support.",
-                    file=file,
+                    file=discord.File(io.BytesIO(content), filename=filename),
                     ephemeral=True,
                 )
 
@@ -149,8 +108,28 @@ class SupportOperations(commands.Cog):
                 ephemeral=True,
             )
 
+    def _build_support_zip(self) -> tuple[bytes, int]:
+        """The zip with the bot info and the logs of the last 24 hours, and how many logs are in it."""
+        cutoff = (datetime.now() - timedelta(hours=24)).timestamp()
+        logs_added = 0
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('bot_info.txt', self._generate_bot_info())
+            for filename in os.listdir(self.log_path) if os.path.exists(self.log_path) else ():
+                filepath = os.path.join(self.log_path, filename)
+                try:
+                    if os.path.isfile(filepath) and os.path.getmtime(filepath) >= cutoff:
+                        zf.write(filepath, f"logs/{filename}")
+                        logs_added += 1
+                except Exception as e:
+                    logger.warning(f"Could not add log file {filename}: {e}")
+            if logs_added == 0:
+                zf.writestr('logs/no_recent_logs.txt', 'No log files modified in the last 24 hours.')
+        return buffer.getvalue(), logs_added
+
     def _generate_bot_info(self) -> str:
         """Generate bot information text"""
+        in_docker = os.path.exists('/.dockerenv') or os.environ.get('DOCKER')
         lines = [
             "=" * 50,
             "BOT SUPPORT INFORMATION",
@@ -162,15 +141,10 @@ class SupportOperations(commands.Cog):
             f"Platform: {platform.system()} {platform.release()}",
             f"Architecture: {platform.machine()}",
             f"Discord.py Version: {discord.__version__}",
+            f"Running in Docker: {'Yes' if in_docker else 'No'}",
+            "",
+            "--- Bot Version ---",
         ]
-
-        # Docker detection
-        in_docker = os.path.exists('/.dockerenv') or os.environ.get('DOCKER', False)
-        lines.append(f"Running in Docker: {'Yes' if in_docker else 'No'}")
-
-        # Bot version
-        lines.append("")
-        lines.append("--- Bot Version ---")
         try:
             if os.path.isfile(self.version_path):
                 with open(self.version_path, 'r') as f:
@@ -180,52 +154,40 @@ class SupportOperations(commands.Cog):
         except Exception as e:
             lines.append(f"Error reading version: {e}")
 
-        # Health snapshot
-        lines.append("")
-        lines.append("--- Health Snapshot ---")
+        lines += ["", "--- Health Snapshot ---"]
         try:
             health_cog = self.bot.get_cog("BotHealth")
             if health_cog:
-                db_health = health_cog.get_database_health()
-                log_health = health_cog.get_log_health()
-                system_health = health_cog.get_system_health()
-
-                lines.append(f"Uptime: {system_health['uptime']}")
-                lines.append(f"Latency: {system_health['latency_ms']}ms")
-                lines.append(f"Loaded Cogs: {system_health['loaded_cogs']}")
-                lines.append(f"Database Size: {db_health['total_mb']:.1f} MB")
-                lines.append(f"Log Folder Size: {log_health['total_mb']:.1f} MB")
-                lines.append(f"Orphaned Logs: {log_health['orphaned_count']}")
-
-                # Requirements check
-                requirements = health_cog.get_requirements_health()
-                lines.append("")
-                lines.append("--- Dependencies ---")
-                if requirements.get('error'):
-                    lines.append(f"Error: {requirements['error']}")
-                else:
-                    lines.append(f"Status: {requirements['ok_count']}/{requirements['total']} packages OK")
-                    if requirements['missing']:
-                        lines.append(f"Missing packages: {', '.join(requirements['missing'])}")
-                    if requirements['outdated']:
-                        lines.append("Outdated packages:")
-                        for pkg in requirements['outdated']:
-                            lines.append(f"  - {pkg['package']}: installed {pkg['installed']}, requires {pkg['required']}")
+                system_health, log_health = health_cog.get_system_health(), health_cog.get_log_health()
+                lines += [
+                    f"Uptime: {system_health['uptime']}",
+                    f"Latency: {system_health['latency_ms']}ms",
+                    f"Loaded Cogs: {system_health['loaded_cogs']}",
+                    f"Database Size: {health_cog.get_database_health()['total_mb']:.1f} MB",
+                    f"Log Folder Size: {log_health['total_mb']:.1f} MB",
+                    f"Orphaned Logs: {log_health['orphaned_count']}",
+                ]
+                lines += ["", "--- Dependencies ---", *self._requirement_lines(health_cog.get_requirements_health())]
             else:
                 lines.append("Health cog not available")
         except Exception as e:
             lines.append(f"Error getting health info: {e}")
 
-        # Loaded cogs
-        lines.append("")
-        lines.append("--- Loaded Cogs ---")
-        for cog_name in sorted(self.bot.cogs.keys()):
-            lines.append(f"  - {cog_name}")
-
-        lines.append("")
-        lines.append("=" * 50)
-
+        lines += ["", "--- Loaded Cogs ---", *(f"  - {name}" for name in sorted(self.bot.cogs)), "", "=" * 50]
         return "\n".join(lines)
+
+    @staticmethod
+    def _requirement_lines(requirements: dict) -> list[str]:
+        if requirements.get('error'):
+            return [f"Error: {requirements['error']}"]
+        lines = [f"Status: {requirements['ok_count']}/{requirements['total']} packages OK"]
+        if requirements['missing']:
+            lines.append(f"Missing packages: {', '.join(requirements['missing'])}")
+        if requirements['outdated']:
+            lines.append("Outdated packages:")
+            lines += [f"  - {pkg['package']}: installed {pkg['installed']}, requires {pkg['required']}"
+                      for pkg in requirements['outdated']]
+        return lines
 
 
 async def setup(bot):

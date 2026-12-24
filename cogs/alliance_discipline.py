@@ -9,7 +9,7 @@ import discord
 from discord.utils import escape_markdown
 
 from . import ui_v2
-from .alliance_menu import may_manage
+from .alliance_menu import AllianceLayout
 from .pimp_my_bot import theme, menu_timeout, count_text
 
 logger = logging.getLogger('alliance')
@@ -147,13 +147,11 @@ class DisciplineFormModal(discord.ui.Modal):
         await view.refresh(interaction, f"{theme.verifiedIcon} Logged: {action} for {reason}.")
 
 
-class DisciplineLogView(ui_v2.MenuLayout):
+class DisciplineLogView(AllianceLayout):
     """One member's discipline notes for one alliance."""
 
     def __init__(self, user_id, alliance_id, fid, name, *, on_back=None, on_change=None, prefill=None):
-        super().__init__(timeout=menu_timeout())
-        self.original_user_id = user_id
-        self.alliance_id = alliance_id
+        super().__init__(user_id, alliance_id)
         self.fid = int(fid)
         self.name = name
         self.on_back = on_back
@@ -162,9 +160,6 @@ class DisciplineLogView(ui_v2.MenuLayout):
         self.records = []
         self.show_expired = False
         self.picked = None
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await super().interaction_check(interaction) and await may_manage(interaction, self.alliance_id)
 
     def _shown(self) -> list[dict]:
         records = self.records if self.show_expired else [r for r in self.records if r["active"]]

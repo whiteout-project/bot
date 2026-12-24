@@ -230,9 +230,9 @@ async def test_a_code_posted_in_the_channel_is_answered(sim, monkeypatch):
     monkeypatch.setattr(_module(), "validate_gift_code_immediately", validate)
     channel = sim.bot.get_channel(sim.channel.id)
     posted = await channel.send("SNOWDAY")
-    await _module()._send_validation_response(_cog(sim), posted, "SNOWDAY", True, "Works")
-    await _module()._send_validation_response(_cog(sim), posted, "SNOWDAY", None, "No answer yet")
-    await _module()._send_existing_code_response(_cog(sim), posted, "SNOWDAY", channel)
+    await _module()._send_validation_response(posted, "SNOWDAY", True, "Works")
+    await _module()._send_validation_response(posted, "SNOWDAY", None, "No answer yet")
+    await _module()._send_existing_code_response(posted, "SNOWDAY")
     titles = [title(m) async for m in channel.history(oldest_first=True, after=posted)]
     assert [t.split(" ", 1)[1] for t in titles] == ["Gift Code Added", "Gift Code Saved", "Gift Code Already Known"]
 

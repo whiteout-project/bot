@@ -9,6 +9,7 @@ import pytz
 
 from . import ui_v2
 from .notification_event_types import get_event_icon, get_instance_display_name, get_timezone, utc_offset_zone_name
+from .permission_handler import PermissionManager
 from .pimp_my_bot import count_text, menu_timeout, theme
 
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -124,15 +125,19 @@ def event_label(event_type: str | None, instance: str | None = None) -> str:
     return f"{event_type}: {phase}" if phase else event_type or "Custom"
 
 
-def fill_placeholders(text: str | None, event_type: str | None, start: datetime, mention: str = "none") -> str:
-    """The text as it looks 30 minutes before the event."""
-    text = text or ""
-    who = mention_text(mention) if mention != "none" else ""
-    for mark, value in (("%t", "30 minutes"), ("{time}", "30 minutes"), ("%n", event_type or "Event"),
+def fill_marks(text: str, event_type: str | None, start: datetime, time_left: str, mention: str) -> str:
+    """Puts the details of the event in place of the PLACEHOLDERS and their older spellings."""
+    for mark, value in (("%t", time_left), ("{time}", time_left), ("%n", event_type or "Event"),
                         ("%e", start.strftime("%H:%M")), ("%d", start.strftime("%b %d")),
-                        ("%i", get_event_icon(event_type) if event_type else ""), ("@tag", who), ("{tag}", who)):
+                        ("%i", get_event_icon(event_type) if event_type else ""), ("@tag", mention), ("{tag}", mention)):
         text = text.replace(mark, value)
     return text
+
+
+def fill_placeholders(text: str | None, event_type: str | None, start: datetime, mention: str = "none") -> str:
+    """The text as it looks 30 minutes before the event."""
+    who = mention_text(mention) if mention != "none" else ""
+    return fill_marks(text or "", event_type, start, "30 minutes", who)
 
 
 def mention_warning(text: str, is_embed: bool = False) -> str:
@@ -150,6 +155,13 @@ def weekdays_of(notification_id: int) -> set[int]:
     with closing(sqlite3.connect("db/beartime.sqlite", timeout=30.0)) as db:
         rows = db.execute("SELECT weekday FROM notification_days WHERE notification_id = ?", (notification_id,))
         return {int(day) for (days,) in rows for day in days.split("|") if day.strip().isdigit()}
+
+
+async def check_admin(interaction: discord.Interaction) -> bool:
+    if PermissionManager.is_admin(interaction.user.id)[0]:
+        return True
+    await ui_v2.tell(interaction, f"{theme.deniedIcon} You don't have permission to use this command!")
+    return False
 
 
 class FieldForm(discord.ui.Modal):

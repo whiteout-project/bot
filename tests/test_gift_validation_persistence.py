@@ -26,6 +26,25 @@ def _giftcode_db():
     return mc
 
 
+async def _anoop(*a, **k):
+    pass
+
+
+async def _test_id():
+    return 1, "test_fid"
+
+
+def _game_answers(monkeypatch, status):
+    async def claim(cog, fid, code):
+        return status
+
+    async def no_other_members(cog, exclude):
+        return []
+
+    monkeypatch.setattr(gr, "serialized_validation_claim", claim)
+    monkeypatch.setattr(gr, "get_alt_validation_fids", no_other_members)
+
+
 def _mk_cog(mc):
     return types.SimpleNamespace(
         cursor=mc.cursor(),
@@ -33,7 +52,8 @@ def _mk_cog(mc):
         bot=types.SimpleNamespace(user=object(), get_channel=lambda cid: None),
         logger=logging.getLogger("test"),
         clean_gift_code=lambda c: c.strip(),
-        api=None,
+        get_validation_fid=_test_id,
+        api=types.SimpleNamespace(add_giftcode=_anoop, remove_giftcode=_anoop),
     )
 
 
@@ -70,18 +90,11 @@ class _Chan:
         return gen()
 
 
-async def _anoop(*a, **k):
-    pass
-
-
 def test_history_scan_persists_new_valid_code(monkeypatch):
     mc = _giftcode_db()
     cog = _mk_cog(mc)
 
-    async def fake_silent(cog_, code):
-        return True
-
-    monkeypatch.setattr(gr, "_validate_gift_code_silent", fake_silent)
+    _game_answers(monkeypatch, "SUCCESS")
     monkeypatch.setattr(gr, "_process_auto_use", _anoop)
     monkeypatch.setattr(gr, "_send_scan_results_message", _anoop)
     monkeypatch.setattr(gr.asyncio, "sleep", _anoop)
@@ -103,10 +116,7 @@ def test_history_scan_inconclusive_stays_pending(monkeypatch):
     cog = _mk_cog(mc)
     scheduled = []
 
-    async def fake_silent(cog_, code):
-        return None  # throttled / no verdict
-
-    monkeypatch.setattr(gr, "_validate_gift_code_silent", fake_silent)
+    _game_answers(monkeypatch, "TIMEOUT_RETRY")  # throttled / no verdict
     monkeypatch.setattr(gr, "_send_scan_results_message", _anoop)
     monkeypatch.setattr(gr.asyncio, "sleep", _anoop)
     monkeypatch.setattr(
@@ -179,10 +189,10 @@ def test_history_scan_reacts_info_on_known_codes(monkeypatch):
     mc.commit()
     cog = _mk_cog(mc)
 
-    async def fail_validate(cog_, code):
+    async def fail_validate(cog_, code, *args):
         raise AssertionError("known codes must not be re-validated by the scan")
 
-    monkeypatch.setattr(gr, "_validate_gift_code_silent", fail_validate)
+    monkeypatch.setattr(gr, "validate_gift_code_immediately", fail_validate)
     monkeypatch.setattr(gr, "_send_scan_results_message", _anoop)
     monkeypatch.setattr(gr.asyncio, "sleep", _anoop)
 
@@ -198,10 +208,7 @@ def test_history_scan_reads_codes_from_embeds(monkeypatch):
     mc = _giftcode_db()
     cog = _mk_cog(mc)
 
-    async def fake_silent(cog_, code):
-        return True
-
-    monkeypatch.setattr(gr, "_validate_gift_code_silent", fake_silent)
+    _game_answers(monkeypatch, "SUCCESS")
     monkeypatch.setattr(gr, "_process_auto_use", _anoop)
     monkeypatch.setattr(gr, "_send_scan_results_message", _anoop)
     monkeypatch.setattr(gr.asyncio, "sleep", _anoop)
@@ -225,10 +232,7 @@ def test_history_scan_embed_needs_code_label(monkeypatch):
     mc = _giftcode_db()
     cog = _mk_cog(mc)
 
-    async def fake_silent(cog_, code):
-        return True
-
-    monkeypatch.setattr(gr, "_validate_gift_code_silent", fake_silent)
+    _game_answers(monkeypatch, "SUCCESS")
     monkeypatch.setattr(gr, "_process_auto_use", _anoop)
     monkeypatch.setattr(gr, "_send_scan_results_message", _anoop)
     monkeypatch.setattr(gr.asyncio, "sleep", _anoop)

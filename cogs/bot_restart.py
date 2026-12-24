@@ -9,30 +9,22 @@ import os
 import sys
 
 
+def _read(path: str) -> str:
+    """The text of a file, empty when it can't be read."""
+    try:
+        with open(path, "r") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def is_container() -> bool:
     """Check if running in a container (Docker, Kubernetes, Podman, LXC, systemd-nspawn)."""
     # Docker, Kubernetes, Podman - simple marker file checks
     marker_files = ["/.dockerenv", "/var/run/secrets/kubernetes.io", "/run/.containerenv"]
-    if any(os.path.exists(path) for path in marker_files):
-        return True
-
-    # LXC - check init process environment
-    try:
-        with open("/proc/1/environ", "r") as f:
-            if "container=lxc" in f.read():
-                return True
-    except (IOError, OSError):
-        pass
-
-    # Systemd-nspawn - check container type file
-    try:
-        with open("/run/systemd/container", "r") as f:
-            if f.read().strip() == "systemd-nspawn":
-                return True
-    except (IOError, OSError):
-        pass
-
-    return False
+    return (any(os.path.exists(path) for path in marker_files)
+            or "container=lxc" in _read("/proc/1/environ")
+            or _read("/run/systemd/container").strip() == "systemd-nspawn")
 
 
 def restart_process(allow_update: bool = False):

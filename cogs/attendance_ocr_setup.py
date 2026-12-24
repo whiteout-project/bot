@@ -10,22 +10,34 @@ from . import ui_v2
 from .pimp_my_bot import theme, menu_timeout, count_text
 from .permission_handler import EDITOR_MODES, editor_mode_label, next_editor_mode
 from .attendance_ocr_parsers import EVENT_TYPES
+from .db_helpers import alliance_name_of
 
 _SETTINGS_DB = "db/settings.sqlite"
+_ALLIANCE_DB = "db/alliance.sqlite"
 
 
 # ── channel-config DB helpers ─────────────────────────────────────────────
 
+def _read(db: str, sql: str, params: tuple) -> list[tuple]:
+    with closing(sqlite3.connect(db, timeout=30.0)) as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def _write(db: str, *statements: tuple[str, tuple]) -> None:
+    """Runs the (sql, params) statements in one transaction."""
+    with closing(sqlite3.connect(db, timeout=30.0)) as conn, conn:
+        for sql, params in statements:
+            conn.execute(sql, params)
+
+
 def get_channel_settings(channel_id: int) -> Optional[dict]:
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        row = conn.execute(
-            "SELECT channel_id, alliance_id, post_info_message, pin_info_message, "
-            "info_message_id, auto_delete_screenshots "
-            "FROM ocr_channel_settings WHERE channel_id = ?",
-            (channel_id,),
-        ).fetchone()
-    if row is None:
+    rows = _read(_SETTINGS_DB,
+                 "SELECT channel_id, alliance_id, post_info_message, pin_info_message, "
+                 "info_message_id, auto_delete_screenshots "
+                 "FROM ocr_channel_settings WHERE channel_id = ?", (channel_id,))
+    if not rows:
         return None
+    row = rows[0]
     return {
         "channel_id": row[0],
         "alliance_id": row[1],
@@ -37,152 +49,105 @@ def get_channel_settings(channel_id: int) -> Optional[dict]:
 
 
 def set_auto_delete_screenshots(channel_id: int, value: bool) -> None:
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        conn.execute(
-            "UPDATE ocr_channel_settings SET auto_delete_screenshots = ? WHERE channel_id = ?",
-            (int(value), channel_id),
-        )
-        conn.commit()
+    _write(_SETTINGS_DB, ("UPDATE ocr_channel_settings SET auto_delete_screenshots = ? WHERE channel_id = ?",
+                          (int(value), channel_id)))
 
 
 def upsert_channel_settings(channel_id: int, alliance_id: int,
                             post_info_message: bool = False,
                             pin_info_message: bool = False) -> None:
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        conn.execute(
-            "INSERT INTO ocr_channel_settings "
-            "(channel_id, alliance_id, post_info_message, pin_info_message) "
-            "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(channel_id) DO UPDATE SET "
-            "alliance_id=excluded.alliance_id, "
-            "post_info_message=excluded.post_info_message, "
-            "pin_info_message=excluded.pin_info_message",
-            (channel_id, alliance_id, int(post_info_message), int(pin_info_message)),
-        )
-        conn.commit()
+    _write(_SETTINGS_DB, (
+        "INSERT INTO ocr_channel_settings "
+        "(channel_id, alliance_id, post_info_message, pin_info_message) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(channel_id) DO UPDATE SET "
+        "alliance_id=excluded.alliance_id, "
+        "post_info_message=excluded.post_info_message, "
+        "pin_info_message=excluded.pin_info_message",
+        (channel_id, alliance_id, int(post_info_message), int(pin_info_message))))
 
 
 def set_info_message_id(channel_id: int, message_id: Optional[int]) -> None:
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        conn.execute(
-            "UPDATE ocr_channel_settings SET info_message_id = ? WHERE channel_id = ?",
-            (message_id, channel_id),
-        )
-        conn.commit()
+    _write(_SETTINGS_DB, ("UPDATE ocr_channel_settings SET info_message_id = ? WHERE channel_id = ?",
+                          (message_id, channel_id)))
 
 
 def delete_channel_settings(channel_id: int) -> None:
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        conn.execute("DELETE FROM ocr_channel_settings WHERE channel_id = ?", (channel_id,))
-        conn.execute("DELETE FROM ocr_channel_event_keywords WHERE channel_id = ?", (channel_id,))
-        conn.commit()
+    _write(_SETTINGS_DB,
+           ("DELETE FROM ocr_channel_settings WHERE channel_id = ?", (channel_id,)),
+           ("DELETE FROM ocr_channel_event_keywords WHERE channel_id = ?", (channel_id,)))
 
 
 def get_channel_keywords(channel_id: int) -> dict[str, list[str]]:
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        rows = conn.execute(
-            "SELECT event_type, keyword FROM ocr_channel_event_keywords "
-            "WHERE channel_id = ? ORDER BY event_type, keyword",
-            (channel_id,),
-        ).fetchall()
     out: dict[str, list[str]] = {}
-    for event_type, kw in rows:
+    for event_type, kw in _read(_SETTINGS_DB,
+                                "SELECT event_type, keyword FROM ocr_channel_event_keywords "
+                                "WHERE channel_id = ? ORDER BY event_type, keyword", (channel_id,)):
         out.setdefault(event_type, []).append(kw)
     return out
 
 
 def set_event_keywords(channel_id: int, event_type: str, keywords: list[str]) -> None:
     keywords = [k.strip() for k in keywords if k.strip()]
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        conn.execute(
-            "DELETE FROM ocr_channel_event_keywords WHERE channel_id = ? AND event_type = ?",
-            (channel_id, event_type),
-        )
-        conn.executemany(
-            "INSERT INTO ocr_channel_event_keywords (channel_id, event_type, keyword) "
-            "VALUES (?, ?, ?)",
-            [(channel_id, event_type, kw) for kw in keywords],
-        )
-        conn.commit()
+    _write(_SETTINGS_DB,
+           ("DELETE FROM ocr_channel_event_keywords WHERE channel_id = ? AND event_type = ?",
+            (channel_id, event_type)),
+           *(("INSERT INTO ocr_channel_event_keywords (channel_id, event_type, keyword) VALUES (?, ?, ?)",
+              (channel_id, event_type, kw)) for kw in keywords))
 
 
 def get_enabled_events(channel_id: int) -> list[str]:
     """Return event_types enabled on this channel, in EVENT_TYPES order."""
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        rows = conn.execute(
-            "SELECT event_type FROM ocr_channel_enabled_events WHERE channel_id = ?",
-            (channel_id,),
-        ).fetchall()
-    enabled = {r[0] for r in rows}
+    enabled = {r[0] for r in _read(_SETTINGS_DB, "SELECT event_type FROM ocr_channel_enabled_events "
+                                                 "WHERE channel_id = ?", (channel_id,))}
     return [et for et in EVENT_TYPES if et in enabled]
 
 
 def enable_event_for_channel(channel_id: int, event_type: str) -> None:
     """Mark event_type as enabled on this channel. Idempotent. Does not add keywords."""
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO ocr_channel_enabled_events "
-            "(channel_id, event_type) VALUES (?, ?)",
-            (channel_id, event_type),
-        )
-        conn.commit()
+    _write(_SETTINGS_DB, ("INSERT OR IGNORE INTO ocr_channel_enabled_events (channel_id, event_type) VALUES (?, ?)",
+                          (channel_id, event_type)))
 
 
 def disable_event_for_channel(channel_id: int, event_type: str) -> None:
     """Disable event_type on this channel and clear any keywords stored for it."""
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        conn.execute(
-            "DELETE FROM ocr_channel_enabled_events WHERE channel_id = ? AND event_type = ?",
-            (channel_id, event_type),
-        )
-        conn.execute(
-            "DELETE FROM ocr_channel_event_keywords WHERE channel_id = ? AND event_type = ?",
-            (channel_id, event_type),
-        )
-        conn.commit()
+    _write(_SETTINGS_DB,
+           ("DELETE FROM ocr_channel_enabled_events WHERE channel_id = ? AND event_type = ?",
+            (channel_id, event_type)),
+           ("DELETE FROM ocr_channel_event_keywords WHERE channel_id = ? AND event_type = ?",
+            (channel_id, event_type)))
 
 
 def get_ocr_upload_admin_only(alliance_id: int) -> bool:
     """Read the per-alliance "admins only can upload" gate."""
-    with sqlite3.connect("db/alliance.sqlite", timeout=30.0) as conn:
-        row = conn.execute(
-            "SELECT ocr_upload_admin_only FROM alliancesettings WHERE alliance_id = ?",
-            (alliance_id,),
-        ).fetchone()
-    return bool(row[0]) if row and row[0] is not None else False
+    rows = _read(_ALLIANCE_DB, "SELECT ocr_upload_admin_only FROM alliancesettings WHERE alliance_id = ?",
+                 (alliance_id,))
+    return bool(rows and rows[0][0])
 
 
 def set_ocr_upload_admin_only(alliance_id: int, value: bool) -> None:
     """Write the per-alliance "admins only" gate. INSERTs the row if missing."""
-    with sqlite3.connect("db/alliance.sqlite", timeout=30.0) as conn:
-        conn.execute(
-            "INSERT INTO alliancesettings (alliance_id, ocr_upload_admin_only) "
-            "VALUES (?, ?) "
-            "ON CONFLICT(alliance_id) DO UPDATE SET ocr_upload_admin_only = excluded.ocr_upload_admin_only",
-            (alliance_id, int(bool(value))),
-        )
-        conn.commit()
+    _write(_ALLIANCE_DB, (
+        "INSERT INTO alliancesettings (alliance_id, ocr_upload_admin_only) "
+        "VALUES (?, ?) "
+        "ON CONFLICT(alliance_id) DO UPDATE SET ocr_upload_admin_only = excluded.ocr_upload_admin_only",
+        (alliance_id, int(value))))
 
 
 def get_ocr_review_editors(alliance_id: int) -> str:
     """Who may edit an open screenshot review for this alliance: uploader, admins or anyone."""
-    with closing(sqlite3.connect("db/alliance.sqlite", timeout=30.0)) as conn:
-        row = conn.execute(
-            "SELECT ocr_review_editors FROM alliancesettings WHERE alliance_id = ?", (alliance_id,),
-        ).fetchone()
-    return row[0] if row and row[0] in EDITOR_MODES else "uploader"
+    rows = _read(_ALLIANCE_DB, "SELECT ocr_review_editors FROM alliancesettings WHERE alliance_id = ?",
+                 (alliance_id,))
+    return rows[0][0] if rows and rows[0][0] in EDITOR_MODES else "uploader"
 
 
 def set_ocr_review_editors(alliance_id: int, mode: str) -> None:
     if mode not in EDITOR_MODES:
         raise ValueError(f"unknown review editor mode: {mode}")
-    with closing(sqlite3.connect("db/alliance.sqlite", timeout=30.0)) as conn:
-        conn.execute(
-            "INSERT INTO alliancesettings (alliance_id, ocr_review_editors) VALUES (?, ?) "
-            "ON CONFLICT(alliance_id) DO UPDATE SET ocr_review_editors = excluded.ocr_review_editors",
-            (alliance_id, mode),
-        )
-        conn.commit()
+    _write(_ALLIANCE_DB, (
+        "INSERT INTO alliancesettings (alliance_id, ocr_review_editors) VALUES (?, ?) "
+        "ON CONFLICT(alliance_id) DO UPDATE SET ocr_review_editors = excluded.ocr_review_editors",
+        (alliance_id, mode)))
 
 
 def find_conflicting_channel_owner(channel_id: int, requesting_alliance_id: int) -> Optional[tuple[str, int, str]]:
@@ -190,23 +155,16 @@ def find_conflicting_channel_owner(channel_id: int, requesting_alliance_id: int)
     already claims this channel for OCR (Bear or Screenshot Upload), or
     None if it's free. Re-picking by the same alliance is not a conflict.
     """
-    with sqlite3.connect("db/alliance.sqlite", timeout=30.0) as conn:
-        row = conn.execute(
-            "SELECT a.alliance_id, l.name FROM alliancesettings a "
-            "LEFT JOIN alliance_list l ON l.alliance_id = a.alliance_id "
-            "WHERE a.bear_score_channel = ? AND a.alliance_id != ? LIMIT 1",
-            (channel_id, requesting_alliance_id),
-        ).fetchone()
-        if row:
-            return ("Bear Tracking", int(row[0]), row[1] or f"#{row[0]}")
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        row = conn.execute(
-            "SELECT alliance_id FROM ocr_channel_settings "
-            "WHERE channel_id = ? AND alliance_id != ? LIMIT 1",
-            (channel_id, requesting_alliance_id),
-        ).fetchone()
-    if row:
-        return ("Screenshot Upload", int(row[0]), _alliance_name(int(row[0])))
+    params = (channel_id, requesting_alliance_id)
+    for alliance_id, name in _read(_ALLIANCE_DB,
+                                   "SELECT a.alliance_id, l.name FROM alliancesettings a "
+                                   "LEFT JOIN alliance_list l ON l.alliance_id = a.alliance_id "
+                                   "WHERE a.bear_score_channel = ? AND a.alliance_id != ? LIMIT 1", params):
+        return "Bear Tracking", int(alliance_id), name or f"#{alliance_id}"
+    for (alliance_id,) in _read(_SETTINGS_DB,
+                                "SELECT alliance_id FROM ocr_channel_settings "
+                                "WHERE channel_id = ? AND alliance_id != ? LIMIT 1", params):
+        return "Screenshot Upload", int(alliance_id), _alliance_name(int(alliance_id))
     return None
 
 
@@ -246,38 +204,23 @@ def render_info_message(channel_id: int) -> str:
         f"{theme.importIcon} **Upload event screenshots here**",
         "",
         f"{theme.listIcon} **Supported screenshots**",
-    ]
-    for et in enabled:
-        cfg = EVENT_TYPES.get(et)
-        label = cfg.label if cfg else et
-        location = _EVENT_LOCATIONS.get(et, "")
-        if location:
-            lines.append(f"• **{label}**  ·  {location}")
-        else:
-            lines.append(f"• **{label}**")
-    lines.append("")
-    lines.append(f"{theme.warnIcon} **Before you upload**")
-    lines.append(
+        *(f"• **{EVENT_TYPES[et].label}**  ·  {_EVENT_LOCATIONS[et]}" for et in enabled),
+        "",
+        f"{theme.warnIcon} **Before you upload**",
         "• One event at a time. Upload all screenshots for a single event together. "
         "For Foundry/Canyon, include BOTH the registration mail AND the result mail "
-        "in the same drop so the bot can match registered combatants to their scores."
-    )
-    lines.append("• Don't mix screenshots from different events in the same upload.")
-    lines.append(
+        "in the same drop so the bot can match registered combatants to their scores.",
+        "• Don't mix screenshots from different events in the same upload.",
         "• Include the header (with timestamp) of each screenshot. "
-        "this is how the bot identifies the event and tells registration apart from results."
-    )
-    lines.append("• OCR isn't perfect; review and edit the parsed data before submitting.")
-    lines.append("• Save your current event before starting the next upload.")
-    lines.append(
-        f"• Set your in-game interface language to **English** before "
-        f"taking screenshots. Other languages aren't supported yet."
-    )
-    lines.append("")
-    lines.append(
+        "this is how the bot identifies the event and tells registration apart from results.",
+        "• OCR isn't perfect; review and edit the parsed data before submitting.",
+        "• Save your current event before starting the next upload.",
+        "• Set your in-game interface language to **English** before "
+        "taking screenshots. Other languages aren't supported yet.",
+        "",
         f"{theme.lockIcon} **Upload permission:** "
-        f"{'Admins only' if admin_only else 'Anyone in this channel'}"
-    )
+        f"{'Admins only' if admin_only else 'Anyone in this channel'}",
+    ]
     if settings.get("auto_delete_screenshots", True):
         lines.append(
             f"{theme.trashIcon} **Auto-delete:** your screenshot messages are "
@@ -289,19 +232,12 @@ def render_info_message(channel_id: int) -> str:
 # ── admin UI helpers ──────────────────────────────────────────────────────
 
 def _alliance_name(alliance_id: int) -> str:
-    with sqlite3.connect("db/alliance.sqlite", timeout=30.0) as conn:
-        row = conn.execute(
-            "SELECT name FROM alliance_list WHERE alliance_id = ?",
-            (alliance_id,),
-        ).fetchone()
-    return row[0] if row else f"#{alliance_id}"
+    return alliance_name_of(alliance_id) or f"#{alliance_id}"
 
 
 def _configured_channels(alliance_id: int) -> list[int]:
-    with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-        rows = conn.execute("SELECT channel_id FROM ocr_channel_settings WHERE alliance_id = ? ORDER BY channel_id",
-                            (alliance_id,)).fetchall()
-    return [row[0] for row in rows]
+    return [row[0] for row in _read(_SETTINGS_DB, "SELECT channel_id FROM ocr_channel_settings "
+                                                  "WHERE alliance_id = ? ORDER BY channel_id", (alliance_id,))]
 
 
 def _summarize_events(channel_id: int) -> str:
@@ -325,12 +261,12 @@ class OCRChannelListView(ui_v2.MenuLayout):
         self._build()
 
     def _build(self, notice: str = ""):
-        channels = _configured_channels(self.alliance_id)
+        channels = {channel_id: _summarize_events(channel_id) for channel_id in _configured_channels(self.alliance_id)}
         options = []
-        for channel_id in channels:
+        for channel_id, events in channels.items():
             channel = self.cog.bot.get_channel(channel_id)
             options.append(discord.SelectOption(label=f"#{channel.name if channel else channel_id}"[:100],
-                                                value=str(channel_id), description=_summarize_events(channel_id)[:100]))
+                                                value=str(channel_id), description=events[:100]))
         adder = discord.ui.ChannelSelect(channel_types=[discord.ChannelType.text], placeholder="Pick a channel to add")
         adder.callback = self._on_add
         blocks = [
@@ -341,7 +277,7 @@ class OCRChannelListView(ui_v2.MenuLayout):
             ui_v2.separator()]
         if channels:
             blocks += [
-                ui_v2.listing([f"{theme.importIcon} <#{c}> · {_summarize_events(c)}" for c in channels], "channels"),
+                ui_v2.listing([f"{theme.importIcon} <#{c}> · {events}" for c, events in channels.items()], "channels"),
                 *ui_v2.paged_select("Pick a channel to set up", options, self._on_channel, self.page, self._on_page,
                                     name="Channels")]
         else:
@@ -369,7 +305,7 @@ class OCRChannelListView(ui_v2.MenuLayout):
                                             f"{format_channel_conflict(conflict, f'<#{channel_id}>')}")
             return
         if get_channel_settings(channel_id) is None:
-            upsert_channel_settings(channel_id, self.alliance_id, post_info_message=False, pin_info_message=False)
+            upsert_channel_settings(channel_id, self.alliance_id)
             for event_type in EVENT_TYPES:
                 enable_event_for_channel(channel_id, event_type)
             await self.cog.refresh_info_message(channel_id)
@@ -526,8 +462,7 @@ class _KeywordsView(ui_v2.MenuLayout):
         await interaction.response.send_modal(_KeywordsModal(self, interaction.data["values"][0]))
 
     async def _clear(self, interaction: discord.Interaction):
-        with sqlite3.connect(_SETTINGS_DB, timeout=30.0) as conn:
-            conn.execute("DELETE FROM ocr_channel_event_keywords WHERE channel_id = ?", (self.channel_id,))
+        _write(_SETTINGS_DB, ("DELETE FROM ocr_channel_event_keywords WHERE channel_id = ?", (self.channel_id,)))
         await self.refresh(interaction)
 
     async def _back(self, interaction: discord.Interaction):
@@ -549,6 +484,5 @@ class _KeywordsModal(discord.ui.Modal):
         self.add_item(self.input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        words = [word.strip() for word in self.input.value.splitlines() if word.strip()]
-        set_event_keywords(self.parent.channel_id, self.event_type, words)
+        set_event_keywords(self.parent.channel_id, self.event_type, self.input.value.splitlines())
         await self.parent.refresh(interaction)

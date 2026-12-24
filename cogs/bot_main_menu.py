@@ -6,6 +6,7 @@ import discord
 from discord.ext import commands
 from contextlib import closing
 from datetime import datetime, timezone
+import functools
 import logging
 import sqlite3
 import asyncio
@@ -22,6 +23,17 @@ MENU_OPEN_FAILED = "This menu couldn't be opened. The error was written to the b
 DEAD_CLICK_GRACE = 2.0  # seconds; Discord drops an unanswered click after 3
 
 
+def reports_failure(show_menu):
+    """When the menu can't be opened, the person who clicked is told and the error is logged."""
+    @functools.wraps(show_menu)
+    async def wrapper(self, interaction: discord.Interaction, *args, **kwargs):
+        try:
+            await show_menu(self, interaction, *args, **kwargs)
+        except Exception as e:
+            await report_failed_click(interaction, show_menu.__name__, e, MENU_OPEN_FAILED)
+    return wrapper
+
+
 class MainMenu(commands.Cog):
     """Centralized main menu cog for bot navigation."""
 
@@ -32,13 +44,11 @@ class MainMenu(commands.Cog):
         facts = await asyncio.to_thread(menu_facts, user_id, guild_id)
         return MainMenuView(self, facts, PermissionManager.is_admin(user_id)[1])
 
+    @reports_failure
     async def show_main_menu(self, interaction: discord.Interaction):
         """Display the main settings menu - entry point for all navigation."""
-        try:
-            menu = await self.main_menu(interaction.user.id, interaction.guild_id)
-            await menu.display(interaction)
-        except Exception as e:
-            await report_failed_click(interaction, "show_main_menu", e, MENU_OPEN_FAILED)
+        menu = await self.main_menu(interaction.user.id, interaction.guild_id)
+        await menu.display(interaction)
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction):
@@ -52,9 +62,8 @@ class MainMenu(commands.Cog):
             return
         # Only a menu /settings opened, for its opener; Discord's older interaction field names the command.
         origin = getattr(interaction.message, "_interaction", None)
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
         if (origin is None or origin.name != "settings" or origin.user.id != interaction.user.id
-                or not is_admin):
+                or not PermissionManager.is_admin(interaction.user.id)[0]):
             await interaction.response.send_message(
                 f"{theme.hourglassIcon} This button stopped working because its menu expired "
                 f"or the bot restarted. Open the menu again to continue.",
@@ -62,55 +71,45 @@ class MainMenu(commands.Cog):
             return
         await self.show_main_menu(interaction)
 
+    @reports_failure
     async def show_alliance_management(self, interaction: discord.Interaction, notice: str = ""):
         """The Alliances menu."""
-        try:
-            if not PermissionManager.is_admin(interaction.user.id)[0]:
-                await ui_v2.tell(interaction, f"{theme.deniedIcon} You don't have admin permissions.")
-                return
-            await AlliancesView(self, interaction, notice).display(interaction)
-        except Exception as e:
-            await report_failed_click(interaction, "show_alliance_management", e, MENU_OPEN_FAILED)
+        if not PermissionManager.is_admin(interaction.user.id)[0]:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} You don't have admin permissions.")
+            return
+        await AlliancesView(self, interaction, notice).display(interaction)
 
+    @reports_failure
     async def show_alliance_hub(self, interaction: discord.Interaction, alliance_id: int, notice: str = ""):
         """The page of one alliance."""
-        try:
-            if not await may_manage(interaction, alliance_id):
-                return
-            if not await asyncio.to_thread(_query, "alliance", "SELECT 1 FROM alliance_list WHERE alliance_id = ?",
-                                           (alliance_id,)):
-                await self.show_alliance_management(interaction, f"{theme.warnIcon} That alliance no longer exists.")
-                return
-            await AllianceView(self, interaction, alliance_id, notice).display(interaction)
-        except Exception as e:
-            await report_failed_click(interaction, "show_alliance_hub", e, MENU_OPEN_FAILED)
+        if not await may_manage(interaction, alliance_id):
+            return
+        if not await asyncio.to_thread(_query, "alliance", "SELECT 1 FROM alliance_list WHERE alliance_id = ?",
+                                       (alliance_id,)):
+            await self.show_alliance_management(interaction, f"{theme.warnIcon} That alliance no longer exists.")
+            return
+        await AllianceView(self, interaction, alliance_id, notice).display(interaction)
 
+    @reports_failure
     async def show_self_registration(self, interaction: discord.Interaction):
         """How players join: /register and the ID channels."""
-        try:
-            if not PermissionManager.is_admin(interaction.user.id)[1]:
-                await ui_v2.tell(interaction, f"{theme.deniedIcon} {ONLY_GLOBAL}")
-                return
-            await SelfRegistrationView(self, interaction.user.id, interaction.guild_id).display(interaction)
-        except Exception as e:
-            await report_failed_click(interaction, "show_self_registration", e, MENU_OPEN_FAILED)
+        if not PermissionManager.is_admin(interaction.user.id)[1]:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} {ONLY_GLOBAL}")
+            return
+        await SelfRegistrationView(self, interaction.user.id, interaction.guild_id).display(interaction)
 
+    @reports_failure
     async def show_permissions(self, interaction: discord.Interaction, notice: str = ""):
         """Display the Permissions sub-menu (admin management)."""
-        try:
-            if not PermissionManager.is_admin(interaction.user.id)[1]:
-                await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can manage permissions.")
-                return
-            await show_permissions(self, interaction, notice)
-        except Exception as e:
-            await report_failed_click(interaction, "show_permissions", e, MENU_OPEN_FAILED)
+        if not PermissionManager.is_admin(interaction.user.id)[1]:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can manage permissions.")
+            return
+        await show_permissions(self, interaction, notice)
 
+    @reports_failure
     async def show_maintenance(self, interaction: discord.Interaction, notice: str = ""):
         """Display the Maintenance sub-menu."""
-        try:
-            await MaintenanceView(self, interaction.user.id, notice).display(interaction)
-        except Exception as e:
-            await report_failed_click(interaction, "show_maintenance", e, MENU_OPEN_FAILED)
+        await MaintenanceView(self, interaction.user.id, notice).display(interaction)
 
 
 # ============================================================================
@@ -215,25 +214,15 @@ class MainMenuView(ui_v2.MenuLayout):
         return open_menu
 
 
-async def _route_to_cog(interaction: discord.Interaction, bot, cog_name: str,
-                        method_name: str, *args, missing_label: str | None = None):
-    """Call cog.method(interaction, *args), with friendly errors if the cog or
-    method is unavailable."""
+async def _route_to_cog(interaction: discord.Interaction, bot, cog_name: str, method_name: str, *args):
+    """Call cog.method(interaction, *args), with a friendly error when the module isn't loaded."""
     cog = bot.get_cog(cog_name)
-    if cog is None:
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} {missing_label or cog_name} module not found.",
-            ephemeral=True,
-        )
-        return
     method = getattr(cog, method_name, None)
     if callable(method):
         await method(interaction, *args)
         return
-    await interaction.response.send_message(
-        f"{theme.deniedIcon} {missing_label or cog_name} entry point not found.",
-        ephemeral=True,
-    )
+    missing = "module" if cog is None else "entry point"
+    await interaction.response.send_message(f"{theme.deniedIcon} {cog_name} {missing} not found.", ephemeral=True)
 
 
 async def setup(bot):

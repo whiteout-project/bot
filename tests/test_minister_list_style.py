@@ -65,7 +65,7 @@ def _list_line(cog, slot):
     schedule.svs_conn = cog.svs_conn
     schedule.users_conn = cog.users_conn
     schedule.alliance_conn = cog.alliance_conn
-    lines, _ = schedule.generate_time_list(GUILD, schedule.booked_times(GUILD, DAY))
+    lines = schedule.generate_time_list(GUILD, schedule.booked_times(GUILD, DAY))
     return _slot("\n".join(lines), slot)
 
 

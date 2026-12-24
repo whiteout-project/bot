@@ -14,12 +14,14 @@ from harness import fake_player_api
 ar = importlib.import_module("cogs.alliance_registration")
 gift_state_resolver = importlib.import_module("cogs.gift_state_resolver")
 
+ALLIANCE_DB = "file:registration_test?mode=memory&cache=shared"
 API_PLAYER = {"nickname": "Delta", "furnace_lv": 45, "kid": 245, "power": 5000}
 
 
 def _mk_cog(monkeypatch, home_kid=100):
     fake_player_api(monkeypatch, None, available=False)
-    alliance = sqlite3.connect(":memory:")
+    alliance = sqlite3.connect(ALLIANCE_DB, uri=True)
+    alliance.execute("DROP TABLE IF EXISTS alliance_list")
     alliance.execute("CREATE TABLE alliance_list (alliance_id INTEGER, name TEXT, kid INTEGER)")
     alliance.execute("INSERT INTO alliance_list VALUES (5, 'TestAlli', ?)", (home_kid,))
     alliance.commit()
@@ -27,12 +29,13 @@ def _mk_cog(monkeypatch, home_kid=100):
 
     def fake_connect(path, *a, **k):
         if str(path).endswith("alliance.sqlite"):
-            return alliance
+            return real_connect(ALLIANCE_DB, uri=True)
         return real_connect(path, *a, **k)
 
     monkeypatch.setattr(ar.sqlite3, "connect", fake_connect)
 
     cog = ar.AllianceRegistration.__new__(ar.AllianceRegistration)
+    cog.alliance_db = alliance  # the in-memory database lives as long as this connection
     cog.is_registration_enabled = lambda: True
     cog._get_user_row = lambda fid: None
     inserted = []

@@ -15,12 +15,13 @@ import sqlite3
 import time
 import unicodedata
 import logging
+from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, date, timedelta, timezone
 from cogs.attendance import MATPLOTLIB_AVAILABLE
-from . import ui_v2
-from .pimp_my_bot import theme, check_interaction_user, count_text, menu_timeout, confirm_timeout
+from . import info_message, ui_v2
+from .pimp_my_bot import theme, check_interaction_user, count_text, plural, menu_timeout, confirm_timeout
 from .permission_handler import PermissionManager, can_edit_upload, editor_mode_label, next_editor_mode
 from .alliance_member_edit import (
     ALLIANCE_TAG_RE as _ALLIANCE_TAG_RE, is_placeholder_name, new_member_name_input,
@@ -28,6 +29,7 @@ from .alliance_member_edit import (
 )
 from .alliance_api_sync import look_up_new_member, store_new_member
 from .bot_level_mapping import format_furnace_level
+from .db_helpers import add_missing_columns, alliance_name_of
 import numpy as np
 
 logger = logging.getLogger('bot')
@@ -49,7 +51,7 @@ except ImportError:
     RAPIDFUZZ_AVAILABLE = False
     logger.warning("rapidfuzz not installed — player-name resolution will fall back to manual entry only.")
 
-from . import onnx_lifecycle
+from . import ocr_resume, onnx_lifecycle
 
 # RapidOCR setup. Engines are lazy-loaded per language via onnx_lifecycle and
 # unloaded ~2 min after the last bear session finalises.
@@ -110,7 +112,7 @@ def remote_ocr_setting():
             if row:
                 val = row[0]
     except Exception:
-        val = None
+        pass
     _remote_ocr_cache = (now + 10.0, val)
     return val
 
@@ -148,9 +150,6 @@ if PIL_AVAILABLE:
         OCR_IMPORT_ERROR = f"{type(e).__name__}: {e}"
         logger.warning(f"OCR disabled — could not import rapidocr: {OCR_IMPORT_ERROR}")
         print(f"[WARNING] OCR disabled — could not import rapidocr: {OCR_IMPORT_ERROR}")
-    except Exception as e:
-        logger.error(f"Failed to initialize RapidOCR: {e}")
-        print(f"[ERROR] Failed to initialize RapidOCR: {e}")
 
 os.makedirs("db", exist_ok=True)
 
@@ -159,9 +158,7 @@ BEAR_DB_PATH = "db/bear_data.sqlite"
 
 def _ensure_bear_hunts_event_time(conn):
     """Idempotently add the optional event_time column to bear_hunts."""
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(bear_hunts)")]
-    if "event_time" not in cols:
-        conn.execute("ALTER TABLE bear_hunts ADD COLUMN event_time TEXT")
+    if add_missing_columns(conn, "bear_hunts", {"event_time": "TEXT"}):
         conn.commit()
 
 
@@ -257,6 +254,19 @@ def player_trap_slots(alliance_id: int, fid: int) -> list[int]:
             (alliance_id, fid),
         ).fetchall()
     return [r[0] for r in rows]
+
+
+def _utc_today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _split_keywords(raw: str | None) -> list[str]:
+    return [kw.strip() for kw in (raw or "").split(",") if kw.strip()]
+
+
+def _with_file(file: discord.File | None) -> dict:
+    """Send arguments for an optional file: file=None is not discord.py's MISSING and crashes the send."""
+    return {"file": file} if file else {}
 
 
 def get_farm_link(main_alliance_id: int) -> int | None:
@@ -381,18 +391,14 @@ def extract_hunt_date(text: str) -> str | None:
     Returns None when only expiry-side dates exist."""
     expiry = _EXPIRES_MARKER_RE.search(text)
     scan_text = text[:expiry.start()] if expiry else text
-    dates = []
-    for y, m, d in _HUNT_DATE_RE.findall(scan_text):
-        try:
-            yi, mi, di = int(y), int(m), int(d)
-        except ValueError:
-            continue
-        if 2020 <= yi <= 2099 and 1 <= mi <= 12 and 1 <= di <= 31:
-            dates.append((yi, mi, di))
-    if not dates:
-        return None
-    yi, mi, di = min(dates)
-    return f"{yi:04d}-{mi:02d}-{di:02d}"
+    dates = [(y, m, d) for y, m, d in (map(int, found) for found in _HUNT_DATE_RE.findall(scan_text))
+             if 2020 <= y <= 2099 and 1 <= m <= 12 and 1 <= d <= 31]
+    return "{:04d}-{:02d}-{:02d}".format(*min(dates)) if dates else None
+
+
+def _is_ranking_page(text: str) -> bool:
+    """A Damage Ranking page rather than the mail: it has an alliance tag on every row, or its own title."""
+    return len(_ALLIANCE_TAG_RE.findall(text)) >= 3 or bool(_REWARDS_TRAP_RE.search(text))
 
 
 def extract_bear_hunt_stats(text: str):
@@ -415,10 +421,7 @@ def extract_bear_hunt_stats(text: str):
 
     # Total damage dwarfs any per-player damage, so max() works.
     number_runs = list(_FORMATTED_NUMBER_RE.finditer(text))
-    if number_runs:
-        total_damage = max(int(re.sub(r'[^\d]', '', m.group(0))) for m in number_runs)
-    else:
-        total_damage = 0
+    total_damage = max((bear_damage(m.group(0)) for m in number_runs), default=0)
 
     marker = _RALLIES_MARKER_RE.search(text)
     if marker and marker.group(1) != "0":
@@ -441,7 +444,7 @@ def find_ranking_section_start(text: str):
     # Ranking pages carry a tag per row, breaking the "after the last ]"
     # heuristic. Fallback engines often drop the brackets, so also detect the
     # page by its "Damage Ranking" title and start at the ranking header.
-    if ranking_kw and (len(_ALLIANCE_TAG_RE.findall(text)) >= 3 or _REWARDS_TRAP_RE.search(text)):
+    if ranking_kw and _is_ranking_page(text):
         return ranking_kw.end()
     last_bracket = text.rfind(']')
     if last_bracket != -1:
@@ -451,11 +454,9 @@ def find_ranking_section_start(text: str):
         return None
     # A personal-rewards-only summary has no list; a ranking page shows that tab
     # label too, so only skip when no ranking list is present.
-    if _PERSONAL_REWARDS_RE.search(text) and not ranking_kw:
-        return None
     if ranking_kw:
         return ranking_kw.end()
-    return 0
+    return None if _PERSONAL_REWARDS_RE.search(text) else 0
 
 
 def _leading_rank(chunk: str):
@@ -465,7 +466,7 @@ def _leading_rank(chunk: str):
 
 
 def parse_player_rows(text: str, after_pos: int = None):
-    """Parse the damage-ranking section into [(name, damage, rank), ...].
+    """Parse the damage-ranking section into [{name, damage, rank}, ...].
     Names keep OCR noise — fuzzy resolution happens in the UI layer."""
     if after_pos is None:
         after_pos = find_ranking_section_start(text)
@@ -480,26 +481,22 @@ def parse_player_rows(text: str, after_pos: int = None):
     prev_end = 0
     for m in matches:
         chunks.append(tail[prev_end:m.start()])
-        damages.append(int(re.sub(r'[^\d]', '', m.group(0))))
+        damages.append(bear_damage(m.group(0)))
         prev_end = m.end()
 
     # Drop the "[Hunting Trap N]" section header from the first chunk.
     chunks[0] = re.sub(r'^.*\][^A-Za-z]*', '', chunks[0], count=1)
-    # Strip the "Damage Points" suffix; \s* also catches a glued "DamagePoints".
     for i, c in enumerate(chunks):
-        chunks[i] = _ROW_LABEL_SUFFIX_RE.sub('', c).rstrip()
-
-    # Strip the per-row alliance tag so rows aren't dropped by the bracket filter.
-    for i, c in enumerate(chunks):
+        c = _ROW_LABEL_SUFFIX_RE.sub('', c).rstrip()
+        # Strip the per-row alliance tag so rows aren't dropped by the bracket filter.
         c = _ALLIANCE_TAG_RE.sub(' ', c)
         # Fallback OCR garbles the ']' into a letter, gluing the 3-char tag onto a
         # non-Latin name ("[CATI旭東興業"). Strip [ + 3 tag chars + the garbled ].
-        c = re.sub(r'^\s*\[[A-Za-z0-9]{3}[A-Za-z]?(?=[^\x00-\x7F])', '', c)
-        chunks[i] = c
+        chunks[i] = re.sub(r'^\s*\[[A-Za-z0-9]{3}[A-Za-z]?(?=[^\x00-\x7F])', '', c)
 
     # Ranking panels pin the viewer's own row at the bottom out of rank order;
     # drop it when its rank confirms the break (unreadable rank stays).
-    is_ranking = len(_ALLIANCE_TAG_RE.findall(text)) >= 3 or bool(_REWARDS_TRAP_RE.search(text))
+    is_ranking = _is_ranking_page(text)
     if is_ranking and len(chunks) >= 2:
         last_rank, prev_rank = _leading_rank(chunks[-1]), _leading_rank(chunks[-2])
         if last_rank is not None and prev_rank is not None and last_rank <= prev_rank:
@@ -511,8 +508,9 @@ def parse_player_rows(text: str, after_pos: int = None):
         valid.remove(0)
 
     for _ in range(4):
-        stripped = _strip_common_trailing_token([chunks[i] for i in valid])
-        if stripped == [chunks[i] for i in valid]:
+        names = [chunks[i] for i in valid]
+        stripped = _strip_common_trailing_token(names)
+        if stripped == names:
             break
         for idx, new_c in zip(valid, stripped):
             chunks[idx] = new_c
@@ -539,7 +537,7 @@ def parse_player_rows(text: str, after_pos: int = None):
         rank_m = re.search(r'(?<!\S)(\d{1,2})(?!\S)', chunk)
         if rank_m:
             rank = int(rank_m.group(1))
-            chunk = (chunk[:rank_m.start()] + ' ' + chunk[rank_m.end():])
+            chunk = chunk[:rank_m.start()] + ' ' + chunk[rank_m.end():]
         name = re.sub(r'\s+', ' ', chunk).strip()
         # Strip leading ≤3-char tokens (label leak from previous row's
         # "Damage Points:") when followed by a real 4+ char name.
@@ -555,27 +553,18 @@ def _better_row(existing, candidate, roster=None) -> bool:
     Order: name presence > roster score > rank info > name length."""
     e_name = existing.get('name') or ''
     c_name = candidate.get('name') or ''
-    if not e_name and c_name:
-        return True
-    if e_name and not c_name:
-        return False
+    if bool(e_name) != bool(c_name):
+        return bool(c_name)
 
-    if roster and e_name and c_name:
-        e_cands = match_roster(e_name, roster)
-        c_cands = match_roster(c_name, roster)
-        e_score = e_cands[0][2] if e_cands else 0
-        c_score = c_cands[0][2] if c_cands else 0
+    if roster and e_name:
+        e_score, c_score = name_match_score(e_name, roster), name_match_score(c_name, roster)
         if c_score != e_score:
             return c_score > e_score
 
-    if existing.get('rank') is None and candidate.get('rank') is not None:
-        return True
-    if existing.get('rank') is not None and candidate.get('rank') is None:
-        return False
-
-    if e_name and c_name and len(c_name) > len(e_name) + 2:
-        return True
-    return False
+    e_ranked, c_ranked = existing.get('rank') is not None, candidate.get('rank') is not None
+    if e_ranked != c_ranked:
+        return c_ranked
+    return len(c_name) > len(e_name) + 2
 
 
 MATCH_AUTO_CONFIRM = 90
@@ -640,13 +629,15 @@ _LANG_UNICODE_RANGES = {
 }
 
 
+def _in_ranges(char: str, ranges) -> bool:
+    return any(lo <= ord(char) <= hi for lo, hi in ranges)
+
+
 def _output_matches_lang_script(text: str, lang: str) -> bool:
     """True when `text` has any char in `lang`'s expected Unicode range.
     Latin/`ch` engines aren't filtered (no range to check against)."""
     ranges = _LANG_UNICODE_RANGES.get(lang)
-    if not ranges:
-        return True
-    return any(any(lo <= ord(c) <= hi for lo, hi in ranges) for c in text)
+    return not ranges or any(_in_ranges(c, ranges) for c in text)
 
 
 _RTL_RANGES = [(0x0590, 0x08FF), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF)]
@@ -654,34 +645,24 @@ _RTL_LANGS = {"arabic"}
 
 
 def _has_rtl(text: str) -> bool:
-    return any(any(lo <= ord(c) <= hi for lo, hi in _RTL_RANGES) for c in text)
+    return any(_in_ranges(c, _RTL_RANGES) for c in text)
 
 
 def _extract_script_substrings_with_pos(text: str, lang: str, *, min_script_chars: int = 2) -> list:
-    """Like `_extract_script_substrings` but returns `(substring, start_pos)`
-    tuples so callers can position-align substrings to row anchors.
+    """The distinct runs of `lang`'s script in `text` as `(substring, start_pos)`
+    tuples, so callers can position-align them to row anchors.
     """
     ranges = _LANG_UNICODE_RANGES.get(lang)
     if not ranges:
         return []
 
-    def _in_script(c):
-        return any(lo <= ord(c) <= hi for lo, hi in ranges)
-
     char_class = ''.join(f'\\u{lo:04X}-\\u{hi:04X}' for lo, hi in ranges)
-    pattern = re.compile(f'[{char_class}\\s]+', re.UNICODE)
-    out, seen = [], set()
-    for m in pattern.finditer(text):
+    found: dict = {}  # substring -> position of its first appearance
+    for m in re.finditer(f'[{char_class}\\s]+', text):
         s = m.group(0).strip()
-        if not s:
-            continue
-        if sum(1 for c in s if _in_script(c)) < min_script_chars:
-            continue
-        if s in seen:
-            continue
-        seen.add(s)
-        out.append((s, m.start()))
-    return out
+        if sum(1 for c in s if _in_ranges(c, ranges)) >= min_script_chars:
+            found.setdefault(s, m.start())
+    return list(found.items())
 
 
 def _reverse_for_rtl(text: str, lang: str) -> str:
@@ -820,19 +801,21 @@ def get_ocr_model(lang: str):
     return model
 
 
-def _ocr_image_with_engine(image_bytes: bytes, engine) -> str:
-    """Sync OCR call against an already-loaded engine. Returns space-joined
-    text or "". Pulled out so async callers can dispatch via to_thread."""
-    if engine is None or not image_bytes:
-        return ""
+def _run_engine(image_bytes: bytes, engine):
+    """Shrink the image to MAX_OCR_DIM and read it. Sync, so callers dispatch it via to_thread."""
     with Image.open(io.BytesIO(image_bytes)) as src:
         image = src.convert('RGB')
     try:
         if max(image.size) > MAX_OCR_DIM:
             image.thumbnail((MAX_OCR_DIM, MAX_OCR_DIM), Image.LANCZOS)
-        result = engine(np.array(image))
+        return engine(np.array(image))
     finally:
         image.close()
+
+
+def _ocr_image_with_engine(image_bytes: bytes, engine) -> str:
+    """Sync OCR call against an already-loaded engine. Returns space-joined text or ""."""
+    result = _run_engine(image_bytes, engine)
     if not result:
         return ""
     if hasattr(result, 'txts') and result.txts:
@@ -915,6 +898,26 @@ async def _remote_ocr_boxed(image_bytes: bytes, lang: str):
             if isinstance(item, dict) and isinstance(item.get("text"), str)]
 
 
+async def _run_local_ocr(read, image_bytes: bytes, lang: str, session):
+    """Runs `read(image_bytes, engine)` off-thread on the local engine for `lang`.
+    None when that engine isn't available."""
+    if not OCR_AVAILABLE:
+        return None
+    model = get_ocr_model(lang)
+    if model is None:
+        return None
+    if session is not None:
+        engine = await session._ensure_engine(lang)
+        if engine is None:
+            return None
+        result = await asyncio.to_thread(read, image_bytes, engine)
+    else:
+        async with model.use() as engine:
+            result = await asyncio.to_thread(read, image_bytes, engine)
+    await _maybe_breathe()
+    return result
+
+
 async def ocr_bytes(image_bytes: bytes, lang: str = DEFAULT_OCR_LANG, *, session=None) -> str:
     """OCR `image_bytes` → space-joined text, or "" on failure.
 
@@ -927,37 +930,14 @@ async def ocr_bytes(image_bytes: bytes, lang: str = DEFAULT_OCR_LANG, *, session
         remote = await _remote_ocr_text(image_bytes, lang)
         if remote is not None:
             return remote
-    if not OCR_AVAILABLE:
-        return ""
-    model = get_ocr_model(lang)
-    if model is None:
-        return ""
-    if session is not None:
-        engine = await session._ensure_engine(lang)
-        if engine is None:
-            return ""
-        result = await asyncio.to_thread(_ocr_image_with_engine, image_bytes, engine)
-    else:
-        async with model.use() as engine:
-            result = await asyncio.to_thread(_ocr_image_with_engine, image_bytes, engine)
-    await _maybe_breathe()
-    return result
+    return await _run_local_ocr(_ocr_image_with_engine, image_bytes, lang, session) or ""
 
 
 def _ocr_image_with_engine_boxed(image_bytes, engine) -> list:
     """Sync OCR call that preserves bounding boxes. Returns [(text, box), ...]
     where box is a list of 4 [x, y] corner coords. Empty list on failure or
     when the engine returned an unrecognised result format."""
-    if engine is None or not image_bytes:
-        return []
-    with Image.open(io.BytesIO(image_bytes)) as src:
-        image = src.convert('RGB')
-    try:
-        if max(image.size) > MAX_OCR_DIM:
-            image.thumbnail((MAX_OCR_DIM, MAX_OCR_DIM), Image.LANCZOS)
-        result = engine(np.array(image))
-    finally:
-        image.close()
+    result = _run_engine(image_bytes, engine)
     if not result:
         return []
     # Newer RapidOCR returns an object with .txts and .boxes parallel lists.
@@ -965,11 +945,8 @@ def _ocr_image_with_engine_boxed(image_bytes, engine) -> list:
         return list(zip([str(t) for t in result.txts], list(result.boxes)))
     # Older iterable API: (box, text) or (box, text, score) per item.
     if hasattr(result, '__iter__'):
-        out = []
-        for item in result:
-            if isinstance(item, (list, tuple)) and len(item) >= 2:
-                out.append((str(item[1]), item[0]))
-        return out
+        return [(str(item[1]), item[0]) for item in result
+                if isinstance(item, (list, tuple)) and len(item) >= 2]
     return []
 
 
@@ -1057,21 +1034,7 @@ async def ocr_bytes_with_boxes(image_bytes: bytes, lang: str = DEFAULT_OCR_LANG,
         remote = await _remote_ocr_boxed(image_bytes, lang)
         if remote is not None:
             return remote
-    if not OCR_AVAILABLE:
-        return []
-    model = get_ocr_model(lang)
-    if model is None:
-        return []
-    if session is not None:
-        engine = await session._ensure_engine(lang)
-        if engine is None:
-            return []
-        result = await asyncio.to_thread(_ocr_image_with_engine_boxed, image_bytes, engine)
-    else:
-        async with model.use() as engine:
-            result = await asyncio.to_thread(_ocr_image_with_engine_boxed, image_bytes, engine)
-    await _maybe_breathe()
-    return result
+    return await _run_local_ocr(_ocr_image_with_engine_boxed, image_bytes, lang, session) or []
 
 
 async def ocr_rows_with_fallback(image_bytes: bytes, *, primary_lang: str,
@@ -1133,12 +1096,16 @@ async def ocr_rows_with_fallback(image_bytes: bytes, *, primary_lang: str,
         attempts += 1
         logger.info(f"OCR fallback [{fb}]: {fb_repaired!r}")
         fb_rows = parse(fb_repaired)
-        if fb in _RTL_LANGS:
-            for fr in fb_rows:
-                if fr.get("name"):
-                    fr["name"] = _reverse_for_rtl(fr["name"], fb)
+        for fr in fb_rows:
+            if fr.get("name"):
+                fr["name"] = _reverse_for_rtl(fr["name"], fb)
         merge(rows, fb_rows, fb_repaired, fb, primary_boxed=primary_boxed, fb_boxed=fb_boxed)
     return rows, text
+
+
+def _known_langs(codes: str | None) -> list[str]:
+    """The known language codes in a comma-separated setting."""
+    return [code for code in map(str.strip, (codes or "").split(",")) if code in OCR_LANG_CODES]
 
 
 def detect_fallback_langs(names, *, primary: str = "en") -> list[str]:
@@ -1187,8 +1154,7 @@ def auto_managed_fallbacks(alliance_id, names, *, primary: str = "en",
             if not row:
                 return []
             auto_manage = row[0] if row[0] is not None else 1
-            stored = [c.strip() for c in (row[1] or "").split(",")
-                      if c.strip() in OCR_LANG_CODES and c.strip() != primary]
+            stored = [code for code in _known_langs(row[1]) if code != primary]
             if not auto_manage:
                 return stored
             detected = detect_fallback_langs(names, primary=primary)
@@ -1236,16 +1202,11 @@ def _strip_minority_script(name: str, threshold: float = 0.85) -> str:
     legitimately mixed."""
     if not name:
         return name
-    counts: dict[str, int] = {}
-    for c in name:
-        s = _script_of(c)
-        if s and s != 'other':
-            counts[s] = counts.get(s, 0) + 1
+    counts = Counter(s for s in map(_script_of, name) if s and s != 'other')
     if len(counts) < 2:
         return name
-    total = sum(counts.values())
     dom = max(counts, key=counts.get)
-    if counts[dom] / total < threshold:
+    if counts[dom] / sum(counts.values()) < threshold:
         return name
     return ''.join(c for c in name if _script_of(c) in (None, dom, 'other'))
 
@@ -1517,15 +1478,15 @@ def _format_last_used(last_run_at: str | None) -> str:
     return f"{delta} days ago"
 
 
+def _confident_fid(name: str | None, roster: list | None):
+    """The fid of the best roster match when it is good enough to auto-confirm, else None."""
+    cands = match_roster(name, roster)
+    return cands[0][0] if cands and cands[0][2] >= MATCH_AUTO_CONFIRM else None
+
+
 def _collect_claimed_fids(img_rows: dict, roster: list | None) -> set:
     """Roster fids already auto-confirmed by a row in img_rows."""
-    claimed: set = set()
-    if roster:
-        for r in img_rows.values():
-            cands = match_roster(r.get('name') or '', roster)
-            if cands and cands[0][2] >= MATCH_AUTO_CONFIRM:
-                claimed.add(cands[0][0])
-    return claimed
+    return {_confident_fid(r.get('name'), roster) for r in img_rows.values()} - {None}
 
 
 def _row_name_from_tokens(tokens) -> str:
@@ -1535,15 +1496,12 @@ def _row_name_from_tokens(tokens) -> str:
     parts = []
     for text, _x in tokens:
         t = text.strip()
-        if not t:
+        if not t or _FORMATTED_NUMBER_RE.search(t):  # the damage number (+ glued label)
             continue
-        if _FORMATTED_NUMBER_RE.search(t):        # the damage number (+ glued label)
-            continue
-        if re.fullmatch(r'[\d,\.]+', t):          # bare number: rank badge or garbled damage
+        if re.fullmatch(r'[\d,\.]+', t):  # bare number: rank badge or garbled damage
             continue
         parts.append(t)
-    name = ' '.join(parts)
-    name = _ALLIANCE_TAG_RE.sub(' ', name)        # drop clean [xyz] tag if present
+    name = _ALLIANCE_TAG_RE.sub(' ', ' '.join(parts))  # drop clean [xyz] tag if present
     name = re.sub(r'\s+', ' ', name).strip()
     # Match parse_player_rows cleaning: drop the "Damage Points" label and a
     # bracket-less tag leak, so box-align names resolve as well as parser names.
@@ -1557,7 +1515,7 @@ def _row_damage(tokens):
     for text, _x in tokens:
         m = _FORMATTED_NUMBER_RE.search(text)
         if m:
-            return int(re.sub(r'[^\d]', '', m.group(0)))
+            return bear_damage(m.group(0))
     return None
 
 
@@ -1566,21 +1524,15 @@ def merge_fallback_rows_by_boxes(img_rows, primary_boxed, fb_boxed, roster,
     """Geometric merge: align primary rows to fallback rows by Y overlap and
     fill each unfilled img_rows[damage] with the aligned fallback name. Never
     uses the fallback's number. Returns True if any row was filled."""
-    p_rows = _boxed_rows(primary_boxed)
-    f_rows = _boxed_rows(fb_boxed)
-    if not p_rows or not f_rows:
-        return False
     filled = False
-    for p_row, f_row in _align_rows_by_y(p_rows, f_rows):
+    for p_row, f_row in _align_rows_by_y(_boxed_rows(primary_boxed), _boxed_rows(fb_boxed)):
         if f_row is None:
             continue
         damage = _row_damage(p_row["tokens"])
-        existing = img_rows.get(damage) if damage is not None else None
+        existing = img_rows.get(damage)
         if not existing or not is_row_unfilled(existing, roster):
             continue
-        name = _row_name_from_tokens(f_row["tokens"])
-        if fb_lang in _RTL_LANGS and name:
-            name = _reverse_for_rtl(name, fb_lang)
+        name = _reverse_for_rtl(_row_name_from_tokens(f_row["tokens"]), fb_lang)
         if not name:
             continue
         if name_match_score(name, roster) > name_match_score(existing.get("name") or "", roster):
@@ -1603,10 +1555,10 @@ def merge_fallback_rows_by_damage(img_rows: dict, fb_rows: list,
         existing = img_rows.get(fr['damage'])
         if not existing or not fr.get('name'):
             continue
-        cands = match_roster(fr['name'], roster) if roster else []
-        if cands and cands[0][2] >= MATCH_AUTO_CONFIRM and cands[0][0] in claimed_fids:
-            existing_cands = match_roster(existing.get('name') or '', roster) if roster else []
-            if not existing_cands or existing_cands[0][0] != cands[0][0]:
+        fid = _confident_fid(fr['name'], roster)
+        if fid in claimed_fids:
+            existing_cands = match_roster(existing.get('name') or '', roster)
+            if not existing_cands or existing_cands[0][0] != fid:
                 continue
         if name_match_score(fr['name'], roster) > name_match_score(existing.get('name') or '', roster):
             existing['name'] = fr['name']
@@ -1653,12 +1605,7 @@ def fill_unfilled_by_position(img_rows: dict, fb_text: str,
         return
 
     # Per-substring noise filter (token appears 3+ times → drop it).
-    from collections import Counter
-    token_counts: Counter = Counter()
-    for s, _pos in subs_with_pos:
-        for tok in set(s.split()):
-            if len(tok) >= 2:
-                token_counts[tok] += 1
+    token_counts = Counter(tok for s, _pos in subs_with_pos for tok in dict.fromkeys(s.split()) if len(tok) >= 2)
     noise = sorted(
         (tok for tok, count in token_counts.items() if count >= 3),
         key=len, reverse=True,
@@ -1667,14 +1614,10 @@ def fill_unfilled_by_position(img_rows: dict, fb_text: str,
     def _strip_noise(s: str) -> str:
         for nt in noise:
             s = s.replace(nt, ' ')
-        return ' '.join(s.split()).strip()
+        return ' '.join(s.split())
 
     # Build (pos, cleaned_substring) keeping only non-empty post-strip.
-    clean_with_pos = []
-    for s, p in subs_with_pos:
-        cs = _strip_noise(s)
-        if cs:
-            clean_with_pos.append((p, cs))
+    clean_with_pos = [(p, cs) for s, p in subs_with_pos if (cs := _strip_noise(s))]
     if not clean_with_pos:
         return
 
@@ -1683,35 +1626,22 @@ def fill_unfilled_by_position(img_rows: dict, fb_text: str,
     for row_idx, row in enumerate(sorted_rows):
         if not is_row_unfilled(row, roster):
             continue
-        prev_pos = -1
-        next_pos = len(fb_text)
-        for a_pos, a_idx in anchors:
-            if a_idx < row_idx and a_pos > prev_pos:
-                prev_pos = a_pos
-            elif a_idx > row_idx and a_pos < next_pos:
-                next_pos = a_pos
+        prev_pos = max((pos for pos, idx in anchors if idx < row_idx), default=-1)
+        next_pos = min((pos for pos, idx in anchors if idx > row_idx), default=len(fb_text))
         in_range = [cs for p, cs in clean_with_pos if prev_pos < p < next_pos]
-        if not in_range:
+        # The longest one that isn't already another row's player.
+        for cs in sorted(in_range, key=len, reverse=True):
+            best = _reverse_for_rtl(cs, fb_lang)
+            fid = _confident_fid(best, roster)
+            if fid not in claimed_fids:
+                break
+        else:
             continue
-        in_range.sort(key=len, reverse=True)
-        best = None
-        for cs in in_range:
-            display_cs = _reverse_for_rtl(cs, fb_lang) if fb_lang in _RTL_LANGS else cs
-            cands = match_roster(display_cs, roster) if roster else []
-            if cands and cands[0][2] >= MATCH_AUTO_CONFIRM and cands[0][0] in claimed_fids:
-                continue
-            best = display_cs
-            break
-        if best is None:
-            continue
-        existing_score = name_match_score(row.get('name') or '', roster)
-        new_score = name_match_score(best, roster)
-        if new_score <= existing_score:
+        if name_match_score(best, roster) <= name_match_score(row.get('name') or '', roster):
             continue
         row['name'] = best
-        new_cands = match_roster(best, roster) if roster else []
-        if new_cands and new_cands[0][2] >= MATCH_AUTO_CONFIRM:
-            claimed_fids.add(new_cands[0][0])
+        if fid is not None:
+            claimed_fids.add(fid)
         logger.info(
             f"Bear OCR fallback [{fb_lang}] filled (by-position) "
             f"{best!r} for damage {row['damage']} ({filename})"
@@ -1725,10 +1655,7 @@ def _strip_common_trailing_token(chunks):
     """
     if len(chunks) < 2:
         return chunks
-    last_tokens = [c.split()[-1] for c in chunks if c.split()]
-    counts = {}
-    for t in last_tokens:
-        counts[t] = counts.get(t, 0) + 1
+    counts = Counter(c.split()[-1] for c in chunks if c.split())
     recurring = {t for t, n in counts.items() if n >= 2}
     if not recurring:
         return chunks
@@ -1751,13 +1678,7 @@ def bear_damage(raw) -> int:
 
 def format_damage_for_embed(value) -> str:
     """Formats integer with commas for embed display."""
-    try:
-        cleaned = re.sub(r"[^\d]", "", str(value))
-        if not cleaned:
-            return "0"
-        return f"{int(cleaned):,}"
-    except Exception:
-        return "0"
+    return f"{bear_damage(value):,}"
 
 
 def validate_bear_submission(date_str, hunting_trap, rallies, total_damage):
@@ -1770,25 +1691,17 @@ def validate_bear_submission(date_str, hunting_trap, rallies, total_damage):
         errors.append("Date must be in YYYY-MM-DD format.")
 
     try:
-        hunting_trap = int(hunting_trap)
-        if not 1 <= hunting_trap <= MAX_TRAPS:
+        if not 1 <= int(hunting_trap) <= MAX_TRAPS:
             errors.append(f"Hunting trap must be 1-{MAX_TRAPS}.")
     except Exception:
         errors.append(f"Hunting trap must be a number (1-{MAX_TRAPS}).")
 
-    try:
-        rallies = int(rallies)
-        if rallies <= 0:
-            errors.append("Rallies must be a number greater than 0.")
-    except Exception:
-        errors.append("Rallies must be a whole number.")
-
-    try:
-        total_damage = int(total_damage)
-        if total_damage <= 0:
-            errors.append("Total damage must be a number greater than 0.")
-    except Exception:
-        errors.append("Total damage must be a whole number.")
+    for name, value in (("Rallies", rallies), ("Total damage", total_damage)):
+        try:
+            if int(value) <= 0:
+                errors.append(f"{name} must be a number greater than 0.")
+        except Exception:
+            errors.append(f"{name} must be a whole number.")
 
     return errors
 
@@ -1820,14 +1733,10 @@ class EventGroup:
     image_count: int = 0
 
     def merge(self, result: ImageResult, roster: list | None = None):
-        if not self.trap_value and result.trap:
-            self.trap_value = result.trap
-        if not self.rallies_value and result.rallies:
-            self.rallies_value = result.rallies
-        if not self.date_value and result.date:
-            self.date_value = result.date
-        if result.total_damage > self.damage_int:
-            self.damage_int = result.total_damage
+        self.trap_value = self.trap_value or result.trap
+        self.rallies_value = self.rallies_value or result.rallies
+        self.date_value = self.date_value or result.date
+        self.damage_int = max(self.damage_int, result.total_damage)
         for row in result.rows.values():
             key = row['damage']
             existing = self.merged_rows.get(key)
@@ -1853,14 +1762,9 @@ class EventGroup:
                 f"  dmg={new_dmg} existing={existing_row.get('name')!r} "
                 f"new={new_row.get('name')!r} → {status}"
             )
-            if status == 'same':
-                has_agreement = True
-            elif status == 'different':
-                has_conflict = True
-        if has_agreement:
-            decision = True
-        else:
-            decision = not has_conflict
+            has_agreement |= status == 'same'
+            has_conflict |= status == 'different'
+        decision = has_agreement or not has_conflict
         if details:
             logger.info(
                 f"Bear cluster: is_compatible={decision} "
@@ -1877,17 +1781,8 @@ class EventGroup:
 def _row_pair_status(row_a: dict, row_b: dict, roster: list) -> str:
     """Compare two rows sharing a damage value: 'same' / 'different' /
     'unknown' (when either name lacks a confident roster match)."""
-    name_a = (row_a.get('name') or '').strip()
-    name_b = (row_b.get('name') or '').strip()
-    if not name_a or not name_b or not roster:
-        return 'unknown'
-    cand_a = match_roster(name_a, roster)
-    cand_b = match_roster(name_b, roster)
-    if not cand_a or not cand_b:
-        return 'unknown'
-    fid_a, _, score_a = cand_a[0]
-    fid_b, _, score_b = cand_b[0]
-    if score_a < MATCH_AUTO_CONFIRM or score_b < MATCH_AUTO_CONFIRM:
+    fid_a, fid_b = (_confident_fid((row.get('name') or '').strip(), roster) for row in (row_a, row_b))
+    if fid_a is None or fid_b is None:
         return 'unknown'
     return 'same' if fid_a == fid_b else 'different'
 
@@ -1908,16 +1803,10 @@ class BearAutoDeleteTracker:
     def register(self):
         self.pending += 1
 
-    async def on_submit(self):
-        self.any_submitted = True
+    async def resolve(self, submitted: bool):
+        """Called once per review, when it is submitted, cancelled or timed out."""
+        self.any_submitted |= submitted
         self.pending -= 1
-        await self._maybe_delete()
-
-    async def on_cancel(self):
-        self.pending -= 1
-        await self._maybe_delete()
-
-    async def _maybe_delete(self):
         if not self.enabled:
             logger.info("Bear auto-delete: skipped (disabled in alliance settings)")
             return
@@ -2036,45 +1925,25 @@ class BearSession:
             'processed_images': self.processed_images,
             'known_total_images': self.known_total_images,
             'any_ocr_success': self.any_ocr_success,
-            'events': [{
-                'trap_value': e.trap_value, 'rallies_value': e.rallies_value,
-                'damage_int': e.damage_int, 'date_value': e.date_value,
-                'image_count': e.image_count,
-                'merged_rows': {str(k): v for k, v in e.merged_rows.items()},
-            } for e in self.events],
+            'events': [{**vars(e), 'merged_rows': {str(k): v for k, v in e.merged_rows.items()}}
+                       for e in self.events],
         }
 
     def restore_events(self, payload: dict) -> None:
         self.processed_images = payload.get('processed_images', 0)
         self.known_total_images = payload.get('known_total_images', 0)
         self.any_ocr_success = payload.get('any_ocr_success', False)
-        self.events = []
-        for ed in payload.get('events', []):
-            e = EventGroup()
-            e.trap_value = ed.get('trap_value', '')
-            e.rallies_value = ed.get('rallies_value', '')
-            e.damage_int = ed.get('damage_int', 0)
-            e.date_value = ed.get('date_value', '')
-            e.image_count = ed.get('image_count', 0)
-            mr = {}
-            for k, v in (ed.get('merged_rows') or {}).items():
-                try:
-                    k = int(k)
-                except (TypeError, ValueError):
-                    pass
-                mr[k] = v
-            e.merged_rows = mr
-            self.events.append(e)
+        self.events = [
+            EventGroup(**{**saved, 'merged_rows': {int(k): v for k, v in saved['merged_rows'].items()}})
+            for saved in payload.get('events', [])]
 
     def save_snapshot(self) -> None:
         if self.finalized:
             # In-flight batches must not re-create a deleted snapshot (phantom recovery).
             return
-        from . import ocr_resume
         ocr_resume.save(self._snapshot_key(), 'bear', self.snapshot_payload())
 
     def delete_snapshot(self) -> None:
-        from . import ocr_resume
         ocr_resume.delete(self._snapshot_key())
 
     async def resume(self) -> None:
@@ -2105,8 +1974,7 @@ class BearSession:
         return new_event
 
     def restart_timer(self):
-        if self.timer_task and not self.timer_task.done():
-            self.timer_task.cancel()
+        self.stop_timer()
         self.timer_task = asyncio.create_task(self._timer_run())
 
     async def _timer_run(self):
@@ -2142,7 +2010,7 @@ class BearSession:
         if working:
             lang = _ocr_lang_short(self.current_lang) if self.current_lang else ""
             step = "retrying names" if self.current_phase == 'fallback' else "reading"
-            bar = self._progress_bar(self.current_image_idx, self.current_image_total or 1)
+            bar = ui_v2.progress_bar(self.current_image_idx, self.current_image_total or 1)
             blocks += [
                 ui_v2.text(f"{bar} **{self.current_image_idx}/{self.current_image_total}** · "
                            f"{theme.processingIcon} {step}{f' ({lang})' if lang else ''}…"),
@@ -2154,12 +2022,6 @@ class BearSession:
             blocks.append(ui_v2.note(
                 f"{theme.hourglassIcon} Waiting up to {self.timeout_min} min for more screenshots"))
         return blocks
-
-    @staticmethod
-    def _progress_bar(current: int, total: int) -> str:
-        width = max(min(total, 12), 6)
-        filled = max(0, min(width, round(current / total * width))) if total else 0
-        return "▰" * filled + "▱" * (width - filled)
 
     @staticmethod
     def _event_text(event: EventGroup) -> str:
@@ -2236,13 +2098,19 @@ class BearSession:
             await self.render_progress()
             self.restart_timer()
 
+    def _close(self) -> bool:
+        """Ends the session for good. False when it had already ended."""
+        if self.finalized:
+            return False
+        self.finalized = True
+        self.stop_timer()
+        _active_sessions.pop((self.channel_id, self.user_id), None)
+        return True
+
     async def finalize(self, *, timed_out: bool = False):
         async with self.lock:
-            if self.finalized:
+            if not self._close():
                 return
-            self.finalized = True
-            self.stop_timer()
-            _active_sessions.pop((self.channel_id, self.user_id), None)
         try:
             await self.cog._finalize_session(self, timed_out=timed_out)
             # Delete the crash-resume snapshot only on success so a restart can recover after errors.
@@ -2253,11 +2121,8 @@ class BearSession:
     async def cancel(self):
         self.cancel_requested = True
         async with self.lock:
-            if self.finalized:
+            if not self._close():
                 return
-            self.finalized = True
-            self.stop_timer()
-            _active_sessions.pop((self.channel_id, self.user_id), None)
             self.delete_snapshot()
         await self._release_all_engines()
         if self.progress_msg:
@@ -2325,10 +2190,9 @@ class BearSessionButton(discord.ui.DynamicItem[discord.ui.Button],
         mode = session.cog.get_bear_settings(session.alliance_id).get("review_editors") if session else None
         if not can_edit_upload(interaction.user.id, self.user_id, mode,
                                session.alliance_id if session else 0, interaction.guild_id):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Only the user who started this session can finalize it.",
-                ephemeral=True,
-            )
+            await ui_v2.tell(
+                interaction,
+                f"{theme.deniedIcon} Only the user who started this session can finalize it.")
             return
         if session is None:
             await _retire_stale_recovery(interaction)
@@ -2377,7 +2241,7 @@ def bear_data_blocks(
     avg_damage = int(sum(total_damages) / len(total_damages))
     last_rallies, last_damage = rallies_list[-1], total_damages[-1]
     image_file = _render_damage_chart(
-        dates, total_damages,
+        [(None, dates, total_damages)],
         title=f"{alliance_name} Total Damage Over Time - Trap {hunting_trap}",
         ylabel="Total Damage",
     )
@@ -2407,10 +2271,9 @@ def bear_data_blocks_combined(
             f"{int(sum(rallies_list) / len(dates))} rallies"
         )
     image_file = _render_damage_chart(
-        None, None,
+        [(f"Trap {trap}", dates, damages) for trap, dates, _, damages in trap_series],
         title=f"{alliance_name} Total Damage Over Time - All Traps",
         ylabel="Total Damage",
-        series=[(f"Trap {trap}", dates, damages) for trap, dates, _, damages in trap_series],
     )
     return _bear_chart_blocks(f"{alliance_name} · All Traps", "\n".join(stats), image_file), image_file
 
@@ -2428,17 +2291,10 @@ def _format_damage_axis(x, _pos):
     return f"{int(x)}"
 
 
-def _render_damage_chart(dates, values, *, title, ylabel="Damage", series=None):
-    """discord.File('plot.png') with the styled line chart, or None on
-    failure. Pass `series=[(label, dates, values), ...]` for multi-line;
-    legacy single-line callers keep the `dates, values` positional form."""
-    if not MATPLOTLIB_AVAILABLE:
-        return None
-    if series is None:
-        if not dates:
-            return None
-        series = [(None, dates, values)]
-    if not any(s[1] for s in series):
+def _render_damage_chart(series, *, title, ylabel="Damage"):
+    """discord.File('plot.png') with one styled line per `(label, dates, values)`
+    in `series`, or None on failure."""
+    if not MATPLOTLIB_AVAILABLE or not any(dates for _, dates, _ in series):
         return None
     import matplotlib
     matplotlib.use('Agg', force=False)  # non-interactive backend; avoids Tkinter (fatal off the main thread on Windows)
@@ -2449,10 +2305,8 @@ def _render_damage_chart(dates, values, *, title, ylabel="Damage", series=None):
     try:
         plt.style.use("fivethirtyeight")
         fig = plt.figure(figsize=(10, 7), facecolor="#1a1a2d")
-        for label, s_dates, s_values in series:
-            if not s_dates:
-                continue
-            plt.plot(s_dates, s_values, marker='o', linewidth=3, label=label)
+        for label, dates, values in series:
+            plt.plot(dates, values, marker='o', linewidth=3, label=label)
         ax = plt.gca()
         ax.set_facecolor("#1a1a2d")
         for spine in ax.spines.values():
@@ -2467,7 +2321,7 @@ def _render_damage_chart(dates, values, *, title, ylabel="Damage", series=None):
         ax.xaxis.set_major_locator(MaxNLocator(nbins=15))
         plt.xticks(rotation=45, color="white")
         ax.yaxis.set_major_formatter(FuncFormatter(_format_damage_axis))
-        if len(series) > 1 and any(label for label, _, _ in series):
+        if len(series) > 1:
             legend = plt.legend(loc="upper left", facecolor="#1a1a2d", edgecolor="none")
             for text in legend.get_texts():
                 text.set_color("white")
@@ -2489,10 +2343,8 @@ def _warm_matplotlib():
     """One-time throwaway render at startup so the first real chart click doesn't
     pay matplotlib's import + font-cache cost in-thread (GIL-held), which can stall
     the loop past Discord's 3s ack window and show 'interaction failed'."""
-    if not MATPLOTLIB_AVAILABLE:
-        return
     try:
-        _render_damage_chart([datetime(2020, 1, 1)], [0], title="warmup")
+        _render_damage_chart([(None, [datetime(2020, 1, 1)], [0])], title="warmup")
     except Exception as e:
         logger.warning(f"Bear chart warmup failed: {e}")
 
@@ -2522,7 +2374,7 @@ def bear_player_history_blocks(*, alliance_name: str, fid: int, nickname: str,
         f"**Best:** {max(damages):,}" + (f" · best rank #{min(ranks)}" if ranks else "")
     )
     image_file = _render_damage_chart(
-        dates, damages, title=f"{_reshape_for_chart(nickname)} — Damage over time{trap}")
+        [(None, dates, damages)], title=f"{_reshape_for_chart(nickname)} — Damage over time{trap}")
     return _bear_chart_blocks(title, stats, image_file), image_file
 
 
@@ -2580,10 +2432,7 @@ class BearTrack(commands.Cog):
         self.changes_conn, self.changes_cursor = self._open_db("db/changes.sqlite")
 
         # Ensure required columns exist on alliancesettings
-        self.alliance_cursor.execute("PRAGMA table_info(alliancesettings)")
-        columns = [col[1] for col in self.alliance_cursor.fetchall()]
-
-        new_columns = {
+        add_missing_columns(self.alliance_cursor, "alliancesettings", {
             "bear_score_channel": "INTEGER",
             "bear_keywords": "TEXT",
             "bear_damage_range": "INTEGER DEFAULT 0",
@@ -2599,13 +2448,7 @@ class BearTrack(commands.Cog):
             "bear_post_info_message": "INTEGER DEFAULT 1",
             "bear_pin_info_message": "INTEGER DEFAULT 1",
             "bear_info_message_id": "INTEGER",
-        }
-        for col_name, col_type in new_columns.items():
-            if col_name not in columns:
-                self.alliance_cursor.execute(
-                    f"ALTER TABLE alliancesettings ADD COLUMN {col_name} {col_type}"
-                )
-
+        })
         self.alliance_conn.commit()
 
         # Pre-register engines for languages configured by alliances that
@@ -2619,14 +2462,8 @@ class BearTrack(commands.Cog):
                 )
                 configured = set()
                 for primary, fallbacks_raw in self.alliance_cursor.fetchall():
-                    if primary and primary in OCR_LANG_CODES:
-                        configured.add(primary)
-                    if fallbacks_raw:
-                        for f in fallbacks_raw.split(','):
-                            f = f.strip()
-                            if f in OCR_LANG_CODES:
-                                configured.add(f)
-                for lang in configured:
+                    configured.update([primary, *_known_langs(fallbacks_raw)])
+                for lang in configured & OCR_LANG_CODES:
                     get_ocr_model(lang)
             except Exception as e:
                 logger.warning(f"Could not pre-register configured OCR languages: {e}")
@@ -2672,8 +2509,7 @@ class BearTrack(commands.Cog):
         player matches their older screenshot. When `include_history`, also adds
         every other past name at a score penalty. Every entry resolves to the
         member's *current* nickname for display/storage."""
-        current = {int(fid): (nick or "") for (fid, nick) in
-                   [(f, n) for (f, n) in self._fetch_current_members(alliance_id)]}
+        current = dict(self.get_alliance_roster(alliance_id))
         if not current:
             return []
         # entries: (fid, match_name, penalty, display=current_nick)
@@ -2696,7 +2532,7 @@ class BearTrack(commands.Cog):
         if not (as_of_date or include_history):
             return entries
 
-        history = self._fetch_name_history(list(current.keys()))  # {fid: [(old, new, date)]}
+        history = self._fetch_name_history(list(current))  # {fid: [(old, new, date)]}
         for fid in current:
             changes = history.get(fid) or []
             if as_of_date and changes:
@@ -2707,15 +2543,13 @@ class BearTrack(commands.Cog):
                     _add(fid, new_n, MATCH_HISTORY_PENALTY)
         return entries
 
-    def _fetch_current_members(self, alliance_id):
-        self.users_cursor.execute(
-            "SELECT fid, nickname FROM users WHERE alliance = ?", (str(alliance_id),))
-        return self.users_cursor.fetchall()
+    def get_upload_roster(self, alliance_id, date: str | None = None) -> list:
+        """Match roster with the names of `date` (default today), plus older names when the alliance wants them."""
+        history = bool(self.get_bear_settings(alliance_id)["match_all_history"])
+        return self.get_match_roster(alliance_id, as_of_date=date or _utc_today(), include_history=history)
 
     def _fetch_name_history(self, fids) -> dict:
         """{fid: [(old_nickname, new_nickname, change_date), ...] sorted asc}."""
-        if not fids:
-            return {}
         out: dict = {}
         placeholders = ",".join("?" * len(fids))
         try:
@@ -2723,7 +2557,7 @@ class BearTrack(commands.Cog):
                 f"SELECT fid, old_nickname, new_nickname, change_date "
                 f"FROM nickname_changes WHERE fid IN ({placeholders}) "
                 f"ORDER BY change_date ASC",
-                [int(f) for f in fids])
+                fids)
             for fid, old_n, new_n, dt in self.changes_cursor.fetchall():
                 out.setdefault(int(fid), []).append((old_n or "", new_n or "", dt or ""))
         except Exception as e:
@@ -2743,9 +2577,7 @@ class BearTrack(commands.Cog):
         primary = (row[0] or DEFAULT_OCR_LANG).strip()
         if primary not in OCR_LANG_CODES:
             primary = DEFAULT_OCR_LANG
-        fb_raw = (row[1] or '').strip()
-        fallbacks = [c.strip() for c in fb_raw.split(',') if c.strip() in OCR_LANG_CODES and c.strip() != primary]
-        return primary, fallbacks
+        return primary, [code for code in _known_langs(row[1]) if code != primary]
 
     def set_ocr_language_settings(self, alliance_id, primary=None, fallbacks=None):
         """Persist new OCR-language settings. None values keep existing."""
@@ -2757,9 +2589,8 @@ class BearTrack(commands.Cog):
             updates.append("bear_ocr_lang = ?")
             params.append(primary)
         if fallbacks is not None:
-            cleaned = [c for c in fallbacks if c in OCR_LANG_CODES]
             updates.append("bear_ocr_fallback_langs = ?")
-            params.append(",".join(cleaned))
+            params.append(",".join(c for c in fallbacks if c in OCR_LANG_CODES))
         if not updates:
             return
         params.append(alliance_id)
@@ -2801,25 +2632,10 @@ class BearTrack(commands.Cog):
             "FROM alliancesettings WHERE alliance_id = ?",
             (alliance_id,)
         )
-        row = self.alliance_cursor.fetchone()
-        if not row:
-            return {
-                "channel_id": None,
-                "keywords": [],
-                "damage_range": 0,
-                "admin_only_view": 0,
-                "admin_only_add": 0,
-                "session_timeout_min": 15,
-                "auto_delete_screenshots": 1,
-                "match_all_history": 0,
-                "post_info_message": 1,
-                "pin_info_message": 1,
-                "info_message_id": None,
-                "review_editors": "uploader",
-            }
+        row = self.alliance_cursor.fetchone() or (None,) * 12
         return {
             "channel_id": row[0],
-            "keywords": [kw.strip() for kw in row[1].split(",") if kw.strip()] if row[1] else [],
+            "keywords": _split_keywords(row[1]),
             "damage_range": row[2] or 0,
             "admin_only_view": row[3] or 0,
             "admin_only_add": row[4] or 0,
@@ -2852,96 +2668,24 @@ class BearTrack(commands.Cog):
     # Channel info message ("what to upload" pinned helper)
     # -------------------------------------------------------------------
 
-    def _looks_like_bear_info_message(self, msg: discord.Message) -> bool:
-        """True if this is a bot-authored bear info message (any version)."""
-        if msg.author.id != self.bot.user.id:
-            return False
-        content = msg.content or ""
-        return any(fp in content for fp in _BEAR_INFO_FINGERPRINTS)
-
-    async def _find_bear_info_messages(self, channel) -> list:
-        """Bot-authored info messages sitting pinned in the channel (current or
-        stale). Pinned-only, where every version of the message has lived."""
-        try:
-            pins = await channel.pins()
-        except (discord.Forbidden, discord.HTTPException):
-            return []
-        return [m for m in pins if self._looks_like_bear_info_message(m)]
-
     async def refresh_bear_info_message(self, alliance_id: int) -> None:
         """Post/edit/pin (or remove) the bear channel's info message to match
         the alliance's post/pin settings. Self-heals duplicates and stale pins."""
         settings = self.get_bear_settings(alliance_id)
-        channel_id = settings.get("channel_id")
+        channel_id = settings["channel_id"]
         if not channel_id:
             return
         channel = self.bot.get_channel(channel_id)
         if channel is None:
             return
 
-        ours = await self._find_bear_info_messages(channel)
-        tracked_id = settings.get("info_message_id")
-        if tracked_id and not any(m.id == tracked_id for m in ours):
-            try:
-                tracked_msg = await channel.fetch_message(tracked_id)
-                if self._looks_like_bear_info_message(tracked_msg):
-                    ours.append(tracked_msg)
-            except (discord.NotFound, discord.Forbidden):
-                pass
-
-        # Toggled off → remove every one we found and clear the stored id.
-        if not settings.get("post_info_message"):
-            for m in ours:
-                try:
-                    await m.delete()
-                except (discord.NotFound, discord.Forbidden):
-                    pass
-            if tracked_id:
-                self.update_bear_setting(alliance_id, "bear_info_message_id", None)
-            return
-
-        content = render_bear_info_message()
-
-        # Keep exactly one — prefer the tracked one, else the most recent.
-        keep = None
-        if tracked_id:
-            keep = next((m for m in ours if m.id == tracked_id), None)
-        if keep is None and ours:
-            keep = max(ours, key=lambda m: m.created_at)
-        for m in ours:
-            if keep is None or m.id != keep.id:
-                try:
-                    await m.delete()
-                except (discord.NotFound, discord.Forbidden):
-                    pass
-
-        if keep is None:
-            try:
-                keep = await channel.send(content)
-            except discord.Forbidden:
-                logger.warning(f"BearTrack: cannot post info message in channel {channel_id}")
-                return
-            self.update_bear_setting(alliance_id, "bear_info_message_id", keep.id)
-        else:
-            try:
-                await keep.edit(content=content)
-            except discord.Forbidden:
-                return
-            if keep.id != tracked_id:
-                self.update_bear_setting(alliance_id, "bear_info_message_id", keep.id)
-
-        if settings.get("pin_info_message"):
-            try:
-                if not keep.pinned:
-                    await keep.pin(reason="Bear score channel info message")
-            except discord.Forbidden:
-                pass
-        else:
-            try:
-                if keep.pinned:
-                    await keep.unpin(reason="Bear info message pin toggled off")
-            except discord.Forbidden:
-                pass
+        tracked_id = settings["info_message_id"]
+        message_id = await info_message.refresh_info_message(
+            self.bot, channel, _BEAR_INFO_FINGERPRINTS, tracked_id,
+            render_bear_info_message() if settings["post_info_message"] else None,
+            settings["pin_info_message"], "Bear score channel info message")
+        if message_id != tracked_id:
+            self.update_bear_setting(alliance_id, "bear_info_message_id", message_id)
 
     # -------------------------------------------------------------------
     # Permission check
@@ -2952,44 +2696,27 @@ class BearTrack(commands.Cog):
         Check if user has permission for an action on bear data.
         Actions: "view", "add", "manage"
         """
-        is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
-
         if action == "manage":
-            if is_global:
-                return True
-            if is_admin:
-                alliance_ids, _ = PermissionManager.get_admin_alliance_ids(
-                    interaction.user.id, interaction.guild_id if interaction.guild else 0
-                )
-                if alliance_id in alliance_ids:
-                    return True
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} You don't have permission to manage settings for this alliance.",
-                ephemeral=True
-            )
-            return False
+            admin_only, what = True, "manage settings"
+        else:
+            key = "admin_only_add" if action == "add" else "admin_only_view"
+            admin_only, what = self.get_bear_settings(alliance_id)[key], f"{action} bear damage"
 
-        settings = self.get_bear_settings(alliance_id)
-        key = "admin_only_add" if action == "add" else "admin_only_view"
-        only_admin = settings.get(key, 0)
-
-        if not only_admin:
+        if not admin_only or self.can_manage_bear(interaction, alliance_id):
             return True
-
-        if is_global:
-            return True
-        if is_admin:
-            alliance_ids, _ = PermissionManager.get_admin_alliance_ids(
-                interaction.user.id, interaction.guild_id if interaction.guild else 0
-            )
-            if alliance_id in alliance_ids:
-                return True
-
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} You don't have permission to {action} bear damage for this alliance.",
-            ephemeral=True
-        )
+        await ui_v2.tell(interaction, f"{theme.deniedIcon} You don't have permission to {what} for this alliance.")
         return False
+
+    async def _parse_alliance(self, interaction: discord.Interaction, alliance: str, action: str,
+                              invalid: str = "Invalid alliance selected.") -> int | None:
+        """The alliance id from a slash command option, or None after telling the user that it
+        isn't valid or that they may not do `action` there."""
+        try:
+            alliance_id = int(alliance)
+        except ValueError:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} {invalid}")
+            return None
+        return alliance_id if await self.check_bear_permission(interaction, alliance_id, action) else None
 
     def can_manage_bear(self, interaction: discord.Interaction, alliance_id: int) -> bool:
         """Pure predicate (no message sent) — can this user manage this alliance's
@@ -3064,7 +2791,6 @@ class BearTrack(commands.Cog):
         self._resume_done = True
         # Warm matplotlib off-thread once so the first chart click doesn't stall.
         self._mpl_warmup_task = asyncio.create_task(asyncio.to_thread(_warm_matplotlib))
-        from . import ocr_resume
         for key, payload in ocr_resume.load_all('bear'):
             try:
                 aid = payload.get('alliance_id')
@@ -3075,13 +2801,10 @@ class BearTrack(commands.Cog):
                 if channel is None:
                     logger.warning(f"BearTrack: channel {payload.get('channel_id')} unreachable; keeping its interrupted session")
                     continue
-                _today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                _hist = bool(self.get_bear_settings(aid).get("match_all_history"))
-                roster = self.get_match_roster(aid, as_of_date=_today, include_history=_hist)
                 session = BearSession(
                     cog=self, channel_id=payload['channel_id'], user_id=payload['user_id'],
                     alliance_id=aid, alliance_name=payload.get('alliance_name', ''),
-                    roster=roster, primary_lang=payload.get('primary_lang', 'en'),
+                    roster=self.get_upload_roster(aid), primary_lang=payload.get('primary_lang', 'en'),
                     fallback_langs=payload.get('fallback_langs', []),
                     timeout_min=payload.get('timeout_min', 15),
                     auto_delete=payload.get('auto_delete', True))
@@ -3109,18 +2832,18 @@ class BearTrack(commands.Cog):
             return
         alliance_id, keywords_raw = row
 
-        keywords = [kw.strip() for kw in keywords_raw.split(",") if kw.strip()] if keywords_raw else []
+        keywords = _split_keywords(keywords_raw)
         has_session = (message.channel.id, message.author.id) in _active_sessions
         if keywords and not has_session and not any(kw.lower() in message.content.lower() for kw in keywords):
             return
 
         await self.process_bear_hunt_data(message, alliance_id=int(alliance_id))
 
-    async def process_bear_hunt_data(self, message, *, alliance_id=None):
+    async def process_bear_hunt_data(self, message, *, alliance_id: int):
         """Route a screenshot upload into the per-(channel, user) session."""
         image_attachments = [
             a for a in message.attachments
-            if any(a.filename.lower().endswith(ext) for ext in ['.png', '.jpg', '.jpeg'])
+            if a.filename.lower().endswith(('.png', '.jpg', '.jpeg'))
         ]
         if not image_attachments:
             return
@@ -3129,47 +2852,24 @@ class BearTrack(commands.Cog):
         session = _active_sessions.get(key)
 
         if session is None:
-            if alliance_id is None:
-                self.alliance_cursor.execute(
-                    "SELECT alliance_id FROM alliancesettings WHERE bear_score_channel = ?",
-                    (message.channel.id,),
-                )
-                row = self.alliance_cursor.fetchone()
-                if not row:
-                    return
-                alliance_id = int(row[0])
-
-            self.alliance_cursor.execute(
-                "SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,)
-            )
-            anrow = self.alliance_cursor.fetchone()
-            alliance_name = anrow[0] if anrow else f"Alliance {alliance_id}"
-            # Fresh upload: the event date isn't known until review, so resolve
-            # names as of today (≈ current). The opt-in history flag still applies.
-            _today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            _hist = bool(self.get_bear_settings(alliance_id).get("match_all_history"))
-            roster = self.get_match_roster(
-                alliance_id, as_of_date=_today, include_history=_hist)
+            settings = self.get_bear_settings(alliance_id)
+            # Fresh upload: the event date isn't known until review, so names are matched as of today.
+            roster = self.get_upload_roster(alliance_id)
             primary_lang, _stored_fb = self.get_ocr_language_settings(alliance_id)
-            # Auto-manage on → fallbacks derived from roster names (persist-on-change);
-            # off → the stored manual fallbacks. auto_managed_fallbacks handles both.
-            roster_names = [e[-1] for e in roster if len(e) >= 2]
             fallback_langs = auto_managed_fallbacks(
-                alliance_id, roster_names, primary=primary_lang)
-            fallback_langs = sorted(fallback_langs, key=lambda l: l in _LATIN_ONLY_LANGS)
-            timeout_min, auto_delete = self.get_session_settings(alliance_id)
+                alliance_id, [e[-1] for e in roster], primary=primary_lang)
 
             session = BearSession(
                 cog=self,
                 channel_id=message.channel.id,
                 user_id=message.author.id,
                 alliance_id=alliance_id,
-                alliance_name=alliance_name,
+                alliance_name=alliance_name_of(alliance_id) or f"Alliance {alliance_id}",
                 roster=roster,
                 primary_lang=primary_lang,
-                fallback_langs=fallback_langs,
-                timeout_min=timeout_min,
-                auto_delete=auto_delete,
+                fallback_langs=sorted(fallback_langs, key=lambda l: l in _LATIN_ONLY_LANGS),
+                timeout_min=int(settings["session_timeout_min"]),
+                auto_delete=bool(settings["auto_delete_screenshots"]),
             )
             _active_sessions[key] = session
 
@@ -3182,20 +2882,6 @@ class BearTrack(commands.Cog):
                 logger.warning(f"Bear hunt: could not post collecting message: {e}")
 
         await session.add_message(message, image_attachments)
-
-    def get_session_settings(self, alliance_id: int) -> tuple[int, bool]:
-        """Return (timeout_min, auto_delete_screenshots) for the alliance."""
-        self.alliance_cursor.execute(
-            "SELECT bear_session_timeout_min, bear_auto_delete_screenshots "
-            "FROM alliancesettings WHERE alliance_id = ?",
-            (alliance_id,),
-        )
-        row = self.alliance_cursor.fetchone()
-        if not row:
-            return 15, True
-        timeout = row[0] if row[0] is not None else 15
-        auto_delete = bool(row[1]) if row[1] is not None else True
-        return int(timeout), auto_delete
 
     async def _ocr_attachment_to_result(self, image_bytes: bytes, primary_lang: str,
                                         fallback_langs: list, *, filename: str = "",
@@ -3226,91 +2912,78 @@ class BearTrack(commands.Cog):
             f"Bear OCR [{primary_lang}] ({filename}): {extracted_text!r} → {repaired!r}"
         )
 
-        trap, rallies, damage = extract_bear_hunt_stats(repaired)
-        result.trap = trap
-        result.rallies = rallies
-        result.total_damage = damage
+        result.trap, result.rallies, result.total_damage = extract_bear_hunt_stats(repaired)
         result.date = extract_hunt_date(repaired) or ""
 
-        img_rows = {row['damage']: row for row in parse_player_rows(repaired)}
+        img_rows = result.rows = {row['damage']: row for row in parse_player_rows(repaired)}
 
-        def _score_snapshot():
-            return {dmg: name_match_score(r.get('name') or '', roster)
-                    for dmg, r in img_rows.items()}
-        primary_filled = sum(1 for r in img_rows.values()
-                             if not is_row_unfilled(r, roster))
+        def _scores():
+            return {dmg: name_match_score(r.get('name') or '', roster) for dmg, r in img_rows.items()}
+
+        def _has_unfilled():
+            return any(is_row_unfilled(r, roster) for r in img_rows.values())
+
+        primary_filled = sum(1 for r in img_rows.values() if not is_row_unfilled(r, roster))
         record_ocr_lang_run(alliance_id, primary_lang, 'primary', primary_filled)
 
-        # Stale DB rows can list the current primary as a fallback.
-        fallback_langs = [lang for lang in fallback_langs if lang != primary_lang]
-        if fallback_langs and any(is_row_unfilled(r, roster) for r in img_rows.values()):
-            seen_repaired_texts = {repaired}
-            attempts = 0
-            for fb_lang in fallback_langs:
-                if attempts >= MAX_FALLBACK_ATTEMPTS:
-                    logger.info(
-                        f"Bear OCR: fallback budget hit ({MAX_FALLBACK_ATTEMPTS} "
-                        f"useful runs), stopping early on {filename}"
-                    )
-                    break
-                if not any(is_row_unfilled(r, roster) for r in img_rows.values()):
-                    break
-                if progress_callback:
-                    await progress_callback('fallback', fb_lang)
-                try:
-                    async with _get_ocr_semaphore():
-                        fb_boxed = await ocr_bytes_with_boxes(image_bytes, fb_lang, session=session)
-                    fb_text = ' '.join(t for t, _b in fb_boxed)
-                except Exception as e:
-                    logger.warning(f"Bear OCR fallback {fb_lang} failed: {e}")
-                    continue
-                if not fb_text.strip():
-                    continue
-                fb_repaired = repair_ocr_digits(fb_text)
-                if fb_repaired in seen_repaired_texts:
-                    logger.info(
-                        f"Bear OCR fallback [{fb_lang}] skipped: identical "
-                        f"output to a previous pass"
-                    )
-                    record_ocr_lang_run(alliance_id, fb_lang, 'fallback', 0)
-                    continue
-                seen_repaired_texts.add(fb_repaired)
+        seen_repaired_texts = {repaired}
+        attempts = 0
+        for fb_lang in fallback_langs:
+            if fb_lang == primary_lang:  # stale DB rows can list the current primary as a fallback
+                continue
+            if not _has_unfilled():
+                break
+            if attempts >= MAX_FALLBACK_ATTEMPTS:
                 logger.info(
-                    f"Bear OCR fallback [{fb_lang}] ({filename}): {fb_repaired!r}"
+                    f"Bear OCR: fallback budget hit ({MAX_FALLBACK_ATTEMPTS} "
+                    f"useful runs), stopping early on {filename}"
                 )
-                if not _output_matches_lang_script(fb_repaired, fb_lang):
-                    logger.info(
-                        f"Bear OCR fallback [{fb_lang}] rejected: "
-                        f"output contains no {fb_lang}-script characters"
-                    )
-                    record_ocr_lang_run(alliance_id, fb_lang, 'fallback', 0)
-                    continue
-                attempts += 1
-                pre_scores = _score_snapshot()
-                fb_rows = parse_player_rows(fb_repaired)
-                if fb_lang in _RTL_LANGS:
-                    for fr in fb_rows:
-                        if fr.get('name'):
-                            fr['name'] = _reverse_for_rtl(fr['name'], fb_lang)
-                filled = merge_fallback_rows_by_damage(
-                    img_rows, fb_rows, roster, fb_lang
+                break
+            if progress_callback:
+                await progress_callback('fallback', fb_lang)
+            try:
+                async with _get_ocr_semaphore():
+                    fb_boxed = await ocr_bytes_with_boxes(image_bytes, fb_lang, session=session)
+                fb_text = ' '.join(t for t, _b in fb_boxed)
+            except Exception as e:
+                logger.warning(f"Bear OCR fallback {fb_lang} failed: {e}")
+                continue
+            if not fb_text.strip():
+                continue
+            fb_repaired = repair_ocr_digits(fb_text)
+            if fb_repaired in seen_repaired_texts:
+                logger.info(
+                    f"Bear OCR fallback [{fb_lang}] skipped: identical "
+                    f"output to a previous pass"
                 )
-                if not filled:
-                    filled = merge_fallback_rows_by_boxes(
-                        img_rows, primary_boxed, fb_boxed, roster, fb_lang
-                    )
-                # Last resort: text-position anchor, only when cheap-merge and box-align both missed.
-                if not filled and fb_lang not in _LATIN_ONLY_LANGS:
-                    fill_unfilled_by_position(
-                        img_rows, fb_repaired, fb_lang, filename, roster
-                    )
-                rows_improved = sum(
-                    1 for dmg, r in img_rows.items()
-                    if name_match_score(r.get('name') or '', roster) > pre_scores.get(dmg, 0)
+                record_ocr_lang_run(alliance_id, fb_lang, 'fallback', 0)
+                continue
+            seen_repaired_texts.add(fb_repaired)
+            logger.info(
+                f"Bear OCR fallback [{fb_lang}] ({filename}): {fb_repaired!r}"
+            )
+            if not _output_matches_lang_script(fb_repaired, fb_lang):
+                logger.info(
+                    f"Bear OCR fallback [{fb_lang}] rejected: "
+                    f"output contains no {fb_lang}-script characters"
                 )
-                record_ocr_lang_run(alliance_id, fb_lang, 'fallback', rows_improved)
+                record_ocr_lang_run(alliance_id, fb_lang, 'fallback', 0)
+                continue
+            attempts += 1
+            pre_scores = _scores()
+            fb_rows = parse_player_rows(fb_repaired)
+            for fr in fb_rows:
+                fr['name'] = _reverse_for_rtl(fr['name'], fb_lang)
+            filled = (merge_fallback_rows_by_damage(img_rows, fb_rows, roster, fb_lang)
+                      or merge_fallback_rows_by_boxes(img_rows, primary_boxed, fb_boxed, roster, fb_lang))
+            # Last resort: text-position anchor, only when cheap-merge and box-align both missed.
+            if not filled and fb_lang not in _LATIN_ONLY_LANGS:
+                fill_unfilled_by_position(
+                    img_rows, fb_repaired, fb_lang, filename, roster
+                )
+            rows_improved = sum(1 for dmg, score in _scores().items() if score > pre_scores[dmg])
+            record_ocr_lang_run(alliance_id, fb_lang, 'fallback', rows_improved)
 
-        result.rows = img_rows
         return result
 
     async def _finalize_session(self, session: BearSession, *, timed_out: bool):
@@ -3326,44 +2999,36 @@ class BearTrack(commands.Cog):
             return
 
         tracker = BearAutoDeleteTracker(session.source_messages, session.auto_delete)
-        today_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
         primary_event = max(
             session.events,
             key=lambda ev: (ev.image_count, len(ev.merged_rows)),
         )
-        dropped_events = [ev for ev in session.events if ev is not primary_event]
-        dropped_screenshots = sum(ev.image_count for ev in dropped_events)
+        dropped_screenshots = sum(ev.image_count for ev in session.events if ev is not primary_event)
 
-        merged_rows = dict(primary_event.merged_rows)
-        merged_rows.pop(primary_event.damage_int, None)
-        rows_sum = sum(r['damage'] for r in merged_rows.values())
-        damage_int = primary_event.damage_int
-        if rows_sum > damage_int:
-            damage_int = rows_sum
-        for i, row in enumerate(sorted(merged_rows.values(), key=lambda r: -r['damage'])):
-            row['rank'] = i + 1
+        # The alliance total can get parsed as a row too.
+        rows = sorted((row for dmg, row in primary_event.merged_rows.items() if dmg != primary_event.damage_int),
+                      key=lambda r: -r['damage'])
+        for rank, row in enumerate(rows, start=1):
+            row['rank'] = rank
+
+        def int_or_none(value: str) -> int | None:
+            return int(value) if value.isdigit() else None
 
         hunt_meta = {
-            'date': primary_event.date_value or today_date,
-            'hunting_trap': int(primary_event.trap_value)
-                if primary_event.trap_value and primary_event.trap_value.isdigit() else None,
-            'rallies': int(primary_event.rallies_value)
-                if primary_event.rallies_value and primary_event.rallies_value.isdigit() else None,
-            'total_damage': damage_int or 0,
+            'date': primary_event.date_value or _utc_today(),
+            'hunting_trap': int_or_none(primary_event.trap_value),
+            'rallies': int_or_none(primary_event.rallies_value),
+            'total_damage': max(primary_event.damage_int, sum(r['damage'] for r in rows)),
             'event_time': None,
         }
-        sorted_rows = sorted(
-            merged_rows.values(),
-            key=lambda r: (r['rank'] if r['rank'] is not None else 999, -r['damage']),
-        )
         existing_hunt_id, existing_rows = self.data_submit._load_existing_hunt(
             session.alliance_id, hunt_meta['date'], hunt_meta['hunting_trap'])
         review = BearHuntReviewView(
             cog=self,
             data_submit=self.data_submit,
             hunt_meta=hunt_meta,
-            rows=sorted_rows,
+            rows=rows,
             roster=session.roster,
             alliance_id=session.alliance_id,
             alliance_name=session.alliance_name,
@@ -3422,56 +3087,31 @@ class BearTrack(commands.Cog):
     async def bear_damage_add(self, interaction: discord.Interaction, alliance: str, hunting_trap: int,
                               rallies: int | None = None, total_damage: int | None = None,
                               date: str | None = None):
-        try:
-            alliance_id = int(alliance)
-        except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Invalid alliance selected.", ephemeral=True
-            )
-            return
-
-        allowed = await self.check_bear_permission(interaction, alliance_id, "add")
-        if not allowed:
+        alliance_id = await self._parse_alliance(interaction, alliance, "add")
+        if alliance_id is None:
             return
 
         if not 1 <= hunting_trap <= MAX_TRAPS:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Trap slot must be 1-{MAX_TRAPS}.", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Trap slot must be 1-{MAX_TRAPS}.")
             return
 
-        if not date:
-            date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-        self.alliance_cursor.execute(
-            "SELECT name FROM alliance_list WHERE alliance_id = ?",
-            (alliance_id,)
-        )
-        row = self.alliance_cursor.fetchone()
-        alliance_name = row[0] if row else f"Alliance ID: {alliance_id}"
-
+        date = date or _utc_today()
         # Open the same review editor used after a screenshot upload, but with no
         # rows — the admin adds players by ID/name via Add Player, then Submits.
-        _hist = bool(self.get_bear_settings(alliance_id).get("match_all_history"))
-        roster = self.get_match_roster(
-            alliance_id, as_of_date=date, include_history=_hist)
-
-        hunt_meta = {
-            'date': date,
-            'hunting_trap': int(hunting_trap),
-            'rallies': int(rallies) if rallies else None,
-            'total_damage': int(total_damage) if total_damage else 0,
-            'event_time': None,
-        }
-
         review = BearHuntReviewView(
             cog=self,
             data_submit=self.data_submit,
-            hunt_meta=hunt_meta,
+            hunt_meta={
+                'date': date,
+                'hunting_trap': hunting_trap,
+                'rallies': rallies or None,
+                'total_damage': total_damage or 0,
+                'event_time': None,
+            },
             rows=[],
-            roster=roster,
+            roster=self.get_upload_roster(alliance_id, date),
             alliance_id=alliance_id,
-            alliance_name=alliance_name,
+            alliance_name=alliance_name_of(alliance_id) or f"Alliance ID: {alliance_id}",
             original_user_id=interaction.user.id,
         )
         await interaction.response.send_message(view=review, allowed_mentions=ui_v2.NO_PINGS)
@@ -3487,16 +3127,8 @@ class BearTrack(commands.Cog):
     )
     async def bear_damage_view(self, interaction: discord.Interaction, alliance: str, hunting_trap: int,
                                from_date: str | None = None, to_date: str | None = None):
-        try:
-            alliance_id = int(alliance)
-        except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Invalid alliance selected.", ephemeral=True
-            )
-            return
-
-        allowed = await self.check_bear_permission(interaction, alliance_id, "view")
-        if not allowed:
+        alliance_id = await self._parse_alliance(interaction, alliance, "view")
+        if alliance_id is None:
             return
 
         # Reject bad free-text dates before deferring, or the interaction hangs on "thinking".
@@ -3504,10 +3136,7 @@ class BearTrack(commands.Cog):
             parsed_from = datetime.strptime(from_date, "%Y-%m-%d").date() if from_date else None
             parsed_to = datetime.strptime(to_date, "%Y-%m-%d").date() if to_date else None
         except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Invalid date - use YYYY-MM-DD (e.g. 2026-07-13).",
-                ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Invalid date - use YYYY-MM-DD (e.g. 2026-07-13).")
             return
 
         await interaction.response.defer()
@@ -3529,9 +3158,7 @@ class BearTrack(commands.Cog):
             )
             return
 
-        # file=None is not discord.py's MISSING sentinel and crashes the send.
-        extra = {"file": file} if file else {}
-        await interaction.followup.send(view=view, allowed_mentions=ui_v2.NO_PINGS, **extra)
+        await interaction.followup.send(view=view, allowed_mentions=ui_v2.NO_PINGS, **_with_file(file))
 
     @app_commands.command(name="bear_player_history", description="Show a player's bear hunt damage history")
     @app_commands.autocomplete(alliance=alliance_autocomplete,
@@ -3545,24 +3172,14 @@ class BearTrack(commands.Cog):
     async def bear_player_history(self, interaction: discord.Interaction,
                                   alliance: str, player: str,
                                   hunting_trap: int | None = None):
-        try:
-            alliance_id = int(alliance)
-        except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Invalid alliance.", ephemeral=True
-            )
-            return
-
-        allowed = await self.check_bear_permission(interaction, alliance_id, "view")
-        if not allowed:
+        alliance_id = await self._parse_alliance(interaction, alliance, "view", invalid="Invalid alliance.")
+        if alliance_id is None:
             return
 
         try:
             fid = int(player)
         except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Invalid player — must be an ID.", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Invalid player — must be an ID.")
             return
 
         await interaction.response.defer()
@@ -3573,12 +3190,7 @@ class BearTrack(commands.Cog):
         nick_row = self.users_cursor.fetchone()
         nickname = nick_row[0] if nick_row else f"ID {fid}"
 
-        self.alliance_cursor.execute(
-            "SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,)
-        )
-        an_row = self.alliance_cursor.fetchone()
-        alliance_name = an_row[0] if an_row else f"Alliance {alliance_id}"
-
+        alliance_name = alliance_name_of(alliance_id) or f"Alliance {alliance_id}"
         query = (
             "SELECT h.date, bpd.damage, bpd.rank "
             "FROM bear_player_damage bpd "
@@ -3596,9 +3208,8 @@ class BearTrack(commands.Cog):
             alliance_name=alliance_name, fid=fid, nickname=nickname,
             hunting_trap=hunting_trap, rows=rows,
         )
-        # file=None is not discord.py's MISSING sentinel and crashes the send.
-        extra = {"file": image_file} if image_file else {}
-        await interaction.followup.send(view=ui_v2.page(*blocks), allowed_mentions=ui_v2.NO_PINGS, **extra)
+        await interaction.followup.send(view=ui_v2.page(*blocks), allowed_mentions=ui_v2.NO_PINGS,
+                                        **_with_file(image_file))
 
     # -------------------------------------------------------------------
     # Main menu entry point
@@ -3612,23 +3223,11 @@ class BearTrack(commands.Cog):
         if not is_admin:
             return False
         try:
-            if is_global:
-                row = self.alliance_cursor.execute(
-                    "SELECT 1 FROM alliancesettings "
-                    "WHERE bear_score_channel IS NOT NULL LIMIT 1"
-                ).fetchone()
-                return row is None
-
-            alliance_ids, _ = PermissionManager.get_admin_alliance_ids(user_id, guild_id)
-            if not alliance_ids:
-                return True
-            placeholders = ','.join('?' * len(alliance_ids))
-            row = self.alliance_cursor.execute(
-                f"SELECT 1 FROM alliancesettings "
-                f"WHERE alliance_id IN ({placeholders}) "
-                f"AND bear_score_channel IS NOT NULL LIMIT 1",
-                alliance_ids,
-            ).fetchone()
+            query, params = "SELECT 1 FROM alliancesettings WHERE bear_score_channel IS NOT NULL", []
+            if not is_global:
+                params, _ = PermissionManager.get_admin_alliance_ids(user_id, guild_id)
+                query += f" AND alliance_id IN ({','.join('?' * len(params))})"
+            row = self.alliance_cursor.execute(f"{query} LIMIT 1", params).fetchone()
             return row is None
         except Exception as e:
             logger.warning(f"Bear setup hint check failed: {e}")
@@ -3645,9 +3244,7 @@ class BearTrack(commands.Cog):
             print(f"[ERROR] Error in show_bear_track_menu: {e}")
             try:
                 if not interaction.response.is_done():
-                    await interaction.response.send_message(
-                        f"{theme.deniedIcon} Failed to load Bear Tracking menu.", ephemeral=True
-                    )
+                    await ui_v2.tell(interaction, f"{theme.deniedIcon} Failed to load Bear Tracking menu.")
             except Exception:
                 pass
 
@@ -3659,7 +3256,6 @@ class BearTrack(commands.Cog):
 _STATUS_ICONS = {
     'auto': '✅',
     'likely': '🟡',
-    'ambiguous': '⚠',
     'none': '❌',
     'manual': '✏',
 }
@@ -3667,7 +3263,6 @@ _STATUS_ICONS = {
 _STATUS_LABELS = {
     'auto': 'auto match',
     'likely': 'likely match',
-    'ambiguous': 'ambiguous match',
     'none': 'no match',
     'manual': 'manual entry',
 }
@@ -3716,23 +3311,18 @@ class RetryOcrPreviewView(discord.ui.View):
     async def apply(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self.parent_review._can_edit(interaction):
             return
-        applied = self.parent_review._apply_retry_proposal(self.proposal)
+        self.parent_review._apply_retry_proposal(self.proposal)
         if self.parent_review.message is not None:
             try:
                 await self.parent_review.message.edit(view=self.parent_review)
             except Exception as e:
                 logger.warning(f"Bear retry OCR apply: refresh failed: {e}")
         parts = []
-        if applied['rows_added']:
-            parts.append(
-                f"**{applied['rows_added']}** new row"
-                f"{'s' if applied['rows_added'] != 1 else ''}"
-            )
-        if applied['rows_upgraded']:
-            parts.append(
-                f"**{applied['rows_upgraded']}** match"
-                f"{'es' if applied['rows_upgraded'] != 1 else ''} upgraded"
-            )
+        added, upgraded = len(self.proposal['rows_to_add']), len(self.proposal['rows_to_upgrade'])
+        if added:
+            parts.append(f"**{added}** {plural(added, 'new row')}")
+        if upgraded:
+            parts.append(f"**{upgraded}** match{'es' if upgraded != 1 else ''} upgraded")
         summary = " · ".join(parts) or "no rows changed"
         await interaction.response.edit_message(
             content=(
@@ -3791,11 +3381,8 @@ class BearHuntReviewView(ui_v2.MenuLayout):
         # Keep the raw OCR rows so re-targeting the slot can re-derive cleanly
         # (a bumped slot must not carry the other slot's merged-in players).
         self._ocr_rows = list(rows)
-        self.rows = [self._enrich_row(r)
-                     for r in self._merge_existing_rows(rows, existing_rows or [])]
-        self._resolve_unique_assignments()
-        self._sort_rows()
-        self._build_components()
+        self.rows = self._rows_from_ocr(existing_rows or [])
+        self._rebuild()
 
     async def _can_edit(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.original_user_id:
@@ -3804,9 +3391,10 @@ class BearHuntReviewView(ui_v2.MenuLayout):
         if can_edit_upload(interaction.user.id, self.original_user_id, mode,
                            self.alliance_id, interaction.guild_id):
             return True
-        await interaction.response.send_message(
+        await ui_v2.tell(
+            interaction,
             f"{theme.deniedIcon} Only the person who uploaded these screenshots can edit this hunt. "
-            f"Admins can change who may edit under Bear Settings.", ephemeral=True)
+            f"Admins can change who may edit under Bear Settings.")
         return False
 
     def _recheck_existing(self):
@@ -3820,52 +3408,39 @@ class BearHuntReviewView(ui_v2.MenuLayout):
         OCR-default of 1 to a farm slot 3 can't overwrite trap 1 or drag its
         players along."""
         self.hunt_meta['hunting_trap'] = new_slot
-        existing_hunt_id, existing_rows = self.data_submit._load_existing_hunt(
+        self.existing_hunt_id, existing_rows = self.data_submit._load_existing_hunt(
             self.alliance_id, self.hunt_meta['date'], new_slot)
-        self.existing_hunt_id = existing_hunt_id
-        self.rows = [self._enrich_row(r)
-                     for r in self._merge_existing_rows(self._ocr_rows, existing_rows or [])]
+        self.rows = self._rows_from_ocr(existing_rows)
         self.page = 0
 
-    async def _notify_tracker_submit(self):
+    async def _notify_tracker(self, submitted: bool):
         # Cleanup must never break submit UX.
         if self.auto_delete_tracker and not self._tracker_resolved:
             self._tracker_resolved = True
             try:
-                await self.auto_delete_tracker.on_submit()
+                await self.auto_delete_tracker.resolve(submitted)
             except Exception as e:
-                logger.warning(f"Bear auto-delete tracker (on_submit) raised: {e}")
+                logger.warning(f"Bear auto-delete tracker raised: {e}")
 
-    async def _notify_tracker_cancel(self):
-        if self.auto_delete_tracker and not self._tracker_resolved:
-            self._tracker_resolved = True
-            try:
-                await self.auto_delete_tracker.on_cancel()
-            except Exception as e:
-                logger.warning(f"Bear auto-delete tracker (on_cancel) raised: {e}")
+    def _rows_from_ocr(self, existing_rows) -> list:
+        return [self._enrich_row(r) for r in self._merge_existing_rows(self._ocr_rows, existing_rows)]
 
     def _enrich_row(self, raw_row):
-        candidates = resolve_against_roster(
-            raw_row.get('name') or '', self.roster, self.alliance_id)
-        status = classify_match(candidates)
-        fid = nickname = None
-        if status == 'auto':
-            fid, nickname, _ = candidates[0]
+        """A review row with its candidates. _resolve_unique_assignments then picks the match."""
+        name = raw_row.get('name') or ''
         return {
-            'name': raw_row.get('name') or '',
+            'name': name,
             'damage': int(raw_row.get('damage') or 0),
             'rank': raw_row.get('rank'),
-            'fid': fid,
-            'nickname': nickname,
-            'candidates': candidates,
-            'status': status,
+            'fid': None,
+            'nickname': None,
+            'candidates': resolve_against_roster(name, self.roster, self.alliance_id),
+            'status': 'none',
             'matched_source': None,
         }
 
     def _merge_existing_rows(self, new_rows, old_rows):
         """Keep the better-matching name per row when re-uploading an existing trap+date."""
-        if not old_rows:
-            return list(new_rows)
         used = set()
         by_dmg, by_rank = {}, {}
         for o in old_rows:
@@ -3908,90 +3483,45 @@ class BearHuntReviewView(ui_v2.MenuLayout):
             if row.get('status') == 'manual' and row.get('fid'):
                 assigned_fids.add(row['fid'])
             else:
-                row['fid'] = None
-                row['nickname'] = None
-                row['status'] = 'none'
-                row['match_score'] = None
-                row['matched_source'] = None
+                row.update(fid=None, nickname=None, status='none', match_score=None, matched_source=None)
 
-        candidates = []
-        for row_idx, row in enumerate(self.rows):
-            if row.get('status') == 'manual':
-                continue
-            for fid, nick, score in row.get('candidates') or []:
-                candidates.append((score, row_idx, fid, nick))
-        candidates.sort(key=lambda c: (-c[0], c[1]))
-
-        for score, row_idx, fid, nick in candidates:
-            row = self.rows[row_idx]
-            if row.get('fid') is not None or fid in assigned_fids:
-                continue
-            row['fid'] = fid
-            row['nickname'] = nick
-            row['status'] = 'auto' if score >= MATCH_AUTO_CONFIRM else 'likely'
-            row['match_score'] = score
-            assigned_fids.add(fid)
+        self._assign_best((
+            (score, idx, fid, nick)
+            for idx, row in enumerate(self.rows) if row['status'] != 'manual'
+            for fid, nick, score in row.get('candidates') or []), assigned_fids)
 
         # Second chance: a row whose every candidate fid was already claimed
         # re-matches against the unassigned roster, so duplicate-name rows each
         # land on a distinct id instead of going unmatched.
-        for row in self.rows:
-            if row.get('status') == 'manual' or row.get('fid') is not None:
-                continue
-            if not row.get('candidates'):
-                continue  # never matched anything — leave as a genuine no-match
-            remaining = [e for e in self.roster if e[0] not in assigned_fids]
-            alt = match_roster(row.get('name') or '', remaining)
-            if not alt:
-                continue
-            fid, nick, score = alt[0]
-            row['fid'] = fid
-            row['nickname'] = nick
-            row['status'] = 'auto' if score >= MATCH_AUTO_CONFIRM else 'likely'
-            row['match_score'] = score
-            assigned_fids.add(fid)
-
-        self._resolve_farm_fallback(assigned_fids)
-
-    def _resolve_farm_fallback(self, assigned_fids):
-        """Second matching tier: rows the main roster left unmatched get one pass
-        over the linked farm roster. Main always wins (only fid-less rows are
-        eligible); farm fids are disjoint from main so there's no cross-pool
-        conflict. Matches are tagged 'farm' and roll up to the main hunt."""
-        if not self.farm_roster:
-            return
-        pending = []
         for idx, row in enumerate(self.rows):
-            if row.get('fid') is not None or row.get('status') == 'manual':
-                continue
-            cands = resolve_against_roster(
-                row.get('name') or '', self.farm_roster, self.farm_alliance_id)
-            for fid, nick, score in cands:
-                if score >= MATCH_LIKELY_MIN:
-                    pending.append((score, idx, fid, nick))
-        pending.sort(key=lambda c: (-c[0], c[1]))
-        for score, idx, fid, nick in pending:
+            if row['fid'] is not None or not row.get('candidates'):
+                continue  # matched, or never matched anything — a genuine no-match
+            remaining = [e for e in self.roster if e[0] not in assigned_fids]
+            self._assign_best(((score, idx, fid, nick) for fid, nick, score
+                               in match_roster(row.get('name') or '', remaining)[:1]), assigned_fids)
+
+        # Rows the main roster left unmatched get one pass over the linked farm
+        # roster; these matches roll up to the main hunt.
+        self._assign_best((
+            (score, idx, fid, nick)
+            for idx, row in enumerate(self.rows) if row['fid'] is None and self.farm_roster
+            for fid, nick, score in resolve_against_roster(
+                row.get('name') or '', self.farm_roster, self.farm_alliance_id)), assigned_fids, 'farm')
+
+    def _assign_best(self, candidates, assigned_fids: set, source: str | None = None):
+        """Matches rows to `(score, row index, fid, nickname)` candidates, strongest first.
+        Every row and every fid is used once."""
+        for score, idx, fid, nick in sorted(candidates, key=lambda c: (-c[0], c[1])):
             row = self.rows[idx]
-            if row.get('fid') is not None or fid in assigned_fids:
-                continue
-            row['fid'] = fid
-            row['nickname'] = nick
-            row['status'] = 'auto' if score >= MATCH_AUTO_CONFIRM else 'likely'
-            row['match_score'] = score
-            row['matched_source'] = 'farm'
-            assigned_fids.add(fid)
+            if row['fid'] is None and fid not in assigned_fids:
+                row.update(fid=fid, nickname=nick, match_score=score, matched_source=source,
+                           status='auto' if score >= MATCH_AUTO_CONFIRM else 'likely')
+                assigned_fids.add(fid)
 
     def _sort_rows(self):
         self.rows.sort(
             key=lambda r: (r['rank'] if r['rank'] is not None else 999, -r['damage'])
         )
-
-    def _lookup_nickname(self, fid):
-        for entry in self.roster:
-            f, _match_name, _penalty, display = _roster_parts(entry)
-            if f == fid:
-                return display
-        return None
 
     def _total_pages(self):
         return max(1, -(-len(self.rows) // self.ROWS_PER_PAGE))
@@ -4015,7 +3545,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
             options.append(discord.SelectOption(
                 label=_ltr_line(f"{rank_part} {name_part}{fid_part}")[:100], value=str(i),
                 description=f"{damage} · {status_label}"[:100]))
-        unresolved = sum(1 for r in self.rows if r['status'] in ('none', 'ambiguous'))
+        unresolved = sum(1 for r in self.rows if r['status'] == 'none')
         return [
             ui_v2.subheader(f"Players ({len(self.rows)})"),
             ui_v2.listing(lines),
@@ -4028,14 +3558,12 @@ class BearHuntReviewView(ui_v2.MenuLayout):
     @staticmethod
     def _player_text(r: dict) -> str:
         """Who a row belongs to, with the match score when the name wasn't an exact match."""
-        candidates = r.get('candidates') or []
         if r['status'] in ('auto', 'likely', 'manual'):
             score = r.get('match_score') if r['status'] == 'likely' else None
             player = _isolate_rtl(r['nickname']) + (f" ({score}%)" if score is not None else "") + f" · `{r['fid']}`"
-        elif r['status'] == 'ambiguous':
-            player = " / ".join(f"{_isolate_rtl(c[1])} (`{c[0]}`, {c[2]}%)" for c in candidates[:2])
-        elif candidates:
-            player = f"{_isolate_rtl(candidates[0][1])} ({candidates[0][2]}%) · taken by another row"
+        elif r.get('candidates'):
+            _, nick, score = r['candidates'][0]
+            player = f"{_isolate_rtl(nick)} ({score}%) · taken by another row"
         else:
             player = f"{_isolate_rtl(r['name'] or 'Unreadable name')} · no match"
         return player + (" · farm" if r.get('matched_source') == 'farm' and r.get('fid') else "")
@@ -4104,10 +3632,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
     async def _on_row_selected(self, interaction):
         idx = int(interaction.data['values'][0])
         if idx >= len(self.rows):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} That row no longer exists. Please try again.",
-                ephemeral=True,
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} That row no longer exists. Please try again.")
             return
         await interaction.response.send_modal(EditRowModal(self, idx))
 
@@ -4121,7 +3646,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
         await interaction.response.send_modal(EditHeaderModal(self))
 
     async def _on_add_row(self, interaction):
-        await interaction.response.send_modal(AddRowModal(self))
+        await interaction.response.send_modal(AddRowModal(self, "Add Player Row"))
 
     async def _on_submit(self, interaction):
         errors = validate_bear_submission(
@@ -4129,21 +3654,17 @@ class BearHuntReviewView(ui_v2.MenuLayout):
             self.hunt_meta['rallies'], self.hunt_meta['total_damage'],
         )
         if errors:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Cannot submit: " + "; ".join(errors),
-                ephemeral=True,
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Cannot submit: " + "; ".join(errors))
             return
         seen_fids = set()
         for r in self.rows:
             if r['fid'] is None:
                 continue
             if r['fid'] in seen_fids:
-                await interaction.response.send_message(
+                await ui_v2.tell(
+                    interaction,
                     f"{theme.deniedIcon} ID `{r['fid']}` is assigned to more than one row. "
-                    f"Resolve the duplicate before submitting.",
-                    ephemeral=True,
-                )
+                    f"Resolve the duplicate before submitting.")
                 return
             seen_fids.add(r['fid'])
 
@@ -4157,7 +3678,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
                 existing_hunt_id=self.existing_hunt_id,
             )
             if submitted:
-                await self._notify_tracker_submit()
+                await self._notify_tracker(submitted=True)
                 self.stop()  # resolve so a stale timeout can't deface the posted hunt
         except Exception as e:
             logger.error(f"Error in bear review submit: {e}")
@@ -4178,7 +3699,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
 
     async def _on_cancel(self, interaction):
         await ui_v2.notice(f"{theme.deniedIcon} Bear hunt review canceled.").display(interaction)
-        await self._notify_tracker_cancel()
+        await self._notify_tracker(submitted=False)
         self.stop()
 
     async def on_timeout(self):
@@ -4189,19 +3710,18 @@ class BearHuntReviewView(ui_v2.MenuLayout):
                     title=f"{theme.hourglassIcon} Bear Hunt Review Expired"))
             except Exception as e:
                 logger.warning(f"Bear hunt: could not edit timed-out review message: {e}")
-        await self._notify_tracker_cancel()
+        await self._notify_tracker(submitted=False)
 
     async def _on_retry_ocr(self, interaction):
         """Send a single ephemeral with a language picker. The picked
         language drives `_run_retry_ocr`, which merges the new engine's
         results into the existing review (additive — never destructive)."""
         if not self.source_messages:
-            await interaction.response.send_message(
+            await ui_v2.tell(
+                interaction,
                 f"{theme.deniedIcon} Original screenshots aren't available for "
                 f"this review (auto-deleted or external upload). Upload them "
-                f"again to retry.",
-                ephemeral=True,
-            )
+                f"again to retry.")
             return
         current_primary, _ = self.cog.get_ocr_language_settings(self.alliance_id)
         picker = RetryOcrLanguagePicker(self, current_primary)
@@ -4227,8 +3747,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
                 logger.warning(f"Bear retry OCR: source message {msg.id} unavailable: {e}")
                 continue
             for att in refreshed.attachments:
-                if att.filename and any(att.filename.lower().endswith(ext)
-                                        for ext in ('.png', '.jpg', '.jpeg', '.webp')):
+                if att.filename.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
                     attachments.append(att)
         if not attachments:
             await interaction.edit_original_response(
@@ -4242,11 +3761,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
             return
 
         _, fallbacks = self.cog.get_ocr_language_settings(self.alliance_id)
-        new_rows_by_damage: dict[int, dict] = {}
-        new_trap = ""
-        new_rallies = ""
-        new_total = 0
-        ok_count = 0
+        found = EventGroup()
         for att in attachments:
             try:
                 image_bytes = await att.read()
@@ -4261,26 +3776,14 @@ class BearHuntReviewView(ui_v2.MenuLayout):
                 roster=self.roster,
                 alliance_id=self.alliance_id,
             )
-            if not result.ok:
-                continue
-            ok_count += 1
-            if result.trap and not new_trap:
-                new_trap = result.trap
-            if result.rallies and not new_rallies:
-                new_rallies = result.rallies
-            if result.total_damage > new_total:
-                new_total = result.total_damage
-            for dmg, row in result.rows.items():
-                existing = new_rows_by_damage.get(dmg)
-                if existing is None or _better_row(existing, row, roster=self.roster):
-                    new_rows_by_damage[dmg] = row
+            if result.ok:
+                found.merge(result, roster=self.roster)
 
-        if ok_count == 0:
+        if found.image_count == 0:
             await interaction.edit_original_response(
                 content=(
                     f"{theme.deniedIcon} The `{new_primary_lang}` engine "
-                    f"couldn't read any of the {len(attachments)} screenshot"
-                    f"{'s' if len(attachments) != 1 else ''}. Existing "
+                    f"couldn't read any of the {count_text(len(attachments), 'screenshot')}. Existing "
                     f"review left unchanged. Try a different engine."
                 ),
                 view=None,
@@ -4288,14 +3791,10 @@ class BearHuntReviewView(ui_v2.MenuLayout):
             return
 
         # Strip the alliance-total damage so it doesn't merge as a row.
-        new_rows_by_damage.pop(new_total, None)
+        found.merged_rows.pop(found.damage_int, None)
 
-        proposal = self._build_retry_proposal(
-            new_rows_by_damage, new_trap, new_rallies, new_total,
-        )
-        if not (proposal['rows_to_add']
-                or proposal['rows_to_upgrade']
-                or proposal['hunt_meta_updates']):
+        proposal = self._build_retry_proposal(found)
+        if not any(proposal.values()):
             await interaction.edit_original_response(
                 content=(
                     f"{theme.warnIcon} The {_ocr_lang_short(new_primary_lang)} engine found nothing "
@@ -4308,30 +3807,28 @@ class BearHuntReviewView(ui_v2.MenuLayout):
         view = RetryOcrPreviewView(self, new_primary_lang, proposal)
         await interaction.edit_original_response(content=preview, view=view)
 
-    def _build_retry_proposal(self, new_rows_by_damage, new_trap, new_rallies, new_total):
-        strong_statuses = {'auto', 'manual'}
+    def _build_retry_proposal(self, found: EventGroup) -> dict:
         existing_by_damage = {r['damage']: r for r in self.rows}
         rows_to_add = []
         rows_to_upgrade = []  # (idx_in_self_rows, new_row, existing_row)
-        for dmg, new_row in new_rows_by_damage.items():
+        for dmg, new_row in found.merged_rows.items():
             existing = existing_by_damage.get(dmg)
             if existing is None:
                 rows_to_add.append(new_row)
                 continue
-            if existing['status'] in strong_statuses:
+            if existing['status'] in ('auto', 'manual'):
                 continue
             existing_score = name_match_score(existing.get('name') or '', self.roster)
             new_score = name_match_score(new_row.get('name') or '', self.roster)
             if new_score > existing_score and new_score >= MATCH_LIKELY_MIN:
-                idx = self.rows.index(existing)
-                rows_to_upgrade.append((idx, new_row, existing))
+                rows_to_upgrade.append((self.rows.index(existing), new_row, existing))
         hunt_meta_updates = {}
-        if not self.hunt_meta.get('hunting_trap') and new_trap and new_trap.isdigit():
-            hunt_meta_updates['hunting_trap'] = int(new_trap)
-        if not self.hunt_meta.get('rallies') and new_rallies and new_rallies.isdigit():
-            hunt_meta_updates['rallies'] = int(new_rallies)
-        if not self.hunt_meta.get('total_damage') and new_total:
-            hunt_meta_updates['total_damage'] = new_total
+        if not self.hunt_meta.get('hunting_trap') and found.trap_value.isdigit():
+            hunt_meta_updates['hunting_trap'] = int(found.trap_value)
+        if not self.hunt_meta.get('rallies') and found.rallies_value.isdigit():
+            hunt_meta_updates['rallies'] = int(found.rallies_value)
+        if not self.hunt_meta.get('total_damage') and found.damage_int:
+            hunt_meta_updates['total_damage'] = found.damage_int
         return {
             'rows_to_add': rows_to_add,
             'rows_to_upgrade': rows_to_upgrade,
@@ -4340,30 +3837,16 @@ class BearHuntReviewView(ui_v2.MenuLayout):
 
     def _apply_retry_proposal(self, proposal):
         # Upgrades first — captured indices into self.rows must still be valid.
-        rows_upgraded = 0
         for idx, new_row, _existing in proposal['rows_to_upgrade']:
-            existing = self.rows[idx]
-            self.rows[idx] = self._enrich_row({
-                **new_row,
-                'rank': existing.get('rank'),
-            })
-            rows_upgraded += 1
-        # Then append new rows.
-        rows_added = 0
-        for new_row in proposal['rows_to_add']:
-            self.rows.append(self._enrich_row({**new_row, 'rank': None}))
-            rows_added += 1
+            self.rows[idx] = self._enrich_row({**new_row, 'rank': self.rows[idx].get('rank')})
+        self.rows += [self._enrich_row({**new_row, 'rank': None}) for new_row in proposal['rows_to_add']]
         # Hunt meta is additive (only fills empty fields).
-        for key, value in proposal['hunt_meta_updates'].items():
-            self.hunt_meta[key] = value
+        self.hunt_meta.update(proposal['hunt_meta_updates'])
         for i, row in enumerate(sorted(self.rows, key=lambda r: -r['damage']), start=1):
             if row.get('rank') is None:
                 row['rank'] = i
         self.page = 0
-        self._resolve_unique_assignments()
-        self._sort_rows()
-        self._build_components()
-        return {'rows_added': rows_added, 'rows_upgraded': rows_upgraded}
+        self._rebuild()
 
     def _format_retry_proposal_preview(self, new_primary_lang, proposal):
         n_add = len(proposal['rows_to_add'])
@@ -4374,10 +3857,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
             "",
         ]
         if n_add:
-            lines.append(
-                f"{theme.addIcon} **{n_add}** new row"
-                f"{'s' if n_add != 1 else ''}:"
-            )
+            lines.append(f"{theme.addIcon} **{n_add}** {plural(n_add, 'new row')}:")
             for r in proposal['rows_to_add'][:5]:
                 name = (r.get('name') or '').strip() or '(unreadable)'
                 dmg = format_damage_for_embed(r.get('damage', 0))
@@ -4385,10 +3865,7 @@ class BearHuntReviewView(ui_v2.MenuLayout):
             if n_add > 5:
                 lines.append(f"  …and {n_add - 5} more")
         if n_up:
-            lines.append(
-                f"{theme.refreshIcon} **{n_up}** match"
-                f"{'es' if n_up != 1 else ''} upgraded:"
-            )
+            lines.append(f"{theme.refreshIcon} **{n_up}** match{'es' if n_up != 1 else ''} upgraded:")
             for _idx, new_row, old in proposal['rows_to_upgrade'][:3]:
                 old_name = (old.get('name') or '').strip() or '(unreadable)'
                 new_name = (new_row.get('name') or '').strip() or '(unreadable)'
@@ -4403,14 +3880,26 @@ class BearHuntReviewView(ui_v2.MenuLayout):
         return "\n".join(lines)
 
     async def _on_prev(self, interaction):
-        if self.page > 0:
-            self.page -= 1
+        self.page = max(0, self.page - 1)
         await self.refresh(interaction)
 
     async def _on_next(self, interaction):
-        if self.page < self._total_pages() - 1:
-            self.page += 1
+        self.page += 1  # _rebuild keeps it within the last page
         await self.refresh(interaction)
+
+
+def _normalize_date(raw: str) -> str:
+    """The date zero-padded as YYYY-MM-DD, else ValueError."""
+    return datetime.strptime(raw, "%Y-%m-%d").strftime("%Y-%m-%d")
+
+
+def _parse_trap(raw: str) -> int | None:
+    """The trap slot, or None when it isn't 1 to MAX_TRAPS."""
+    try:
+        trap = int(raw)
+    except ValueError:
+        return None
+    return trap if 1 <= trap <= MAX_TRAPS else None
 
 
 def _normalize_event_time(raw):
@@ -4429,15 +3918,8 @@ def _normalize_event_time(raw):
 
 def _bear_participants(player_rows):
     """Matched rows only (fid present) as attendance participants."""
-    out = []
-    for r in (player_rows or []):
-        fid = r.get('fid')
-        if not fid:
-            continue
-        out.append({'fid': fid,
-                    'name': r.get('nickname') or r.get('name') or '',
-                    'damage': int(r['damage'])})
-    return out
+    return [{'fid': r['fid'], 'name': r.get('nickname') or r.get('name') or '', 'damage': int(r['damage'])}
+            for r in player_rows or [] if r.get('fid')]
 
 
 class EditHeaderModal(discord.ui.Modal):
@@ -4477,41 +3959,27 @@ class EditHeaderModal(discord.ui.Modal):
 
     async def on_submit(self, interaction):
         try:
-            dt = datetime.strptime(self.date_input.value.strip(), "%Y-%m-%d")
-            date_norm = dt.strftime("%Y-%m-%d")
-        except Exception:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Date must be YYYY-MM-DD.", ephemeral=True,
-            )
+            date_norm = _normalize_date(self.date_input.value.strip())
+        except ValueError:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Date must be YYYY-MM-DD.")
             return
-        try:
-            trap = int(self.trap_input.value)
-            if not 1 <= trap <= MAX_TRAPS:
-                raise ValueError
-        except Exception:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Trap slot must be 1-{MAX_TRAPS}.", ephemeral=True,
-            )
+        trap = _parse_trap(self.trap_input.value)
+        if trap is None:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Trap slot must be 1-{MAX_TRAPS}.")
             return
         rallies = None
         if self.rallies_input.value.strip():
             try:
                 rallies = int(self.rallies_input.value)
             except Exception:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Rallies must be a whole number.", ephemeral=True,
-                )
+                await ui_v2.tell(interaction, f"{theme.deniedIcon} Rallies must be a whole number.")
                 return
         try:
             event_time = _normalize_event_time(self.time_input.value)
         except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Time must be HH:MM (24-hour UTC), or blank.",
-                ephemeral=True,
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Time must be HH:MM (24-hour UTC), or blank.")
             return
-        old_trap = self.review_view.hunt_meta.get('hunting_trap')
-        old_date = self.review_view.hunt_meta.get('date')
+        old_meta = self.review_view.hunt_meta
         self.review_view.hunt_meta = {
             'date': date_norm,
             'hunting_trap': trap,
@@ -4520,108 +3988,83 @@ class EditHeaderModal(discord.ui.Modal):
             'event_time': event_time,
         }
         # Keep the edit-in-place target and rows honest when the slot/date move.
-        if trap != old_trap:
+        if trap != old_meta['hunting_trap']:
             self.review_view._apply_slot_change(trap)
-        elif date_norm != old_date:
+        elif date_norm != old_meta['date']:
             self.review_view._recheck_existing()
         await self.review_view.refresh(interaction)
 
 
-class EditRowModal(discord.ui.Modal):
-    """Edit a single player row. Blank player field deletes the row."""
+class PlayerRowModal(discord.ui.Modal):
+    """Player, damage and rank of one row, and a name for a player who isn't a member yet.
+    `row` is the row to edit (blank player deletes it), None to add one."""
+
+    def __init__(self, parent_view, title: str, row: dict | None = None, raw_name: str | None = None):
+        super().__init__(title=title[:45])
+        self.parent_view = parent_view
+        values = {}
+        if row is not None:
+            values = {'player': row['nickname'] or raw_name or '', 'damage': format_damage_for_embed(row['damage']),
+                      'rank': str(row['rank']) if row['rank'] is not None else ""}
+        self.player_input = discord.ui.TextInput(
+            label="Player (ID or name)" if row is None else "Player (ID or name — blank to delete)",
+            default=values.get('player'), required=row is None, max_length=80,
+        )
+        self.damage_input = discord.ui.TextInput(label="Damage", default=values.get('damage'), max_length=30)
+        self.rank_input = discord.ui.TextInput(
+            label="Rank (optional)", default=values.get('rank'), required=False, max_length=3)
+        self.name_input = new_member_name_input(raw_name, row and row.get('fid'))
+        for item in (self.player_input, self.damage_input, self.rank_input, self.name_input):
+            self.add_item(item)
+
+    async def _apply(self, interaction, *, row_id, raw_name, row: dict | None = None):
+        """Shared resolver: roster match, or state-confirm + add-to-alliance for an unknown ID."""
+        damage, rank, err = _parse_damage_rank(self.damage_input.value, self.rank_input.value)
+        if err:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} {err}")
+            return
+        row = row or {}
+        await _resolve_and_apply(
+            interaction, self.parent_view, row_id=row_id,
+            text=self.player_input.value, damage=damage, rank=rank, raw_name=raw_name,
+            current_fid=row.get('fid'), current_name=row.get('nickname') or raw_name,
+            new_name=self.name_input.value,
+        )
+
+
+class EditRowModal(PlayerRowModal):
+    """Edit a row of a hunt that isn't saved yet."""
 
     def __init__(self, review_view: BearHuntReviewView, row_idx: int):
         row = review_view.rows[row_idx]
         title = f"Edit Row {row_idx + 1}"
         if row.get('fid'):
             title += f" · ID {row['fid']}"
-        super().__init__(title=title[:45])
-        self.review_view = review_view
+        super().__init__(review_view, title, row, row['name'])
         self.row_idx = row_idx
-        current_player = row['nickname'] or row['name'] or ''
-        self.player_input = discord.ui.TextInput(
-            label="Player (ID or name — blank to delete)",
-            default=current_player, required=False, max_length=80,
-        )
-        self.damage_input = discord.ui.TextInput(
-            label="Damage", default=format_damage_for_embed(row['damage']),
-            required=True, max_length=30,
-        )
-        self.rank_input = discord.ui.TextInput(
-            label="Rank (optional)",
-            default=str(row['rank']) if row['rank'] is not None else "",
-            required=False, max_length=3,
-        )
-        self.name_input = new_member_name_input(row.get('name'), row.get('fid'))
-        self.add_item(self.player_input)
-        self.add_item(self.damage_input)
-        self.add_item(self.rank_input)
-        self.add_item(self.name_input)
 
     async def on_submit(self, interaction):
-        if self.row_idx >= len(self.review_view.rows):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Row no longer exists.", ephemeral=True,
-            )
+        rows = self.parent_view.rows
+        if self.row_idx >= len(rows):
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Row no longer exists.")
             return
-        # Edit-only behaviour: blank player field deletes the row.
         if not self.player_input.value.strip():
-            del self.review_view.rows[self.row_idx]
-            await self.review_view.refresh(interaction)
+            del rows[self.row_idx]
+            await self.parent_view.refresh(interaction)
             return
-        damage, rank, err = _parse_damage_rank(self.damage_input.value, self.rank_input.value)
-        if err:
-            await interaction.response.send_message(f"{theme.deniedIcon} {err}", ephemeral=True)
-            return
-        # Shared resolver: roster match, or state-confirm + add-to-alliance for an unknown ID.
-        edit_row = self.review_view.rows[self.row_idx]
-        await _resolve_and_apply(
-            interaction, self.review_view, row_id=self.row_idx,
-            text=self.player_input.value, damage=damage, rank=rank,
-            raw_name=edit_row.get('name'),
-            current_fid=edit_row.get('fid'),
-            current_name=edit_row.get('nickname') or edit_row.get('name'),
-            new_name=self.name_input.value,
-        )
+        row = rows[self.row_idx]
+        await self._apply(interaction, row_id=self.row_idx, raw_name=row.get('name'), row=row)
 
 
-class AddRowModal(discord.ui.Modal):
-    """Add a new player row manually (e.g. for rows OCR missed entirely)."""
-
-    def __init__(self, review_view: BearHuntReviewView):
-        super().__init__(title="Add Player Row")
-        self.review_view = review_view
-        self.player_input = discord.ui.TextInput(
-            label="Player (ID or name)", required=True, max_length=80,
-        )
-        self.damage_input = discord.ui.TextInput(
-            label="Damage", required=True, max_length=30,
-        )
-        self.rank_input = discord.ui.TextInput(
-            label="Rank (optional)", required=False, max_length=3,
-        )
-        self.name_input = new_member_name_input()
-        self.add_item(self.player_input)
-        self.add_item(self.damage_input)
-        self.add_item(self.rank_input)
-        self.add_item(self.name_input)
+class AddRowModal(PlayerRowModal):
+    """Add a player that OCR missed entirely, to a review or to a saved hunt."""
 
     async def on_submit(self, interaction):
-        text = self.player_input.value.strip()
-        if not text:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Player is required.", ephemeral=True)
+        name = self.player_input.value.strip()
+        if not name:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Player is required.")
             return
-        damage, rank, err = _parse_damage_rank(self.damage_input.value, self.rank_input.value)
-        if err:
-            await interaction.response.send_message(f"{theme.deniedIcon} {err}", ephemeral=True)
-            return
-        # Shared resolver: roster match, or state-confirm + add-to-alliance for an unknown ID.
-        await _resolve_and_apply(
-            interaction, self.review_view, row_id=None,
-            text=text, damage=damage, rank=rank, raw_name=text,
-            new_name=self.name_input.value,
-        )
+        await self._apply(interaction, row_id=None, raw_name=name)
 
 
 _QUOTE_PAIRS = (('"', '"'), ("'", "'"), ('“', '”'), ('‘', '’'))
@@ -4638,32 +4081,22 @@ def _strip_name_quotes(text):
 
 
 def _resolve_player(text, roster, force_name=False):
-    """Resolve `text` (FID-digits or a name) to (fid, nickname, candidates)
-    against the roster. `force_name` resolves an all-digit string as a name.
+    """Resolve `text` (FID-digits or a name) to (fid, nickname) against the
+    roster, or (None, None). `force_name` resolves an all-digit string as a name.
     """
     if text.isdigit() and not force_name:
         fid = int(text)
         # roster entries may be (fid, nick) or (fid, match_name, penalty, display)
-        for entry in roster:
-            if entry[0] == fid:
-                nick = entry[-1]
-                return fid, nick, [(fid, nick, 100)]
-        return None, None, []
+        return next(((fid, entry[-1]) for entry in roster if entry[0] == fid), (None, None))
     matches = match_roster(text, roster)
-    if not matches:
-        return None, None, []
-    fid, nick, _ = matches[0]
-    return fid, nick, matches
+    return matches[0][:2] if matches else (None, None)
 
 
 def _parse_damage_rank(damage_text, rank_text):
     """(damage, rank, error) — error is None on success. Player resolution is
     handled separately by `_resolve_and_apply` (roster + game-API add)."""
-    try:
-        damage = bear_damage(damage_text)
-        if damage <= 0:
-            raise ValueError()
-    except Exception:
+    damage = bear_damage(damage_text)
+    if damage <= 0:
         return None, None, "Invalid damage value."
     rank = None
     rank_clean = (rank_text or '').strip()
@@ -4710,8 +4143,7 @@ class BearMenuView(ui_v2.MenuLayout):
     async def _is_admin(self, interaction: discord.Interaction, action: str) -> bool:
         if PermissionManager.is_admin(interaction.user.id)[0]:
             return True
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} You need admin permissions to {action}.", ephemeral=True)
+        await ui_v2.tell(interaction, f"{theme.deniedIcon} You need admin permissions to {action}.")
         return False
 
     async def _open_damage(self, interaction: discord.Interaction):
@@ -4735,9 +4167,7 @@ class BearMenuView(ui_v2.MenuLayout):
         if main_menu_cog:
             await main_menu_cog.show_main_menu(interaction)
         else:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Main menu not available.", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Main menu not available.")
 
 
 # ---------------------------------------------------------------------------
@@ -4745,11 +4175,15 @@ class BearMenuView(ui_v2.MenuLayout):
 # ---------------------------------------------------------------------------
 
 class AllianceSelect(discord.ui.Select):
-    def __init__(self, parent_view, options: list[discord.SelectOption], action: str):
+    """Picks the alliance of `parent_view`, then calls `on_selected` to redraw it."""
+
+    def __init__(self, parent_view, action: str, on_selected):
         self.parent_view = parent_view
         self.action = action
+        self.on_selected = on_selected
+        options = build_alliance_options(parent_view.cog.alliance_conn)
         for opt in options:
-            opt.default = (parent_view.alliance_id is not None and int(opt.value) == parent_view.alliance_id)
+            opt.default = int(opt.value) == parent_view.alliance_id
 
         super().__init__(
             placeholder="Select an alliance" if options else "No alliances yet",
@@ -4770,14 +4204,7 @@ class AllianceSelect(discord.ui.Select):
                 return
 
             self.parent_view.alliance_id = new_alliance_id
-
-            for opt in self.options:
-                opt.default = (int(opt.value) == self.parent_view.alliance_id)
-
-            if hasattr(self.parent_view, "on_alliance_selected"):
-                await self.parent_view.on_alliance_selected(interaction)
-            elif hasattr(self.parent_view, "try_redraw"):
-                await self.parent_view.try_redraw(interaction)
+            await self.on_selected(interaction)
 
         except Exception as e:
             logger.error(f"Error in AllianceSelect callback: {e}")
@@ -4907,25 +4334,18 @@ class BearDamageView(ui_v2.MenuLayout):
 
     def _apply_preset(self, preset_name: str):
         today = datetime.now(timezone.utc).date()
+        self.from_date, self.to_date = today, today
         if preset_name == 'this_month':
             self.from_date = today.replace(day=1)
-            self.to_date = today
         elif preset_name == 'last_month':
-            first_of_this = today.replace(day=1)
-            last_month_end = first_of_this - timedelta(days=1)
-            self.from_date = last_month_end.replace(day=1)
-            self.to_date = last_month_end
+            self.to_date = today.replace(day=1) - timedelta(days=1)
+            self.from_date = self.to_date.replace(day=1)
         elif preset_name == '3m':
             self.from_date = today - timedelta(days=90)
-            self.to_date = today
         elif preset_name == '1y':
             self.from_date = today - timedelta(days=365)
-            self.to_date = today
         elif preset_name == 'all':
-            # process_view treats None as 'first/last record for this
-            # alliance+trap'.
-            self.from_date = None
-            self.to_date = None
+            self.from_date = self.to_date = None
         self.preset = preset_name
 
     def _date_strings(self) -> tuple[str | None, str | None]:
@@ -4946,10 +4366,9 @@ class BearDamageView(ui_v2.MenuLayout):
         """Builds the screen. Returns the chart to send along with it."""
         blocks, file = None, None
         if self.alliance_id:
-            from_str, to_str = self._date_strings()
             blocks, file = await self.data_submit.process_view(
                 alliance_id=self.alliance_id, hunting_trap=self.hunting_trap,
-                from_date=from_str, to_date=to_str)
+                from_date=self.from_date, to_date=self.to_date)
         self.has_data = bool(blocks)
         if not blocks:
             blocks = [
@@ -4957,7 +4376,7 @@ class BearDamageView(ui_v2.MenuLayout):
                 ui_v2.text("No hunts recorded in this time range." if self.alliance_id
                            else "Pick an alliance to see its damage chart."),
             ]
-        picker = AllianceSelect(self, build_alliance_options(self.cog.alliance_conn), action="view")
+        picker = AllianceSelect(self, "view", self.try_redraw)
         blocks.append(ui_v2.row(picker))
         buttons = []
         if self.alliance_id:
@@ -5004,14 +4423,12 @@ class BearDamageView(ui_v2.MenuLayout):
     async def _on_leaderboard(self, interaction: discord.Interaction):
         if not await self.cog.check_bear_permission(interaction, self.alliance_id, "view"):
             return
-        self.cog.alliance_cursor.execute(
-            "SELECT name FROM alliance_list WHERE alliance_id = ?", (self.alliance_id,))
-        arow = self.cog.alliance_cursor.fetchone()
         from_str, to_str = self._date_strings()
         view = BearLeaderboardView(
             cog=self.cog, original_user_id=self.original_user_id,
             alliance_id=self.alliance_id,
-            alliance_name=arow[0] if arow else f"Alliance ID: {self.alliance_id}",
+            alliance_name=alliance_name_of(self.alliance_id)
+            or f"Alliance ID: {self.alliance_id}",
             hunting_trap=self.hunting_trap, from_date=from_str, to_date=to_str,
             chart_view=self)
         await view.display(interaction)
@@ -5032,17 +4449,17 @@ class BearDamageEditView(ui_v2.MenuLayout):
 
     PLAYER_PAGE = 20  # < 25 so the row-edit select never exceeds Discord's cap
 
-    def __init__(self, cog, original_user_id, alliance_id=None, chart_view=None):
+    def __init__(self, cog, original_user_id, alliance_id: int, chart_view=None):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
         self.original_user_id = original_user_id
         self.chart_view = chart_view
-        self.alliance_id: int | None = alliance_id
+        self.alliance_id = alliance_id
         self.alliance_name: str | None = None
         self.can_manage = False
         self.roster: list = []
         self._records: list = []
-        self.selected_record_id: int | None = None
+        self.hunt_id: int | None = None
         self.date: str | None = None
         self.hunting_trap: int | None = None
         self.rallies: int | None = None
@@ -5050,25 +4467,12 @@ class BearDamageEditView(ui_v2.MenuLayout):
         self.players: list = []
         self.page = 0
 
-    @property
-    def hunt_id(self):
-        return self.selected_record_id
-
     async def open(self, interaction: discord.Interaction):
         """Entry point from the chart view: load the alliance's hunts and show."""
-        if self.alliance_id is not None:
-            self.can_manage = self.cog.can_manage_bear(interaction, self.alliance_id)
-            self.roster = self.cog.get_alliance_roster(self.alliance_id)
-            try:
-                self.cog.alliance_cursor.execute(
-                    "SELECT name FROM alliance_list WHERE alliance_id = ?",
-                    (self.alliance_id,))
-                arow = self.cog.alliance_cursor.fetchone()
-                self.alliance_name = arow[0] if arow else None
-            except Exception as e:
-                logger.warning(f"Bear edit view: could not resolve alliance name: {e}")
-                self.alliance_name = None
-            self._load_records()
+        self.can_manage = self.cog.can_manage_bear(interaction, self.alliance_id)
+        self.roster = self.cog.get_alliance_roster(self.alliance_id)
+        self.alliance_name = alliance_name_of(self.alliance_id)
+        self._load_records()
         await self.refresh(interaction)
 
     def _load_records(self):
@@ -5083,7 +4487,7 @@ class BearDamageEditView(ui_v2.MenuLayout):
             self._records = []
 
     def _load_players(self):
-        if not self.selected_record_id:
+        if not self.hunt_id:
             self.players = []
             return
         try:
@@ -5091,7 +4495,7 @@ class BearDamageEditView(ui_v2.MenuLayout):
                 "SELECT id, fid, raw_name, resolved_nickname, damage, rank "
                 "FROM bear_player_damage WHERE hunt_id = ? "
                 "ORDER BY CASE WHEN rank IS NULL THEN 1 ELSE 0 END, rank ASC, damage DESC",
-                (self.selected_record_id,)).fetchall()
+                (self.hunt_id,)).fetchall()
         except Exception as e:
             logger.error(f"Failed to load players: {e}")
             print(f"[ERROR] Failed to load players: {e}")
@@ -5100,10 +4504,10 @@ class BearDamageEditView(ui_v2.MenuLayout):
             {'id': r[0], 'fid': r[1], 'raw_name': r[2] or '', 'nickname': r[3],
              'damage': int(r[4]), 'rank': r[5]}
             for r in rows]
-        self.page = min(self.page, max(0, (len(self.players) - 1) // self.PLAYER_PAGE))
+        self.page = min(self.page, self._total_player_pages() - 1)
 
     def _select_record(self, rid: int):
-        self.selected_record_id = rid
+        self.hunt_id = rid
         row = self.cog.bear_cursor.execute(
             "SELECT date, hunting_trap, rallies, total_damage FROM bear_hunts WHERE id = ?",
             (rid,)).fetchone()
@@ -5112,9 +4516,8 @@ class BearDamageEditView(ui_v2.MenuLayout):
         self.page = 0
         self._load_players()
 
-    def _player_counts(self) -> tuple[int, int]:
-        matched = sum(1 for p in self.players if p['fid'])
-        return matched, len(self.players) - matched
+    def _unmatched_count(self) -> int:
+        return sum(1 for p in self.players if not p['fid'])
 
     def _total_player_pages(self) -> int:
         return max(1, -(-len(self.players) // self.PLAYER_PAGE))
@@ -5124,11 +4527,11 @@ class BearDamageEditView(ui_v2.MenuLayout):
         hunts = ui_v2.select(
             "Pick a hunt…",
             [discord.SelectOption(label=f"{dt} · Trap {trap}", value=str(rid),
-                                  default=rid == self.selected_record_id, emoji=theme.bearTrapIcon)
+                                  default=rid == self.hunt_id, emoji=theme.bearTrapIcon)
              for rid, trap, dt in self._records],
             self.date_trap_selected, empty="No hunts for this alliance")
         back = ui_v2.button("Back", self._on_back, emoji=theme.backIcon)
-        if not self.selected_record_id:
+        if not self.hunt_id:
             self.show(
                 ui_v2.header(theme.documentIcon, f"Hunts · {name}"),
                 ui_v2.text("Pick a hunt to see its players." if self._records else "No hunts recorded yet."),
@@ -5156,7 +4559,7 @@ class BearDamageEditView(ui_v2.MenuLayout):
             else:
                 who = f"{theme.warnIcon} {_isolate_rtl(p['raw_name'] or 'Unreadable name')}"
             lines.append(_ltr_line(f"{rank_str} {who} — `{format_damage_for_embed(p['damage'])}`"))
-        unmatched = self._player_counts()[1]
+        unmatched = self._unmatched_count()
         return [
             ui_v2.subheader(f"Players ({len(self.players)})"),
             ui_v2.listing(lines),
@@ -5185,7 +4588,7 @@ class BearDamageEditView(ui_v2.MenuLayout):
             ui_v2.button("Edit Hunt", self._on_edit_hunt, emoji=theme.editListIcon,
                          style=discord.ButtonStyle.primary),
         ]
-        if self._player_counts()[1]:
+        if self._unmatched_count():
             buttons.append(ui_v2.button("Re-match Names", self._on_rematch, emoji=theme.refreshIcon,
                                         style=discord.ButtonStyle.primary))
         return [
@@ -5217,13 +4620,12 @@ class BearDamageEditView(ui_v2.MenuLayout):
     async def _on_row_selected(self, interaction: discord.Interaction):
         idx = int(interaction.data['values'][0])
         if idx >= len(self.players):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} That row no longer exists.", ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} That row no longer exists.")
             return
         await interaction.response.send_modal(EditSavedPlayerModal(self, self.players[idx]))
 
     async def _on_add(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(AddSavedPlayerModal(self))
+        await interaction.response.send_modal(AddRowModal(self, "Add Player"))
 
     async def _on_prev(self, interaction: discord.Interaction):
         self.page = max(0, self.page - 1)
@@ -5241,42 +4643,31 @@ class BearDamageEditView(ui_v2.MenuLayout):
         the date-aware roster (names as of the hunt date) plus, if the alliance
         opted in, all historical names at a penalty. Persists only confident
         (>=MATCH_AUTO_CONFIRM) unique matches. Returns how many rows resolved."""
-        _hist = bool(self.cog.get_bear_settings(self.alliance_id).get("match_all_history"))
-        self.roster = self.cog.get_match_roster(
-            self.alliance_id, as_of_date=self.date, include_history=_hist)
+        self.roster = self.cog.get_upload_roster(self.alliance_id, self.date)
         cur = self.cog.bear_cursor
-        cur.execute(
+        unmatched = cur.execute(
             "SELECT id, raw_name FROM bear_player_damage WHERE hunt_id = ? AND fid IS NULL",
-            (self.selected_record_id,))
-        unmatched_rows = [{'id': r[0], 'raw_name': r[1] or ''} for r in cur.fetchall()]
-        if not unmatched_rows:
-            return 0
-        cur.execute(
+            (self.hunt_id,)).fetchall()
+        assigned_fids = {fid for (fid,) in cur.execute(
             "SELECT fid FROM bear_player_damage WHERE hunt_id = ? AND fid IS NOT NULL",
-            (self.selected_record_id,))
-        assigned_fids = {row[0] for row in cur.fetchall()}
+            (self.hunt_id,))}
 
-        candidates = []
-        for idx, row in enumerate(unmatched_rows):
-            for fid, nick, score in resolve_against_roster(
-                    row['raw_name'], self.roster, self.alliance_id):
-                candidates.append((score, idx, fid, nick))
-        candidates.sort(key=lambda c: (-c[0], c[1]))
-
-        assignments: dict = {}
-        for score, idx, fid, nick in candidates:
-            if score < MATCH_AUTO_CONFIRM or idx in assignments or fid in assigned_fids:
+        candidates = [
+            (score, idx, row_id, fid, nick)
+            for idx, (row_id, raw_name) in enumerate(unmatched)
+            for fid, nick, score in resolve_against_roster(raw_name or '', self.roster, self.alliance_id)
+            if score >= MATCH_AUTO_CONFIRM]
+        matched_rows = set()
+        for score, _idx, row_id, fid, nick in sorted(candidates, key=lambda c: (-c[0], c[1])):
+            if row_id in matched_rows or fid in assigned_fids:
                 continue
-            assignments[idx] = (fid, nick, score)
+            matched_rows.add(row_id)
             assigned_fids.add(fid)
-        if not assignments:
-            return 0
-        for idx, (fid, nick, score) in assignments.items():
             cur.execute(
                 "UPDATE bear_player_damage SET fid = ?, resolved_nickname = ?, match_score = ? WHERE id = ?",
-                (fid, nick, score, unmatched_rows[idx]['id']))
+                (fid, nick, score, row_id))
         self.cog.bear_conn.commit()
-        return len(assignments)
+        return len(matched_rows)
 
     async def _on_rematch(self, interaction: discord.Interaction):
         matched = self._do_rematch()
@@ -5294,23 +4685,22 @@ class BearDamageEditView(ui_v2.MenuLayout):
         try:
             # FK cascade is off (pragma never set), so clear child rows explicitly.
             self.cog.bear_cursor.execute(
-                "DELETE FROM bear_player_damage WHERE hunt_id = ?", (self.selected_record_id,))
+                "DELETE FROM bear_player_damage WHERE hunt_id = ?", (self.hunt_id,))
             self.cog.bear_cursor.execute(
-                "DELETE FROM bear_hunts WHERE id = ?", (self.selected_record_id,))
+                "DELETE FROM bear_hunts WHERE id = ?", (self.hunt_id,))
             self.cog.bear_conn.commit()
         except Exception as e:
             logger.error(f"Failed to delete record: {e}")
             print(f"[ERROR] Failed to delete record: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Failed to delete hunt.", ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Failed to delete hunt.")
             return
         try:
             from .attendance_ocr_parsers import delete_bear_attendance_event
-            delete_bear_attendance_event(hunt_id=self.selected_record_id)
+            delete_bear_attendance_event(hunt_id=self.hunt_id)
         except Exception as e:
             logger.error(f"Bear attendance delete failed: {e}")
             print(f"[ERROR] Bear attendance delete failed: {e}")
-        self.selected_record_id = None
+        self.hunt_id = None
         self.date = self.hunting_trap = self.rallies = self.total_damage = None
         self._load_records()
         await self.refresh(interaction)
@@ -5350,24 +4740,15 @@ class RecordEditModal(discord.ui.Modal):
         self.add_item(self.total_damage_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        # Validate
         try:
-            dt = datetime.strptime(self.date_input.value, "%Y-%m-%d")
-            new_date = dt.strftime("%Y-%m-%d")
-        except Exception:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Date must be in YYYY-MM-DD format.", ephemeral=True
-            )
+            new_date = _normalize_date(self.date_input.value)
+        except ValueError:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Date must be in YYYY-MM-DD format.")
             return
 
-        try:
-            new_trap = int(self.hunting_trap_input.value)
-            if not 1 <= new_trap <= MAX_TRAPS:
-                raise ValueError
-        except Exception:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Trap slot must be 1-{MAX_TRAPS}.", ephemeral=True
-            )
+        new_trap = _parse_trap(self.hunting_trap_input.value)
+        if new_trap is None:
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Trap slot must be 1-{MAX_TRAPS}.")
             return
 
         try:
@@ -5375,31 +4756,24 @@ class RecordEditModal(discord.ui.Modal):
             if new_rallies <= 0:
                 raise ValueError
         except Exception:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Rallies must be a whole number greater than 0.", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Rallies must be a whole number greater than 0.")
             return
 
         new_damage = bear_damage(self.total_damage_input.value)
         if new_damage <= 0:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Total Damage must be greater than 0.", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Total Damage must be greater than 0.")
             return
 
-        # Save to DB
         try:
             self.parent_view.cog.bear_cursor.execute(
                 "UPDATE bear_hunts SET date = ?, hunting_trap = ?, rallies = ?, total_damage = ? WHERE id = ?",
-                (new_date, new_trap, new_rallies, new_damage, self.parent_view.selected_record_id)
+                (new_date, new_trap, new_rallies, new_damage, self.parent_view.hunt_id)
             )
             self.parent_view.cog.bear_conn.commit()
         except Exception as e:
             logger.error(f"Failed to update record: {e}")
             print(f"[ERROR] Failed to update record: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Failed to save record.", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Failed to save record.")
             return
 
         self.parent_view.date = new_date
@@ -5589,83 +4963,62 @@ async def _resolve_and_apply(interaction, view, *, row_id, text, damage, rank, r
     confirmation + add-to-alliance. `view` must expose cog, alliance_id, hunt_id,
     roster, original_user_id, and an async refresh()."""
     raw = (text or "").strip()
-    # Unchanged edit of a matched row: keep the player, just update damage/rank.
-    if row_id is not None and current_fid is not None and raw == (current_name or "").strip():
-        if _write_match_to_row(view, row_id=row_id, fid=current_fid, nick=current_name,
-                               damage=damage, rank=rank):
+
+    async def apply(fid, nick, *, learn_from=raw_name, source=None):
+        if _write_match_to_row(view, row_id=row_id, fid=fid, nick=nick, damage=damage, rank=rank,
+                               raw_name=learn_from, matched_source=source):
             await view.refresh(interaction)
         else:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Failed to update row.", ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Failed to update row.")
+
+    # Unchanged edit of a matched row: keep the player, just update damage/rank.
+    if row_id is not None and current_fid is not None and raw == (current_name or "").strip():
+        await apply(current_fid, current_name, learn_from=None)
         return
 
     text, forced_name = _strip_name_quotes(raw)
     if not text:
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} Enter an ID or name.", ephemeral=True)
+        await ui_v2.tell(interaction, f"{theme.deniedIcon} Enter an ID or name.")
         return
 
-    if text.isdigit() and not forced_name:
-        fid = int(text)
-        # Adding a brand-new row for someone already in the hunt would orphan
-        # their existing row — reject it (editing an existing row swaps instead).
-        if row_id is None and _fid_in_hunt(view, fid):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} ID `{fid}` is already in this hunt.", ephemeral=True)
-            return
-        # roster entries may be 2- or 4-tuples; fid first, display nick last
-        roster_nick = next((e[-1] for e in view.roster if e[0] == fid), None)
-        if roster_nick is not None:
-            if _write_match_to_row(view, row_id=row_id, fid=fid, nick=roster_nick,
-                                   damage=damage, rank=rank, raw_name=raw_name):
-                await view.refresh(interaction)
-            else:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Failed to update row.", ephemeral=True)
-            return
-        # Not a current member of this alliance — is the ID known elsewhere?
-        other = view.cog.users_cursor.execute(
-            "SELECT nickname, alliance FROM users WHERE fid = ?", (fid,)).fetchone()
-        if other and other[1] and str(other[1]) != str(view.alliance_id):
-            # A member of the linked farm alliance is allowed here (rolls up to main).
-            if str(other[1]) == str(get_farm_link(view.alliance_id)):
-                if _write_match_to_row(view, row_id=row_id, fid=fid, nick=other[0],
-                                       damage=damage, rank=rank, raw_name=raw_name,
-                                       matched_source='farm'):
-                    await view.refresh(interaction)
-                else:
-                    await interaction.response.send_message(
-                        f"{theme.deniedIcon} Failed to update row.", ephemeral=True)
-                return
-            arow = view.cog.alliance_cursor.execute(
-                "SELECT name FROM alliance_list WHERE alliance_id = ?", (other[1],)).fetchone()
-            other_alliance = f"**{arow[0]}**" if arow else f"ID `{other[1]}`"
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} ID `{fid}` (`{other[0]}`) is already in alliance {other_alliance}. "
-                f"Move them here first via Manage Members → Transfer.",
-                ephemeral=True)
-            return
-        await _offer_add_by_id(interaction, view, row_id=row_id, fid=fid,
-                               damage=damage, rank=rank, raw_name=raw_name, new_name=new_name)
-        return
-
-    # Name entered — fuzzy-match the roster only (can't API-lookup by name).
-    fid, nick, _ = _resolve_player(text, view.roster, force_name=forced_name)
-    if fid is None:
-        await interaction.response.send_message(
+    is_id = text.isdigit() and not forced_name
+    fid, nick = _resolve_player(text, view.roster, force_name=forced_name)
+    if fid is None and not is_id:  # can't API-lookup by name
+        await ui_v2.tell(
+            interaction,
             f"{theme.deniedIcon} No roster match for `{text}`. Enter the player's **ID** "
-            f"to look them up and add them.", ephemeral=True)
+            f"to look them up and add them.")
         return
+    in_roster = fid is not None
+    if is_id:
+        fid = int(text)
+    # Adding a brand-new row for someone already in the hunt would orphan
+    # their existing row — reject it (editing an existing row swaps instead).
     if row_id is None and _fid_in_hunt(view, fid):
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} `{nick}` (ID {fid}) is already in this hunt.", ephemeral=True)
+        who = f"ID `{fid}`" if is_id else f"`{nick}` (ID {fid})"
+        await ui_v2.tell(interaction, f"{theme.deniedIcon} {who} is already in this hunt.")
         return
-    if _write_match_to_row(view, row_id=row_id, fid=fid, nick=nick, damage=damage,
-                           rank=rank, raw_name=raw_name):
-        await view.refresh(interaction)
-    else:
-        await interaction.response.send_message(
-            f"{theme.deniedIcon} Failed to update row.", ephemeral=True)
+    if in_roster:
+        await apply(fid, nick)
+        return
+
+    # Not a current member of this alliance — is the ID known elsewhere?
+    other = view.cog.users_cursor.execute(
+        "SELECT nickname, alliance FROM users WHERE fid = ?", (fid,)).fetchone()
+    if other and other[1] and str(other[1]) != str(view.alliance_id):
+        # A member of the linked farm alliance is allowed here (rolls up to main).
+        if str(other[1]) == str(get_farm_link(view.alliance_id)):
+            await apply(fid, other[0], source='farm')
+            return
+        other_name = alliance_name_of(other[1])
+        other_alliance = f"**{other_name}**" if other_name else f"ID `{other[1]}`"
+        await ui_v2.tell(
+            interaction,
+            f"{theme.deniedIcon} ID `{fid}` (`{other[0]}`) is already in alliance {other_alliance}. "
+            f"Move them here first via Manage Members → Transfer.")
+        return
+    await _offer_add_by_id(interaction, view, row_id=row_id, fid=fid,
+                           damage=damage, rank=rank, raw_name=raw_name, new_name=new_name)
 
 
 async def _offer_add_by_id(interaction, view, *, row_id, fid, damage, rank, raw_name, new_name=None):
@@ -5731,8 +5084,7 @@ class PlayerAddConfirmView(ui_v2.MenuLayout):
             cog.users_conn.rollback()
             logger.error(f"Failed to add user {self.fid}: {e}")
             print(f"[ERROR] Failed to add user {self.fid}: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Failed to add the player to the alliance.", ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Failed to add the player to the alliance.")
             return
         await store_new_member(self.member, self.fid)
         # Refresh the roster cache so the new member resolves immediately.
@@ -5740,8 +5092,7 @@ class PlayerAddConfirmView(ui_v2.MenuLayout):
         if not _write_match_to_row(self.parent, row_id=self.row_id, fid=self.fid,
                                    nick=nick, damage=self.damage, rank=self.rank,
                                    raw_name=self.raw_name):
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Player added, but matching the row failed.", ephemeral=True)
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Player added, but matching the row failed.")
             return
         await self.parent.reapply_to_message(self.parent_message)  # refresh review in place
         await ui_v2.notice(f"{theme.verifiedIcon} Added **{_isolate_rtl(nick)}** and matched the row.",
@@ -5751,106 +5102,28 @@ class PlayerAddConfirmView(ui_v2.MenuLayout):
         await ui_v2.notice(f"{theme.deniedIcon} Cancelled. No player added.").display(interaction)
 
 
-class EditSavedPlayerModal(discord.ui.Modal):
-    """Edit a saved player row (player / damage / rank). Blank player deletes it."""
+class EditSavedPlayerModal(PlayerRowModal):
+    """Edit a row of a saved hunt."""
 
     def __init__(self, parent_view: 'BearDamageEditView', row: dict):
-        super().__init__(title=f"Edit Player · {format_damage_for_embed(row['damage'])}"[:45])
-        self.parent_view = parent_view
+        super().__init__(parent_view, f"Edit Player · {format_damage_for_embed(row['damage'])}", row, row['raw_name'])
         self.row = row
-        self.player_input = discord.ui.TextInput(
-            label="Player (ID or name — blank to delete)",
-            default=(row['nickname'] or row['raw_name'] or ''), required=False, max_length=80)
-        self.damage_input = discord.ui.TextInput(
-            label="Damage", default=format_damage_for_embed(row['damage']),
-            required=True, max_length=30)
-        self.rank_input = discord.ui.TextInput(
-            label="Rank (optional)",
-            default=str(row['rank']) if row['rank'] is not None else "",
-            required=False, max_length=3)
-        self.name_input = new_member_name_input(row.get('raw_name'), row.get('fid'))
-        self.add_item(self.player_input)
-        self.add_item(self.damage_input)
-        self.add_item(self.rank_input)
-        self.add_item(self.name_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        cur = self.parent_view.cog.bear_cursor
+        if self.player_input.value.strip():
+            await self._apply(interaction, row_id=self.row['id'], raw_name=self.row['raw_name'], row=self.row)
+            return
         conn = self.parent_view.cog.bear_conn
-        if not self.player_input.value.strip():
-            try:
-                cur.execute("DELETE FROM bear_player_damage WHERE id = ?", (self.row['id'],))
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                logger.error(f"Failed to delete player row {self.row['id']}: {e}")
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Failed to delete row.", ephemeral=True)
-                return
-            await self.parent_view.refresh(interaction)
+        try:
+            self.parent_view.cog.bear_cursor.execute(
+                "DELETE FROM bear_player_damage WHERE id = ?", (self.row['id'],))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            logger.error(f"Failed to delete player row {self.row['id']}: {e}")
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Failed to delete row.")
             return
-        damage = bear_damage(self.damage_input.value)
-        if damage <= 0:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Invalid damage value.", ephemeral=True)
-            return
-        rank = None
-        rc = self.rank_input.value.strip()
-        if rc:
-            try:
-                rank = int(rc)
-            except ValueError:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Rank must be a whole number.", ephemeral=True)
-                return
-        await _resolve_and_apply(
-            interaction, self.parent_view, row_id=self.row['id'],
-            text=self.player_input.value, damage=damage, rank=rank,
-            raw_name=self.row.get('raw_name'),
-            current_fid=self.row.get('fid'),
-            current_name=self.row.get('nickname') or self.row.get('raw_name'),
-            new_name=self.name_input.value)
-
-
-class AddSavedPlayerModal(discord.ui.Modal):
-    """Add a player row to a saved hunt (for players OCR missed entirely)."""
-
-    def __init__(self, parent_view: 'BearDamageEditView'):
-        super().__init__(title="Add Player")
-        self.parent_view = parent_view
-        self.player_input = discord.ui.TextInput(label="Player (ID or name)", required=True, max_length=80)
-        self.damage_input = discord.ui.TextInput(label="Damage", required=True, max_length=30)
-        self.rank_input = discord.ui.TextInput(label="Rank (optional)", required=False, max_length=3)
-        self.name_input = new_member_name_input()
-        self.add_item(self.player_input)
-        self.add_item(self.damage_input)
-        self.add_item(self.rank_input)
-        self.add_item(self.name_input)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        text = self.player_input.value.strip()
-        if not text:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Player is required.", ephemeral=True)
-            return
-        damage = bear_damage(self.damage_input.value)
-        if damage <= 0:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Invalid damage value.", ephemeral=True)
-            return
-        rank = None
-        rc = self.rank_input.value.strip()
-        if rc:
-            try:
-                rank = int(rc)
-            except ValueError:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Rank must be a whole number.", ephemeral=True)
-                return
-        await _resolve_and_apply(
-            interaction, self.parent_view, row_id=None,
-            text=text, damage=damage, rank=rank, raw_name=text,
-            new_name=self.name_input.value)
+        await self.parent_view.refresh(interaction)
 
 
 # ---------------------------------------------------------------------------
@@ -6009,8 +5282,7 @@ class PlayerHistoryView(ui_v2.MenuLayout):
             points = [(datetime.strptime(r[0], "%Y-%m-%d"), int(r[2])) for r in self.records if r[1] == trap]
             if points:
                 series.append((f"Trap {trap}", [p[0] for p in points], [p[1] for p in points]))
-        return _render_damage_chart(None, None, series=series, ylabel="Damage",
-                                    title=f"{_reshape_for_chart(self.nickname)} Damage Over Time")
+        return _render_damage_chart(series, title=f"{_reshape_for_chart(self.nickname)} Damage Over Time")
 
     def _build(self, chart: discord.File | None):
         damages = [int(r[2]) for r in self.records]
@@ -6059,7 +5331,7 @@ class BearSettingsView(ui_v2.MenuLayout):
         self._build()
 
     def _build(self):
-        picker = AllianceSelect(self, build_alliance_options(self.cog.alliance_conn), action="manage")
+        picker = AllianceSelect(self, "manage", self.refresh)
         blocks = [ui_v2.header(theme.settingsIcon, "Bear Settings"), ui_v2.row(picker)]
         if self.alliance_id is None:
             blocks.append(ui_v2.text("Pick an alliance to see its settings."))
@@ -6113,20 +5385,17 @@ class BearSettingsView(ui_v2.MenuLayout):
         self._build()
         await self.display(interaction)
 
-    async def on_alliance_selected(self, interaction: discord.Interaction):
-        """Called by AllianceSelect when an alliance is picked."""
-        await self.refresh(interaction)
-
     async def _allowed(self, interaction: discord.Interaction) -> bool:
         return await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
 
     async def _session_timeout_callback(self, interaction: discord.Interaction):
         if not await self._allowed(interaction):
             return
-        settings = self.cog.get_bear_settings(self.alliance_id)
-        await interaction.response.send_modal(
-            SessionTimeoutModal(self.cog, self.alliance_id, settings["session_timeout_min"], self)
-        )
+        minutes = self.cog.get_bear_settings(self.alliance_id)["session_timeout_min"]
+        await interaction.response.send_modal(NumberSettingModal(
+            self, "bear_session_timeout_min", minutes, title="Set Session Timeout",
+            label="Minutes to wait for more screenshots (1-60)", placeholder="e.g. 15", max_length=3,
+            low=1, high=60, invalid="Please enter a whole number between 1 and 60.", name="session timeout"))
 
     async def _toggle(self, interaction: discord.Interaction, key: str, *, info_message: bool = False):
         if not await self._allowed(interaction):
@@ -6267,9 +5536,7 @@ class BearOcrLanguagesView(ui_v2.MenuLayout):
         try:
             self.cog.set_ocr_language_settings(self.alliance_id, primary=interaction.data['values'][0])
         except ValueError as e:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} {e}", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} {e}")
             return
         await self._redraw(interaction)
 
@@ -6312,9 +5579,7 @@ class DateRangeModal(discord.ui.Modal, title="Select Date Range"):
             if self.to_date.value:
                 self.parent_view.to_date = datetime.strptime(self.to_date.value, "%Y-%m-%d").date()
         except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Invalid date format. Use YYYY-MM-DD.", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Invalid date format. Use YYYY-MM-DD.")
             return
 
         # User chose dates manually — drop the active preset so no button
@@ -6336,7 +5601,7 @@ class BearChannelSetupView(ui_v2.MenuLayout):
         self._build()
 
     def _build(self, notice: str = ""):
-        picker = AllianceSelect(self, build_alliance_options(self.cog.alliance_conn), action="manage")
+        picker = AllianceSelect(self, "manage", self.refresh)
         blocks = [ui_v2.header(theme.editListIcon, "Bear Channel Setup"), ui_v2.row(picker)]
         if self.alliance_id is None:
             blocks.append(ui_v2.text("Pick an alliance to see its setup."))
@@ -6375,10 +5640,6 @@ class BearChannelSetupView(ui_v2.MenuLayout):
         self._build(notice)
         await self.display(interaction)
 
-    async def on_alliance_selected(self, interaction: discord.Interaction):
-        """Called by AllianceSelect when an alliance is picked."""
-        await self.refresh(interaction)
-
     async def _can_manage(self, interaction: discord.Interaction) -> bool:
         return await self.cog.check_bear_permission(interaction, self.alliance_id, "manage")
 
@@ -6407,13 +5668,16 @@ class BearChannelSetupView(ui_v2.MenuLayout):
         if not await self._can_manage(interaction):
             return
         keywords = ", ".join(self.cog.get_bear_settings(self.alliance_id)["keywords"])
-        await interaction.response.send_modal(KeywordsModal(keywords, self.cog, self.alliance_id, self))
+        await interaction.response.send_modal(KeywordsModal(self, keywords))
 
     async def _set_range_callback(self, interaction: discord.Interaction):
         if not await self._can_manage(interaction):
             return
         days = self.cog.get_bear_settings(self.alliance_id)["damage_range"]
-        await interaction.response.send_modal(DamageRangeModal(self.cog, self.alliance_id, days, self))
+        await interaction.response.send_modal(NumberSettingModal(
+            self, "bear_damage_range", days, title="Set Damage History Range",
+            label="Number of days (0 = full history)", placeholder="Enter number of days", max_length=5,
+            low=0, high=float("inf"), invalid="Please enter a non-negative whole number.", name="damage range"))
 
     async def _ocr_languages_callback(self, interaction: discord.Interaction):
         if not await self._can_manage(interaction):
@@ -6425,17 +5689,14 @@ class BearChannelSetupView(ui_v2.MenuLayout):
 
 
 class KeywordsModal(discord.ui.Modal):
-    def __init__(self, current_keywords: str, cog, alliance_id: int,
-                 parent_view):
+    def __init__(self, parent_view, current_keywords: str):
         super().__init__(title="Manage Bear Keywords")
-        self.cog = cog
-        self.alliance_id = alliance_id
         self.parent_view = parent_view
 
         self.keywords_input = discord.ui.TextInput(
             label="Required words in the typed message text",
             style=discord.TextStyle.paragraph,
-            default=current_keywords or "",
+            default=current_keywords,
             placeholder="comma-separated, e.g. bear, damage. Blank = accept any upload.",
             required=False,
             max_length=400
@@ -6444,11 +5705,9 @@ class KeywordsModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            keywords = self.keywords_input.value.strip()
-            keyword_csv = ", ".join([kw.strip() for kw in keywords.split(",") if kw.strip()]) if keywords else None
-
-            self.cog.update_bear_setting(self.alliance_id, "bear_keywords", keyword_csv)
-
+            keyword_csv = ", ".join(_split_keywords(self.keywords_input.value))
+            self.parent_view.cog.update_bear_setting(
+                self.parent_view.alliance_id, "bear_keywords", keyword_csv or None)
             await self.parent_view.refresh(interaction)
 
         except Exception as e:
@@ -6459,84 +5718,36 @@ class KeywordsModal(discord.ui.Modal):
             )
 
 
-class DamageRangeModal(discord.ui.Modal):
-    def __init__(self, cog, alliance_id: int, current_range: int,
-                 parent_view):
-        super().__init__(title="Set Damage History Range")
-        self.cog = cog
-        self.alliance_id = alliance_id
-        self.parent_view = parent_view
+class NumberSettingModal(discord.ui.Modal):
+    """Asks for a whole number from `low` to `high` and saves it in a bear setting column."""
 
-        self.range_input = discord.ui.TextInput(
-            label="Number of days (0 = full history)",
-            placeholder="Enter number of days",
-            default=str(current_range),
-            required=True,
-            max_length=5
-        )
-        self.add_item(self.range_input)
+    def __init__(self, parent_view, column: str, current: int, *, title: str, label: str, placeholder: str,
+                 max_length: int, low: int, high: float, invalid: str, name: str):
+        super().__init__(title=title)
+        self.parent_view = parent_view
+        self.column = column
+        self.low, self.high = low, high
+        self.invalid = invalid
+        self.setting_name = name
+        self.number_input = discord.ui.TextInput(
+            label=label, placeholder=placeholder, default=str(current), max_length=max_length)
+        self.add_item(self.number_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            days = int(self.range_input.value.strip())
-            if days < 0:
+            number = int(self.number_input.value.strip())
+            if not self.low <= number <= self.high:
                 raise ValueError
         except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Please enter a non-negative whole number.", ephemeral=True
-            )
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} {self.invalid}")
             return
 
         try:
-            self.cog.update_bear_setting(self.alliance_id, "bear_damage_range", days)
+            self.parent_view.cog.update_bear_setting(self.parent_view.alliance_id, self.column, number)
         except Exception as e:
-            logger.error(f"Failed to update damage range: {e}")
-            print(f"[ERROR] Failed to update damage range: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Failed to save damage range.", ephemeral=True
-            )
-            return
-
-        await self.parent_view.refresh(interaction)
-
-
-class SessionTimeoutModal(discord.ui.Modal):
-    def __init__(self, cog, alliance_id: int, current_timeout: int,
-                 parent_view):
-        super().__init__(title="Set Session Timeout")
-        self.cog = cog
-        self.alliance_id = alliance_id
-        self.parent_view = parent_view
-
-        self.timeout_input = discord.ui.TextInput(
-            label="Minutes to wait for more screenshots (1-60)",
-            placeholder="e.g. 15",
-            default=str(current_timeout),
-            required=True,
-            max_length=3,
-        )
-        self.add_item(self.timeout_input)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        try:
-            minutes = int(self.timeout_input.value.strip())
-            if not (1 <= minutes <= 60):
-                raise ValueError
-        except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Please enter a whole number between 1 and 60.",
-                ephemeral=True,
-            )
-            return
-
-        try:
-            self.cog.update_bear_setting(self.alliance_id, "bear_session_timeout_min", minutes)
-        except Exception as e:
-            logger.error(f"Failed to update session timeout: {e}")
-            print(f"[ERROR] Failed to update session timeout: {e}")
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Failed to save session timeout.", ephemeral=True
-            )
+            logger.error(f"Failed to update {self.setting_name}: {e}")
+            print(f"[ERROR] Failed to update {self.setting_name}: {e}")
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} Failed to save {self.setting_name}.")
             return
 
         await self.parent_view.refresh(interaction)
@@ -6557,11 +5768,9 @@ class DataSubmit:
         """Return (hunt_id, rows) for a prior submission of this trap+date, else (None, [])."""
         if hunting_trap is None:
             return None, []
-        if isinstance(date, datetime):
-            date = date.strftime("%Y-%m-%d")
         self.bear_cursor.execute(
             "SELECT id FROM bear_hunts WHERE alliance_id=? AND date=? AND hunting_trap=?",
-            (alliance_id, date, int(hunting_trap)),
+            (alliance_id, date, hunting_trap),
         )
         row = self.bear_cursor.fetchone()
         if not row:
@@ -6575,148 +5784,116 @@ class DataSubmit:
                 for r in self.bear_cursor.fetchall()]
         return row[0], rows
 
-    async def process_full_submission(self, interaction, *, hunt_meta, player_rows,
-                                      alliance_id=None, alliance_name=None,
-                                      existing_hunt_id=None):
-        """Persist a reviewed bear hunt: hunt summary + every player row.
-        Rows with `fid is None` are saved with NULL fid so the raw OCR'd
-        name and damage are preserved for later resolution from the
-        records UI. Returns True once the hunt is persisted."""
-        return await self._persist_hunt_and_render(
-            interaction,
-            date=hunt_meta['date'],
-            hunting_trap=hunt_meta['hunting_trap'],
-            rallies=hunt_meta.get('rallies'),
-            total_damage=hunt_meta.get('total_damage') or 0,
-            event_time=hunt_meta.get('event_time'),
-            player_rows=player_rows,
-            alliance_id=alliance_id, alliance_name=alliance_name,
-            existing_hunt_id=existing_hunt_id,
-        )
+    def _trap_series(self, alliance_id: int, hunting_trap: int, from_date: date | None = None,
+                     to_date: date | None = None) -> tuple[list, list, list] | None:
+        """(dates, rallies, total damages) of the trap's hunts between two dates, oldest first.
+        None when there are none."""
+        rows = self.bear_cursor.execute(
+            "SELECT date, rallies, total_damage FROM bear_hunts "
+            "WHERE alliance_id = ? AND hunting_trap = ? ORDER BY date ASC",
+            (alliance_id, hunting_trap),
+        ).fetchall()
+        hunts = [(datetime.strptime(day, "%Y-%m-%d"), int(rallies or 0), int(damage or 0))
+                 for day, rallies, damage in rows]
+        hunts = [h for h in hunts if (not from_date or h[0].date() >= from_date)
+                 and (not to_date or h[0].date() <= to_date)]
+        return tuple(map(list, zip(*hunts))) if hunts else None
 
-    async def _persist_hunt_and_render(self, interaction, *, date, hunting_trap, rallies,
-                                       total_damage, event_time=None, player_rows=None,
-                                       alliance_id=None, alliance_name=None,
-                                       existing_hunt_id=None):
-        """Insert one hunt row (and any provided player rows), then build
-        and send the standard per-trap chart."""
-        if not interaction.response.is_done():
-            await interaction.response.defer()
-
-        # Resolve alliance from channel when not passed in.
-        if alliance_id is None:
-            self.alliance_cursor.execute(
-                "SELECT alliance_id FROM alliancesettings WHERE bear_score_channel = ?",
-                (interaction.channel.id,),
-            )
-            row = self.alliance_cursor.fetchone()
-            if not row:
-                await interaction.followup.send(
-                    f"{theme.deniedIcon} This channel is not configured as a bear score channel.",
-                    ephemeral=True,
-                )
-                return False
-            alliance_id = int(row[0])
-        if alliance_name is None:
-            self.alliance_cursor.execute(
-                "SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,)
-            )
-            arow = self.alliance_cursor.fetchone()
-            alliance_name = arow[0] if arow else f"Alliance ID: {alliance_id}"
-
-        if isinstance(date, datetime):
-            date = date.strftime("%Y-%m-%d")
-        hunting_trap = int(hunting_trap)
-        rallies = int(rallies) if rallies is not None else None
-        total_damage = int(total_damage)
-
+    def _save_hunt(self, hunt_meta, player_rows, alliance_id: int, existing_hunt_id) -> tuple[int, bool] | None:
+        """Writes the hunt and its player rows. Returns (hunt id, whether an existing hunt was
+        updated), or None when this trap and date were already submitted."""
+        date, hunting_trap = hunt_meta['date'], hunt_meta['hunting_trap']
+        summary = (hunt_meta.get('rallies'), hunt_meta.get('total_damage') or 0, hunt_meta.get('event_time'))
         # Single transaction so a mid-loop failure rolls the hunt back instead of leaving it orphaned.
-        matched = unmatched = 0
-        edited = False
         try:
+            hunt_id = None
             if existing_hunt_id is not None:
                 # Re-resolve by the current header (date/trap may have changed in review).
+                hunt_id, _ = self._load_existing_hunt(alliance_id, date, hunting_trap)
+            edited = hunt_id is not None
+            if edited:
+                # Edit in place: keep the hunt record, refresh summary + rows.
                 self.bear_cursor.execute(
-                    "SELECT id FROM bear_hunts WHERE alliance_id=? AND date=? AND hunting_trap=?",
-                    (alliance_id, date, hunting_trap),
+                    "UPDATE bear_hunts SET rallies=?, total_damage=?, event_time=? WHERE id=?",
+                    (*summary, hunt_id),
                 )
-                existing = self.bear_cursor.fetchone()
-                if existing:
-                    # Edit in place: keep the hunt record, refresh summary + rows.
-                    hunt_id = existing[0]
-                    self.bear_cursor.execute(
-                        "UPDATE bear_hunts SET rallies=?, total_damage=?, event_time=? WHERE id=?",
-                        (rallies, total_damage, event_time, hunt_id),
-                    )
-                    self.bear_cursor.execute(
-                        "DELETE FROM bear_player_damage WHERE hunt_id=?", (hunt_id,)
-                    )
-                    edited = True
-            if not edited:
+                self.bear_cursor.execute(
+                    "DELETE FROM bear_player_damage WHERE hunt_id=?", (hunt_id,)
+                )
+            else:
                 try:
                     self.bear_cursor.execute(
                         "INSERT INTO bear_hunts (alliance_id, date, hunting_trap, rallies, total_damage, event_time) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
-                        (alliance_id, date, hunting_trap, rallies, total_damage, event_time),
+                        (alliance_id, date, hunting_trap, *summary),
                     )
                     hunt_id = self.bear_cursor.lastrowid
                 except sqlite3.IntegrityError:
                     self.bear_conn.rollback()
-                    await interaction.followup.send(
-                        f"{theme.warnIcon} This alliance already submitted this trap for that date.",
-                        ephemeral=True,
-                    )
-                    return False
+                    return None
 
-            learned: list[tuple] = []  # (name, fid) — learned AFTER commit
-            if player_rows:
-                for r in player_rows:
-                    fid = r.get('fid')
-                    # The assigned fid's own score, not the top candidate's —
-                    # they differ when greedy picks a non-top match for dupes.
-                    score = r.get('match_score')
-                    if score is None and r.get('candidates'):
-                        score = r['candidates'][0][2]
-                    self.bear_cursor.execute(
-                        "INSERT INTO bear_player_damage "
-                        "(hunt_id, fid, raw_name, resolved_nickname, damage, rank, match_score) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (hunt_id, fid, r.get('name'), r.get('nickname'),
-                         int(r['damage']), r.get('rank'), score),
-                    )
-                    if fid:
-                        matched += 1
-                        if r.get('name'):
-                            learned.append((r['name'], fid))
-                    else:
-                        unmatched += 1
+            for r in player_rows:
+                # The assigned fid's own score, not the top candidate's —
+                # they differ when greedy picks a non-top match for dupes.
+                score = r.get('match_score')
+                if score is None and r.get('candidates'):
+                    score = r['candidates'][0][2]
+                self.bear_cursor.execute(
+                    "INSERT INTO bear_player_damage "
+                    "(hunt_id, fid, raw_name, resolved_nickname, damage, rank, match_score) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (hunt_id, r.get('fid'), r.get('name'), r.get('nickname'),
+                     int(r['damage']), r.get('rank'), score),
+                )
             self.bear_conn.commit()
+            return hunt_id, edited
         except Exception:
             self.bear_conn.rollback()
             raise
 
-        # Learn aliases only AFTER the hunt is committed.
-        for name, fid in learned:
-            try:
-                learn_alias(alliance_id, name, fid)
-            except Exception as e:
-                logger.warning(f"Bear OCR: post-commit learn_alias failed for {name!r}: {e}")
+    async def process_full_submission(self, interaction, *, hunt_meta, player_rows,
+                                      alliance_id: int, alliance_name: str,
+                                      existing_hunt_id=None):
+        """Persist a reviewed bear hunt (hunt summary + every player row), then
+        show the standard per-trap chart. Rows with `fid is None` are saved with
+        NULL fid so the raw OCR'd name and damage are preserved for later
+        resolution from the records UI. Returns True once the hunt is persisted."""
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+
+        date = hunt_meta['date']
+        hunting_trap = hunt_meta['hunting_trap']
+
+        saved = self._save_hunt(hunt_meta, player_rows, alliance_id, existing_hunt_id)
+        if saved is None:
+            await interaction.followup.send(
+                f"{theme.warnIcon} This alliance already submitted this trap for that date.",
+                ephemeral=True,
+            )
+            return False
+        hunt_id, edited = saved
+
+        # Learn aliases only AFTER the hunt is committed: learn_alias writes through its
+        # own connection and would wait on this transaction's lock.
+        for r in player_rows:
+            learn_alias(alliance_id, r.get('name'), r.get('fid'))
 
         # Mirror the saved hunt into an attendance event. Best-effort: a sync
         # failure must never roll back the saved hunt.
-        if player_rows is not None:
-            try:
-                from .attendance_ocr_parsers import sync_bear_attendance_event
-                sync_bear_attendance_event(
-                    alliance_id=alliance_id, hunt_id=hunt_id, date=date,
-                    hunting_trap=hunting_trap, event_time=event_time,
-                    alliance_name=alliance_name,
-                    participants=_bear_participants(player_rows),
-                )
-            except Exception as e:
-                logger.error(f"Bear attendance sync failed for hunt {hunt_id}: {e}")
-                print(f"[ERROR] Bear attendance sync failed for hunt {hunt_id}: {e}")
+        try:
+            from .attendance_ocr_parsers import sync_bear_attendance_event
+            sync_bear_attendance_event(
+                alliance_id=alliance_id, hunt_id=hunt_id, date=date,
+                hunting_trap=hunting_trap, event_time=hunt_meta.get('event_time'),
+                alliance_name=alliance_name,
+                participants=_bear_participants(player_rows),
+            )
+        except Exception as e:
+            logger.error(f"Bear attendance sync failed for hunt {hunt_id}: {e}")
+            print(f"[ERROR] Bear attendance sync failed for hunt {hunt_id}: {e}")
 
+        matched = sum(1 for r in player_rows if r.get('fid'))
+        unmatched = len(player_rows) - matched
         summary = f"{theme.verifiedIcon} Hunt {'updated' if edited else 'saved'}"
         if player_rows:
             summary += f" · {count_text(matched, 'player')}"
@@ -6729,27 +5906,11 @@ class DataSubmit:
             (alliance_id,),
         )
         range_row = self.alliance_cursor.fetchone()
-        damage_range_days = range_row[0] if range_row and range_row[0] else 0
-
-        self.bear_cursor.execute(
-            "SELECT date, rallies, total_damage FROM bear_hunts "
-            "WHERE alliance_id = ? AND hunting_trap = ? ORDER BY date ASC",
-            (alliance_id, hunting_trap),
-        )
-        rows = self.bear_cursor.fetchall()
-        if damage_range_days > 0:
-            today = datetime.now(timezone.utc).date()
-            range_start = today - timedelta(days=damage_range_days)
-            filtered_rows = [
-                r for r in rows
-                if datetime.strptime(r[0], "%Y-%m-%d").date() >= range_start
-            ] or rows
-        else:
-            filtered_rows = rows
-
-        dates = [datetime.strptime(r[0], "%Y-%m-%d") for r in filtered_rows]
-        rallies_list = [int(r[1]) if r[1] else 0 for r in filtered_rows]
-        total_damages = [int(r[2]) if r[2] else 0 for r in filtered_rows]
+        from_date = None
+        if range_row and range_row[0]:
+            from_date = datetime.now(timezone.utc).date() - timedelta(days=range_row[0])
+        dates, rallies_list, total_damages = (self._trap_series(alliance_id, hunting_trap, from_date)
+                                              or self._trap_series(alliance_id, hunting_trap))
 
         try:
             blocks, image_file = bear_data_blocks(
@@ -6760,9 +5921,8 @@ class DataSubmit:
         except Exception as e:
             logger.error(f"Failed to generate submission chart: {e}")
             print(f"[ERROR] Failed to generate submission chart: {e}")
-            saved_total = matched + unmatched
-            msg = (f"{theme.deniedIcon} Data saved ({saved_total} player rows) but chart generation failed."
-                   if saved_total else f"{theme.deniedIcon} Error generating graph.")
+            msg = (f"{theme.deniedIcon} Data saved ({len(player_rows)} player rows) but chart generation failed."
+                   if player_rows else f"{theme.deniedIcon} Error generating graph.")
             await interaction.followup.send(msg, ephemeral=True)
             return True  # hunt persisted; resolved even if the chart failed
 
@@ -6788,8 +5948,8 @@ class DataSubmit:
         except discord.NotFound:
             # Original response unavailable (e.g. OCR flow used channel.send).
             try:
-                extra = {"file": image_file} if image_file else {}
-                await interaction.followup.send(view=result, allowed_mentions=ui_v2.NO_PINGS, **extra)
+                await interaction.followup.send(view=result, allowed_mentions=ui_v2.NO_PINGS,
+                                                **_with_file(image_file))
             except Exception as e:
                 logger.error(f"Failed to send submission result: {e}")
                 print(f"[ERROR] Failed to send submission result: {e}")
@@ -6799,59 +5959,20 @@ class DataSubmit:
         return True
 
     async def process_view(self, *, alliance_id: int, hunting_trap,
-                           from_date: str | None = None, to_date: str | None = None,
-                           alliance_name: str | None = None):
-        """Build the chart screen's blocks and file. `hunting_trap` is 1, 2, or 'both'."""
-        if alliance_name is None:
-            self.alliance_cursor.execute(
-                "SELECT name FROM alliance_list WHERE alliance_id = ?",
-                (alliance_id,)
-            )
-            row = self.alliance_cursor.fetchone()
-            alliance_name = row[0] if row else f"Alliance ID: {alliance_id}"
-
-        if hunting_trap == 'both':
-            return await self._process_view_combined(
-                alliance_id=alliance_id, alliance_name=alliance_name,
-                from_date=from_date, to_date=to_date,
-            )
-
-        self.bear_cursor.execute(
-            "SELECT date, rallies, total_damage FROM bear_hunts "
-            "WHERE alliance_id = ? AND hunting_trap = ? ORDER BY date ASC",
-            (alliance_id, hunting_trap)
-        )
-        rows = self.bear_cursor.fetchall()
-
-        if not rows:
+                           from_date: date | None = None, to_date: date | None = None):
+        """Build the chart screen's blocks and file. `hunting_trap` is a trap number or 'both'."""
+        alliance_name = alliance_name_of(alliance_id) or f"Alliance ID: {alliance_id}"
+        traps = alliance_trap_slots(alliance_id) if hunting_trap == 'both' else [hunting_trap]
+        trap_series = [(trap, *series) for trap in traps
+                       if (series := self._trap_series(alliance_id, trap, from_date, to_date))]
+        if not trap_series:
             return None, None
-
-        if not from_date:
-            from_date = rows[0][0]
-        if not to_date:
-            to_date = rows[-1][0]
 
         try:
-            from_dt = datetime.strptime(from_date, "%Y-%m-%d").date()
-            to_dt = datetime.strptime(to_date, "%Y-%m-%d").date()
-        except ValueError:
-            return None, None
-
-        if from_dt > to_dt:
-            return None, None
-
-        filtered_rows = [
-            r for r in rows
-            if from_dt <= datetime.strptime(r[0], "%Y-%m-%d").date() <= to_dt
-        ]
-        if not filtered_rows:
-            return None, None
-
-        dates = [datetime.strptime(r[0], "%Y-%m-%d") for r in filtered_rows]
-        rallies_list = [int(r[1]) if r[1] else 0 for r in filtered_rows]
-        total_damages = [int(r[2]) if r[2] else 0 for r in filtered_rows]
-
-        try:
+            if hunting_trap == 'both':
+                return await asyncio.to_thread(
+                    bear_data_blocks_combined, alliance_name=alliance_name, trap_series=trap_series)
+            _, dates, rallies_list, total_damages = trap_series[0]
             return await asyncio.to_thread(
                 bear_data_blocks,
                 alliance_name=alliance_name,
@@ -6861,58 +5982,8 @@ class DataSubmit:
                 total_damages=total_damages,
             )
         except Exception as e:
-            logger.error(f"bear_data_blocks failed: {e}")
-            print(f"[ERROR] bear_data_blocks failed: {e}")
-            return None, None
-
-    async def _process_view_combined(self, *, alliance_id, alliance_name,
-                                     from_date, to_date):
-        """All-traps render: pull each trap's series, drop empty ones,
-        defer to combined embed builder."""
-        try:
-            from_dt = datetime.strptime(from_date, "%Y-%m-%d").date() if from_date else None
-            to_dt = datetime.strptime(to_date, "%Y-%m-%d").date() if to_date else None
-        except ValueError:
-            return None, None
-        if from_dt and to_dt and from_dt > to_dt:
-            return None, None
-
-        trap_series = []
-        for trap in alliance_trap_slots(alliance_id):
-            self.bear_cursor.execute(
-                "SELECT date, rallies, total_damage FROM bear_hunts "
-                "WHERE alliance_id = ? AND hunting_trap = ? ORDER BY date ASC",
-                (alliance_id, trap),
-            )
-            rows = self.bear_cursor.fetchall()
-            if not rows:
-                continue
-            filtered = [
-                r for r in rows
-                if (not from_dt or datetime.strptime(r[0], "%Y-%m-%d").date() >= from_dt)
-                and (not to_dt or datetime.strptime(r[0], "%Y-%m-%d").date() <= to_dt)
-            ]
-            if not filtered:
-                continue
-            trap_series.append((
-                trap,
-                [datetime.strptime(r[0], "%Y-%m-%d") for r in filtered],
-                [int(r[1]) if r[1] else 0 for r in filtered],
-                [int(r[2]) if r[2] else 0 for r in filtered],
-            ))
-
-        if not trap_series:
-            return None, None
-
-        try:
-            return await asyncio.to_thread(
-                bear_data_blocks_combined,
-                alliance_name=alliance_name,
-                trap_series=trap_series,
-            )
-        except Exception as e:
-            logger.error(f"bear_data_blocks_combined failed: {e}")
-            print(f"[ERROR] bear_data_blocks_combined failed: {e}")
+            logger.error(f"Failed to build the bear chart screen: {e}")
+            print(f"[ERROR] Failed to build the bear chart screen: {e}")
             return None, None
 
 

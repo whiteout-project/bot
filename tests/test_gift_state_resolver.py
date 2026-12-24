@@ -24,7 +24,7 @@ def _cog():
 
 def _patch(monkeypatch, candidates, probe):
     monkeypatch.setattr(res, "_candidate_kids", lambda fid: list(candidates))
-    monkeypatch.setattr(res, "_make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(res, "make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(res, "_probe", probe)
     monkeypatch.setattr(res, "_reference_center", lambda fid: None)  # window off unless a test sets it
 
@@ -71,15 +71,17 @@ def test_resolve_none_when_no_candidates(monkeypatch):
 # --- transfer-window scanning (~200 IDs around the reference state) ---------------
 
 def test_window_kids_nearest_first():
-    assert res._window_kids(700, 3, set()) == [701, 699, 702, 698, 703, 697]
+    assert res._window_kids(700, 3) == [701, 699, 702, 698, 703, 697]
 
 
 def test_window_kids_clamps_at_one():
-    assert res._window_kids(2, 3, set()) == [3, 1, 4, 5]
+    assert res._window_kids(2, 3) == [3, 1, 4, 5]
 
 
-def test_window_kids_respects_exclude():
-    assert res._window_kids(700, 2, {701}) == [699, 702, 698]
+def test_window_skips_states_already_guessed(monkeypatch):
+    monkeypatch.setattr(res, "_candidate_kids", lambda fid: [701])
+    monkeypatch.setattr(res, "_reference_center", lambda fid: 700)
+    assert res._likely_kids(1, (), 2) == [701, 699, 702, 698]
 
 
 def test_resolve_uses_transfer_window(monkeypatch):
@@ -90,7 +92,7 @@ def test_resolve_uses_transfer_window(monkeypatch):
         return "match" if kid == 703 else "nomatch"
 
     monkeypatch.setattr(res, "_candidate_kids", lambda fid: [])   # no alliance/mate hits
-    monkeypatch.setattr(res, "_make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(res, "make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(res, "_probe", probe)
     monkeypatch.setattr(res, "_reference_center", lambda fid: 700)  # member transferred near 700
     kid = asyncio.run(res.resolve_state(_cog(), 1, window=5, pace=0))
@@ -115,7 +117,7 @@ def test_verify_add_state_bound_and_in_state(monkeypatch):
         assert kid == 700
         return "match"
     monkeypatch.setattr(res, "get_alliance_kid", lambda aid: 700)
-    monkeypatch.setattr(res, "_make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(res, "make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(res, "_probe", probe)
     assert asyncio.run(res.verify_add_state(_cog(), 111, 5)) == (700, True)
 
@@ -124,7 +126,7 @@ def test_verify_add_state_bound_but_not_in_state(monkeypatch):
     async def probe(cog, session, fid, kid, code):
         return "nomatch"
     monkeypatch.setattr(res, "get_alliance_kid", lambda aid: 700)
-    monkeypatch.setattr(res, "_make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(res, "make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(res, "_probe", probe)
     assert asyncio.run(res.verify_add_state(_cog(), 111, 5)) == (None, False)
 
@@ -135,20 +137,20 @@ def test_verify_add_state_unbound_skips_probe(monkeypatch):
         called["n"] += 1
         return "match"
     monkeypatch.setattr(res, "get_alliance_kid", lambda aid: None)
-    monkeypatch.setattr(res, "_make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(res, "make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(res, "_probe", probe)
     assert asyncio.run(res.verify_add_state(_cog(), 111, 5)) == (None, False)
     assert called["n"] == 0   # no probe when the alliance is unbound
 
 
 def test_candidate_ordering_alliance_kid_first(monkeypatch):
-    users = sqlite3.connect(":memory:")
+    users = sqlite3.connect(":memory:", factory=_KeepOpen)
     users.execute("CREATE TABLE users (fid INTEGER, alliance TEXT, kid INTEGER)")
     users.execute("INSERT INTO users VALUES (1, '5', NULL)")     # target member, no kid
     users.executemany("INSERT INTO users VALUES (?, '5', ?)",
                       [(2, 245), (3, 245), (4, 312)])            # mates: 245 x2, 312 x1
     users.commit()
-    alliance = sqlite3.connect(":memory:")
+    alliance = sqlite3.connect(":memory:", factory=_KeepOpen)
     alliance.execute("CREATE TABLE alliance_list (alliance_id TEXT, kid INTEGER)")
     alliance.execute("INSERT INTO alliance_list VALUES ('5', 700)")  # alliance bound to 700
     alliance.commit()
@@ -200,25 +202,29 @@ def _two_dbs(monkeypatch, users_rows, alliance_rows):
     return users, alliance
 
 
+def _states(alliance_id):
+    return res.state_distributions().get(str(alliance_id), [])
+
+
 def test_compute_binding_clear_majority(monkeypatch):
     _two_dbs(monkeypatch, [(1, '5', 245), (2, '5', 245), (3, '5', 245), (4, '5', 312)], [])
-    kid, share, known = res.compute_alliance_binding(5)
+    kid, share, known = res.compute_alliance_binding(_states(5))
     assert kid == 245 and known == 4 and share == 0.75
 
 
 def test_compute_binding_no_winner(monkeypatch):
     _two_dbs(monkeypatch, [(1, '6', 1), (2, '6', 2), (3, '6', 3), (4, '6', 4)], [])
-    assert res.compute_alliance_binding(6) is None
+    assert res.compute_alliance_binding(_states(6)) is None
 
 
 def test_compute_binding_unanimous_small(monkeypatch):
     _two_dbs(monkeypatch, [(1, '7', 9), (2, '7', 9)], [])   # 2 members, both kid 9
-    assert res.compute_alliance_binding(7) == (9, 1.0, 2)
+    assert res.compute_alliance_binding(_states(7)) == (9, 1.0, 2)
 
 
 def test_compute_binding_no_known_kids(monkeypatch):
     _two_dbs(monkeypatch, [(1, '8', None), (2, '8', None)], [])
-    assert res.compute_alliance_binding(8) is None
+    assert res.compute_alliance_binding(_states(8)) is None
 
 
 def test_bind_all_only_unbound(monkeypatch):
@@ -293,17 +299,17 @@ def test_survey_reports_multistate(monkeypatch):
 
 def test_looks_multistate_true_when_split(monkeypatch):
     _two_dbs(monkeypatch, [(1,'5',1),(2,'5',1),(3,'5',1),(4,'5',2),(5,'5',2),(6,'5',2)], [])
-    assert res.looks_multistate(5) is True    # 50/50, both states >= 2 members
+    assert res.looks_multistate(_states(5)) is True    # 50/50, both states >= 2 members
 
 
 def test_looks_multistate_false_with_majority(monkeypatch):
     _two_dbs(monkeypatch, [(1,'5',1),(2,'5',1),(3,'5',1),(4,'5',2)], [])
-    assert res.looks_multistate(5) is False   # 75% majority -> binds instead
+    assert res.looks_multistate(_states(5)) is False   # 75% majority -> binds instead
 
 
 def test_looks_multistate_false_when_sparse(monkeypatch):
     _two_dbs(monkeypatch, [(1,'5',1),(2,'5',2),(3,'5',3)], [])
-    assert res.looks_multistate(5) is False   # no state has >= 2 members (just noise)
+    assert res.looks_multistate(_states(5)) is False   # no state has >= 2 members (just noise)
 
 
 def test_auto_flag_multistate(monkeypatch):

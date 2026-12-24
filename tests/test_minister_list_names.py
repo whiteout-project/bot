@@ -53,7 +53,7 @@ def _booked():
 
 def test_backtick_in_the_name_stays_on_that_slot():
     cog = _cog(nickname="Ann`e")
-    lines, _ = cog.generate_time_list(GUILD, _booked())
+    lines = cog.generate_time_list(GUILD, _booked())
 
     assert lines[0] == _line("00:00", "TestAlli", "Ann\\`e", 1)
     assert "Ann`e" not in lines[0]
@@ -66,7 +66,7 @@ def test_backtick_in_the_name_stays_on_that_slot():
 ])
 def test_line_break_in_the_name_stays_on_that_slot(raw, shown):
     cog = _cog(nickname=raw)
-    lines, _ = cog.generate_time_list(GUILD, _booked())
+    lines = cog.generate_time_list(GUILD, _booked())
 
     assert lines[0] == _line("00:00", "TestAlli", shown, 1)
     assert "\n" not in lines[0]
@@ -76,7 +76,7 @@ def test_line_break_in_the_name_stays_on_that_slot(raw, shown):
 
 def test_plain_name_keeps_the_current_line():
     cog = _cog()
-    lines, _ = cog.generate_time_list(GUILD, {"00:00": (1, 5, None)})
+    lines = cog.generate_time_list(GUILD, {"00:00": (1, 5, None)})
 
     assert lines[0] == "`00:00` - [TestAlli] \u202aAlice\u202c - 1"
     assert lines[1] == "`00:30` - "
@@ -84,7 +84,7 @@ def test_plain_name_keeps_the_current_line():
 
 def test_backtick_in_the_alliance_label_stays_on_that_slot():
     cog = _cog(alliance_name="Te`st")
-    lines, _ = cog.generate_time_list(GUILD, _booked())
+    lines = cog.generate_time_list(GUILD, _booked())
 
     assert lines[0] == _line("00:00", "Te\\`st", "Alice", 1)
     assert lines[1] == _line("00:30", "Te\\`st", "Bob", 2)
@@ -92,7 +92,7 @@ def test_backtick_in_the_alliance_label_stays_on_that_slot():
 
 def test_line_break_in_the_alliance_label_stays_on_that_slot():
     cog = _cog(alliance_name="Te\nst")
-    lines, _ = cog.generate_time_list(GUILD, {"00:00": (1, 5, None)})
+    lines = cog.generate_time_list(GUILD, {"00:00": (1, 5, None)})
 
     assert lines[0] == _line("00:00", "Te st", "Alice", 1)
     assert "\n" not in lines[0]
@@ -107,7 +107,7 @@ def test_clear_log_uses_those_lines():
         [(GUILD, 1, day, "00:00"), (GUILD, 2, day, "00:30")],
     )
     cog.svs_conn.commit()
-    lines, _ = cog.generate_time_list(GUILD, cog.booked_times(GUILD, day))
+    lines = cog.generate_time_list(GUILD, cog.booked_times(GUILD, day))
     logged = []
 
     async def send_log(guild_id, title, text, **_):

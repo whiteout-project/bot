@@ -4,10 +4,13 @@ Bot health dashboard. Shows API status, database health, system info, and cleanu
 import discord
 from discord.ext import commands, tasks
 import sqlite3
+import operator
 import os
+import stat
 import sys
 import platform
 import asyncio
+import contextlib
 import subprocess
 import hashlib
 import aiohttp
@@ -21,12 +24,13 @@ from packaging.version import parse as parse_version
 import re
 from .permission_handler import PermissionManager
 from . import ui_v2
-from .pimp_my_bot import (theme, menu_timeout, count_text, report_failed_click,
+from .pimp_my_bot import (theme, menu_timeout, plural, count_text, report_failed_click,
                           get_menu_timeout_minutes, set_menu_timeout_minutes,
                           MENU_TIMEOUT_MAX_MINUTES, get_confirm_timeout_seconds,
                           set_confirm_timeout_seconds, CONFIRM_TIMEOUT_MAX_SECONDS)
 from .bot_restart import is_container, restart_process
 from .browser_headers import get_headers
+from .db_helpers import add_missing_columns
 from . import process_queue
 from . import gift_state_resolver
 
@@ -113,6 +117,16 @@ UPDATE_ARTIFACTS_DIRS = ['update', 'cogs.bak', '.pip-tmp']
 UPDATE_ARTIFACTS_FILES = ['package.zip', 'main.py.bak', 'requirements.old']
 
 
+CANT_RELOAD = {
+    "bot_health": "Cannot reload bot_health while in use",
+    # Importers keep the old module, so a reload would split the OCR model registry in two.
+    "onnx_lifecycle": "Restart the bot to apply onnx_lifecycle changes",
+}
+
+MB = 1024 * 1024
+RATE_LIMITED_STATUSES = (429, 1015, 502, 503, 504)  # reachable but throttled, not a hard error
+
+
 def _recent_error_lines(path: str, cutoff: datetime) -> int:
     if not os.path.isfile(path) or datetime.fromtimestamp(os.path.getmtime(path)) < cutoff:
         return 0
@@ -164,14 +178,17 @@ def _active_work_summary(bot) -> str | None:
                 parts.append(f"{queue_size} queued operation(s) waiting")
         except Exception:
             pass
-    try:
-        from cogs import onnx_lifecycle
-        ocr_active = onnx_lifecycle.models_in_use()
-        if ocr_active:
-            parts.append(f"{ocr_active} OCR session(s) in flight")
-    except Exception:
-        pass
-    return " and ".join(parts) if parts else None
+    from cogs import onnx_lifecycle
+    ocr_active = onnx_lifecycle.models_in_use()
+    if ocr_active:
+        parts.append(f"{ocr_active} OCR session(s) in flight")
+    return " and ".join(parts) or None
+
+
+def _module_names(names: list[str]) -> list[str]:
+    """File names typed by a person, without spaces, .py and empty ones."""
+    stripped = (name.strip() for name in names)
+    return [name.removesuffix('.py') for name in stripped if name]
 
 
 class BotHealth(commands.Cog):
@@ -189,11 +206,11 @@ class BotHealth(commands.Cog):
         # Cached bot directory size in MB; refreshed every 15 minutes by
         # update_bot_footprint_loop so dashboard renders stay instant.
         self._bot_footprint_mb: float | None = None
-        # Cached API status. Refreshed hourly by api_status_loop and lazily in
-        # the background when the dashboard is opened. Renders always serve the
-        # cache, so they never wait on a live HTTP call (Discord's 3 s limit).
-        self._cached_wos_api: dict | None = None
-        self._cached_gift_api: dict | None = None
+        # Cached API status, {"wos": ..., "gift": ...}. Refreshed hourly by
+        # api_status_loop and lazily in the background when the dashboard is
+        # opened. Renders always serve the cache, so they never wait on a live
+        # HTTP call (Discord's 3 s limit).
+        self._api_cache: dict[str, dict] = {}
         self._api_cache_at: datetime | None = None
         self._api_refresh_task: asyncio.Task | None = None
 
@@ -203,9 +220,9 @@ class BotHealth(commands.Cog):
         self.api_status_loop.start()
         self.logger.info("[HEALTH] Bot Health cog initialized")
 
-    def _db(self, path: str, timeout: float = 30.0) -> sqlite3.Connection:
+    def _db(self, path: str) -> sqlite3.Connection:
         """Open a sqlite connection with project-standard pragmas (WAL + thread-safe)."""
-        conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False)
+        conn = sqlite3.connect(path, timeout=30.0, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
@@ -215,47 +232,38 @@ class BotHealth(commands.Cog):
         os.makedirs('db', exist_ok=True)
         os.makedirs(self.archive_path, exist_ok=True)
 
-        conn = self._db(self.settings_db_path)
-        cursor = conn.cursor()
+        with closing(self._db(self.settings_db_path)) as conn, conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS health_config (
+                    id INTEGER PRIMARY KEY DEFAULT 1,
+                    cleanup_hour INTEGER DEFAULT 3,
+                    cleanup_minute INTEGER DEFAULT 0,
+                    monthly_optimization_day INTEGER DEFAULT 0,
+                    notify_user_id INTEGER,
+                    last_cleanup_date TEXT,
+                    last_optimization_date TEXT,
+                    custom_helper_files TEXT DEFAULT ''
+                )
+            """)
 
-        # Check if old table exists and migrate
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='maintenance_config'")
-        old_table_exists = cursor.fetchone() is not None
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS restart_marker (
+                    id INTEGER PRIMARY KEY,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    initiated_at REAL NOT NULL
+                )
+            """)
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS health_config (
-                id INTEGER PRIMARY KEY DEFAULT 1,
-                cleanup_hour INTEGER DEFAULT 3,
-                cleanup_minute INTEGER DEFAULT 0,
-                monthly_optimization_day INTEGER DEFAULT 0,
-                notify_user_id INTEGER,
-                last_cleanup_date TEXT,
-                last_optimization_date TEXT,
-                custom_helper_files TEXT DEFAULT ''
-            )
-        """)
+            # Add custom_helper_files column if it doesn't exist (migration)
+            add_missing_columns(conn, "health_config", {"custom_helper_files": "TEXT DEFAULT ''"})
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS restart_marker (
-                id INTEGER PRIMARY KEY,
-                channel_id INTEGER NOT NULL,
-                message_id INTEGER NOT NULL,
-                initiated_at REAL NOT NULL
-            )
-        """)
-
-        # Add custom_helper_files column if it doesn't exist (migration)
-        cursor.execute("PRAGMA table_info(health_config)")
-        columns = [col[1] for col in cursor.fetchall()]
-        if 'custom_helper_files' not in columns:
-            cursor.execute("ALTER TABLE health_config ADD COLUMN custom_helper_files TEXT DEFAULT ''")
-
-        # Insert default row if table is empty
-        cursor.execute("SELECT COUNT(*) FROM health_config")
-        if cursor.fetchone()[0] == 0:
-            # Try to migrate from old config
-            if old_table_exists:
-                cursor.execute("""
+            # The first start takes over the settings of the older maintenance_config table
+            is_empty = conn.execute("SELECT COUNT(*) FROM health_config").fetchone()[0] == 0
+            old_table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_config'").fetchone()
+            if is_empty and old_table_exists:
+                conn.execute("""
                     INSERT INTO health_config (
                         cleanup_hour, cleanup_minute, monthly_optimization_day,
                         notify_user_id, last_cleanup_date, last_optimization_date
@@ -266,91 +274,62 @@ class BotHealth(commands.Cog):
                         admin_user_id, last_checkpoint_date, last_vacuum_date
                     FROM maintenance_config WHERE id = 1
                 """)
-            else:
-                cursor.execute("INSERT INTO health_config (id) VALUES (1)")
-
-        conn.commit()
-        conn.close()
+            conn.execute("INSERT OR IGNORE INTO health_config (id) VALUES (1)")
 
     def get_config(self) -> dict:
         """Retrieve current health configuration"""
-        conn = self._db(self.settings_db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM health_config WHERE id = 1")
-        row = cursor.fetchone()
-        conn.close()
-
-        if row:
-            return dict(row)
-        return {
-            'cleanup_hour': 3,
-            'cleanup_minute': 0,
-            'monthly_optimization_day': 0,
-            'notify_user_id': None,
-            'last_cleanup_date': None,
-            'last_optimization_date': None,
-            'custom_helper_files': ''
-        }
+        with closing(self._db(self.settings_db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            return dict(conn.execute("SELECT * FROM health_config WHERE id = 1").fetchone())
 
     def get_custom_helper_files(self) -> list:
         """Get list of custom helper files that should be excluded from cleanup"""
-        config = self.get_config()
-        custom_files = config.get('custom_helper_files', '')
-        if not custom_files:
-            return []
-        # Split by comma or newline, strip whitespace, remove empty strings and .py extension
-        files = []
-        for f in custom_files.replace('\n', ',').split(','):
-            f = f.strip()
-            if f:
-                # Remove .py extension if present
-                if f.endswith('.py'):
-                    f = f[:-3]
-                files.append(f)
-        return files
+        return _module_names((self.get_config()['custom_helper_files'] or '').replace('\n', ',').split(','))
 
     def set_custom_helper_files(self, files: list):
         """Set list of custom helper files"""
-        # Store as comma-separated, without .py extension
-        clean_files = []
-        for f in files:
-            f = f.strip()
-            if f:
-                if f.endswith('.py'):
-                    f = f[:-3]
-                clean_files.append(f)
-        self.update_config(custom_helper_files=','.join(clean_files))
+        self.update_config(custom_helper_files=','.join(_module_names(files)))
 
     def update_config(self, **kwargs):
         """Update configuration values"""
-        if not kwargs:
-            return
-
-        conn = self._db(self.settings_db_path)
-        cursor = conn.cursor()
-
-        set_clauses = ", ".join([f"{k} = ?" for k in kwargs.keys()])
-        values = list(kwargs.values())
-
-        cursor.execute(f"UPDATE health_config SET {set_clauses} WHERE id = 1", values)
-        conn.commit()
-        conn.close()
+        set_clauses = ", ".join(f"{k} = ?" for k in kwargs)
+        with closing(self._db(self.settings_db_path)) as conn, conn:
+            conn.execute(f"UPDATE health_config SET {set_clauses} WHERE id = 1", list(kwargs.values()))
 
     API_CACHE_STALE_SECONDS = 300  # opening the dashboard kicks a background refresh once the cache is older than this
 
-    async def check_wos_api_status(self) -> dict:
-        """Cached Gift Redemption API status. Serves the cache and never blocks a
-        render on live HTTP; a stale cache triggers a background refresh instead.
-        Only the very first call (before the hourly loop has populated the cache)
-        probes inline."""
+    async def _cached_api_status(self, name: str, probe) -> dict:
+        """Serves the cache and never blocks a render on live HTTP; a stale
+        cache triggers a background refresh instead. Only the very first call
+        (before the hourly loop has populated the cache) probes inline."""
         self._maybe_lazy_refresh()
-        if self._cached_wos_api is not None:
-            return self._cached_wos_api
-        result = await self._probe_wos_api()
-        self._cached_wos_api = result
-        self._api_cache_at = datetime.now(timezone.utc)
-        return result
+        if name not in self._api_cache:
+            self._api_cache[name] = await probe()
+            self._api_cache_at = datetime.now(timezone.utc)
+        return self._api_cache[name]
+
+    async def check_wos_api_status(self) -> dict:
+        """Cached Gift Redemption API status."""
+        return await self._cached_api_status("wos", self._probe_wos_api)
+
+    async def check_gift_distribution_api(self) -> dict:
+        """Cached Gift Distribution API status."""
+        return await self._cached_api_status("gift", self._probe_gift_distribution_api)
+
+    async def _probe(self, method: str, url: str, **request) -> dict:
+        """Live request to one API, as its status and a message."""
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session, \
+                    session.request(method, url, **request) as response:
+                if response.status == 200:
+                    return {'status': STATUS_HEALTHY, 'message': 'Online'}
+                if response.status in RATE_LIMITED_STATUSES:
+                    return {'status': STATUS_WARNING, 'message': f'Reachable, rate-limited (HTTP {response.status})'}
+                return {'status': STATUS_ERROR, 'message': f'Error (HTTP {response.status})'}
+        except asyncio.TimeoutError:
+            return {'status': STATUS_ERROR, 'message': 'Timeout (>5s)'}
+        except aiohttp.ClientError:
+            return {'status': STATUS_ERROR, 'message': 'Connection failed'}
 
     async def _probe_wos_api(self) -> dict:
         """Live probe of the Gift Redemption API via a signed gift_code_config call."""
@@ -362,32 +341,24 @@ class BotHealth(commands.Cog):
             url = gift.wos_giftcode_url.rsplit("/", 1)[0] + "/gift_code_config"
             t = str(int(datetime.now(timezone.utc).timestamp()))
             sign = hashlib.md5(f"time={t}{gift.wos_encrypt_key}".encode()).hexdigest()
-
-            timeout = aiohttp.ClientTimeout(total=5)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, data={"sign": sign, "time": t}, headers=get_headers()) as response:
-                    if response.status == 200:
-                        return {'status': STATUS_HEALTHY, 'message': 'Online'}
-                    if response.status in (429, 1015, 502, 503, 504):
-                        return {'status': STATUS_WARNING, 'message': f'Reachable, rate-limited (HTTP {response.status})'}
-                    return {'status': STATUS_ERROR, 'message': f'Error (HTTP {response.status})'}
-        except asyncio.TimeoutError:
-            return {'status': STATUS_ERROR, 'message': 'Timeout (>5s)'}
-        except aiohttp.ClientError:
-            return {'status': STATUS_ERROR, 'message': 'Connection failed'}
+            return await self._probe("POST", url, data={"sign": sign, "time": t}, headers=get_headers())
         except Exception as e:
             self.logger.error(f"Error checking Redemption API status: {e}")
             return {'status': STATUS_ERROR, 'message': f'Check failed: {str(e)[:30]}'}
 
-    async def check_gift_distribution_api(self) -> dict:
-        """Cached Gift Distribution API status. See check_wos_api_status."""
-        self._maybe_lazy_refresh()
-        if self._cached_gift_api is not None:
-            return self._cached_gift_api
-        result = await self._probe_gift_distribution_api()
-        self._cached_gift_api = result
-        self._api_cache_at = datetime.now(timezone.utc)
-        return result
+    async def _probe_gift_distribution_api(self) -> dict:
+        """Live probe of the Gift Distribution API."""
+        try:
+            start = datetime.now()
+            result = await self._probe("GET", self.gift_api_url,
+                                       headers={**get_headers(), 'X-API-Key': self.gift_api_key})
+            elapsed = (datetime.now() - start).total_seconds()
+            if result['status'] == STATUS_HEALTHY and elapsed > 3:
+                return {'status': STATUS_WARNING, 'message': f'Online (slow: {elapsed:.1f}s)'}
+            return result
+        except Exception as e:
+            self.logger.error(f"Error checking Gift API status: {e}")
+            return {'status': STATUS_ERROR, 'message': 'Check failed'}
 
     def _maybe_lazy_refresh(self) -> None:
         """Kick a background probe of both APIs when the cache is missing or
@@ -403,71 +374,19 @@ class BotHealth(commands.Cog):
 
     async def _refresh_api_cache(self) -> None:
         """Probe both APIs once and store the results in the cache."""
-        try:
-            wos_result, gift_result = await asyncio.gather(
-                self._probe_wos_api(), self._probe_gift_distribution_api(),
-                return_exceptions=True,
-            )
-            if isinstance(wos_result, dict):
-                self._cached_wos_api = wos_result
-            if isinstance(gift_result, dict):
-                self._cached_gift_api = gift_result
-            self._api_cache_at = datetime.now(timezone.utc)
-        except Exception as e:
-            self.logger.warning(f"API status refresh failed: {e}")
-
-    async def _probe_gift_distribution_api(self) -> dict:
-        """Actual live probe — only called by the cached wrapper or the
-        background refresh loop."""
-        try:
-            timeout = aiohttp.ClientTimeout(total=5)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                start = datetime.now()
-                headers = get_headers()
-                headers['X-API-Key'] = self.gift_api_key
-                async with session.get(self.gift_api_url, headers=headers) as response:
-                    elapsed = (datetime.now() - start).total_seconds()
-
-                    if response.status == 200:
-                        if elapsed > 3:
-                            return {'status': STATUS_WARNING, 'message': f'Online (slow: {elapsed:.1f}s)'}
-                        return {'status': STATUS_HEALTHY, 'message': 'Online'}
-                    # 429/1015/5xx = reachable but throttled, not a hard error.
-                    elif response.status in (429, 1015, 502, 503, 504):
-                        return {'status': STATUS_WARNING, 'message': f'Reachable, rate-limited (HTTP {response.status})'}
-                    else:
-                        return {'status': STATUS_ERROR, 'message': f'Error (HTTP {response.status})'}
-        except asyncio.TimeoutError:
-            return {'status': STATUS_ERROR, 'message': 'Timeout (>5s)'}
-        except aiohttp.ClientError:
-            return {'status': STATUS_ERROR, 'message': 'Connection failed'}
-        except Exception as e:
-            self.logger.error(f"Error checking Gift API status: {e}")
-            return {'status': STATUS_ERROR, 'message': 'Check failed'}
+        wos, gift = await asyncio.gather(self._probe_wos_api(), self._probe_gift_distribution_api())
+        self._api_cache = {"wos": wos, "gift": gift}
+        self._api_cache_at = datetime.now(timezone.utc)
 
     def get_database_health(self) -> dict:
         """Get database health status"""
         if not os.path.exists(self.db_path):
-            return {'status': STATUS_ERROR, 'total_mb': 0, 'wal_mb': 0, 'message': 'DB folder missing'}
+            return {'status': STATUS_ERROR, 'total_mb': 0, 'message': 'DB folder missing'}
 
-        total_size = 0
-        wal_size = 0
+        sizes = {f.name: os.path.getsize(f) for f in os.scandir(self.db_path) if f.is_file()}
+        total_mb = sum(sizes.values()) / MB
+        wal_mb = sum(size for name, size in sizes.items() if name.endswith('-wal')) / MB
 
-        for filename in os.listdir(self.db_path):
-            filepath = os.path.join(self.db_path, filename)
-            if os.path.isfile(filepath):
-                size = os.path.getsize(filepath)
-                total_size += size
-                if filename.endswith('-wal'):
-                    wal_size += size
-
-        total_mb = total_size / (1024 * 1024)
-        wal_mb = wal_size / (1024 * 1024)
-
-        config = self.get_config()
-        last_cleanup = config.get('last_cleanup_date') or 'Never'
-
-        # Determine status
         if total_mb > DB_SIZE_ERROR_MB or wal_mb > WAL_SIZE_ERROR_MB:
             status = STATUS_ERROR
         elif total_mb > DB_SIZE_WARNING_MB or wal_mb > WAL_SIZE_WARNING_MB:
@@ -478,8 +397,6 @@ class BotHealth(commands.Cog):
         return {
             'status': status,
             'total_mb': total_mb,
-            'wal_mb': wal_mb,
-            'last_cleanup': last_cleanup,
             'message': f'{total_mb:.1f} MB' + ('' if status == STATUS_HEALTHY else '. Run Cleanup can shrink them')
         }
 
@@ -506,22 +423,19 @@ class BotHealth(commands.Cog):
         if container:
             used_mb = self._bot_footprint_mb
             if used_mb is None:
-                return {'status': STATUS_HEALTHY, 'free_mb': 0, 'total_mb': 0,
-                        'used_pct': 0, 'message': 'Calculating...'}
+                return {'status': STATUS_HEALTHY, 'message': 'Calculating...'}
             quota_mb = self._server_disk_quota_mb()
             if not quota_mb:
-                return {'status': STATUS_HEALTHY, 'free_mb': 0, 'total_mb': used_mb,
-                        'used_pct': 0, 'message': f"{self._fmt_storage(used_mb)} used"}
+                return {'status': STATUS_HEALTHY, 'message': f"{self._fmt_storage(used_mb)} used"}
             free_mb = max(0, quota_mb - used_mb)
             used_pct = (used_mb / quota_mb) * 100
         else:
             try:
                 total, used, free = shutil.disk_usage(".")
             except Exception:
-                return {'status': STATUS_WARNING, 'free_mb': 0, 'total_mb': 0,
-                        'used_pct': 0, 'message': 'Disk usage unavailable'}
-            quota_mb = total / (1024 * 1024)
-            free_mb = free / (1024 * 1024)
+                return {'status': STATUS_WARNING, 'message': 'Disk usage unavailable'}
+            quota_mb = total / MB
+            free_mb = free / MB
             used_pct = (used / total) * 100 if total else 0
 
         # Container quotas use percent thresholds; the absolute-MB floors are
@@ -535,9 +449,6 @@ class BotHealth(commands.Cog):
 
         return {
             'status': status,
-            'free_mb': free_mb,
-            'total_mb': quota_mb,
-            'used_pct': used_pct,
             'message': f"{self._fmt_storage(quota_mb - free_mb)} / {self._fmt_storage(quota_mb)} · {used_pct:.0f}% used",
         }
 
@@ -546,22 +457,10 @@ class BotHealth(commands.Cog):
         if not os.path.exists(self.log_path):
             return {'status': STATUS_HEALTHY, 'total_mb': 0, 'orphaned_count': 0, 'message': 'No logs'}
 
-        total_size = 0
-        orphaned_files = []
+        files = [f for f in os.scandir(self.log_path) if f.is_file()]
+        total_mb = sum(map(os.path.getsize, files)) / MB
+        orphaned_count = sum(self._is_orphaned_log(f.name) for f in files)
 
-        for filename in os.listdir(self.log_path):
-            filepath = os.path.join(self.log_path, filename)
-            if os.path.isfile(filepath):
-                total_size += os.path.getsize(filepath)
-
-                # Check if orphaned
-                if self._is_orphaned_log(filename):
-                    orphaned_files.append(filename)
-
-        total_mb = total_size / (1024 * 1024)
-        orphaned_count = len(orphaned_files)
-
-        # Determine status
         if total_mb > LOG_SIZE_ERROR_MB or orphaned_count > ORPHANED_LOGS_ERROR:
             status = STATUS_ERROR
         elif total_mb > LOG_SIZE_WARNING_MB or orphaned_count >= ORPHANED_LOGS_WARNING:
@@ -573,44 +472,26 @@ class BotHealth(commands.Cog):
             'status': status,
             'total_mb': total_mb,
             'orphaned_count': orphaned_count,
-            'orphaned_files': orphaned_files,
             'message': f'{total_mb:.1f} MB' + (f' ({orphaned_count} old files)' if orphaned_count else '')
         }
 
     def _is_orphaned_log(self, filename: str) -> bool:
-        """Check if a log file is orphaned (rotated or old)"""
-        # Skip archive folder
-        if filename == 'archive':
-            return False
-
-        # Check for rotation patterns: .1, .2, -HOSTNAME.1, etc.
-        if any(filename.endswith(f'.{i}') for i in range(1, 10)):
+        """Check if a file in the log folder is orphaned (rotated or old)"""
+        # Rotation patterns: .1, .2, -HOSTNAME.1, etc.
+        if re.search(r'\.[1-9]$', filename) or ('-' in filename and re.search(r'\.[1-9]', filename)):
             return True
-        if '-' in filename and any(f'.{i}' in filename for i in range(1, 10)):
-            return True
-
-        # Check if it's an active log name
         if filename in ACTIVE_LOG_NAMES:
             return False
-
-        # Check file age (older than 7 days and not active)
         try:
-            filepath = os.path.join(self.log_path, filename)
-            mtime = datetime.fromtimestamp(os.path.getmtime(filepath), timezone.utc)
-            if datetime.now(timezone.utc) - mtime > timedelta(days=7):
-                if filename not in ACTIVE_LOG_NAMES:
-                    return True
-        except Exception:
-            pass
-
-        return False
+            modified = datetime.fromtimestamp(os.path.getmtime(os.path.join(self.log_path, filename)), timezone.utc)
+        except OSError:
+            return False
+        return datetime.now(timezone.utc) - modified > timedelta(days=7)
 
     def _scan_imported_module_names(self) -> set:
         """Scan main.py and every cog file for sibling imports, return the set
         of cogs/ module names referenced anywhere in the project. Catches
         helpers that aren't registered as extensions but are still in use."""
-        import re
-
         single_patterns = (
             re.compile(r'^\s*from\s+\.(\w+)\s+import', re.MULTILINE),
             re.compile(r'^\s*from\s+cogs\.(\w+)\s+import', re.MULTILINE),
@@ -621,15 +502,7 @@ class BotHealth(commands.Cog):
             re.compile(r'^\s*from\s+\.\s+import\s+(.+)$', re.MULTILINE),
         )
 
-        files_to_scan = []
-        if os.path.isfile('main.py'):
-            files_to_scan.append('main.py')
-        cogs_path = 'cogs'
-        if os.path.isdir(cogs_path):
-            for fn in os.listdir(cogs_path):
-                if fn.endswith('.py'):
-                    files_to_scan.append(os.path.join(cogs_path, fn))
-
+        files_to_scan = ['main.py', *(os.path.join('cogs', fn) for fn in os.listdir('cogs') if fn.endswith('.py'))]
         imported = set()
         for filepath in files_to_scan:
             try:
@@ -638,13 +511,11 @@ class BotHealth(commands.Cog):
             except Exception:
                 continue
             for pat in single_patterns:
-                for m in pat.finditer(content):
-                    imported.add(m.group(1))
+                imported.update(pat.findall(content))
             for pat in list_patterns:
-                for m in pat.finditer(content):
-                    payload = m.group(1).split('#', 1)[0]
-                    for piece in payload.split(','):
-                        tokens = piece.strip().split()
+                for payload in pat.findall(content):
+                    for piece in payload.split('#', 1)[0].split(','):
+                        tokens = piece.split()
                         if tokens and tokens[0].replace('_', '').isalnum():
                             imported.add(tokens[0])
         return imported
@@ -653,82 +524,49 @@ class BotHealth(commands.Cog):
         """Detect cog files that are neither loaded as extensions nor imported
         by any other module in the project. Custom-helper exceptions still
         apply on top of the import scan."""
-        cogs_path = "cogs"
-        if not os.path.exists(cogs_path):
+        if not os.path.isdir("cogs"):  # not started from the bot's folder
             return []
-
-        loaded_module_names = {
-            ext[5:] for ext in self.bot.extensions.keys()
-            if ext.startswith("cogs.")
-        }
-        all_helper_files = set(HELPER_FILES) | set(self.get_custom_helper_files())
-        imported_names = self._scan_imported_module_names()
-
-        unused_files = []
-        for filename in os.listdir(cogs_path):
-            if not filename.endswith('.py'):
-                continue
-            if filename.startswith('__') and filename != '__init__.py':
-                continue
-
-            module_name = filename[:-3]
-            if module_name in all_helper_files:
-                continue
-            if module_name in loaded_module_names:
-                continue
-            if module_name in imported_names:
-                continue
-
-            unused_files.append(filename)
-
-        return sorted(unused_files)
+        in_use = {*HELPER_FILES, *self.get_custom_helper_files(), *self.get_loaded_cogs(),
+                  *self._scan_imported_module_names()}
+        return sorted(filename for filename in os.listdir("cogs")
+                      if filename.endswith('.py') and not filename.startswith('__') and filename[:-3] not in in_use)
 
     async def archive_unused_cogs(self, files_to_archive: list) -> dict:
         """
-        Archive unused cog files to cogs/archive folder.
-        Returns dict with results.
+        Archive unused cog files to cogs/old_cogs_archive.
+        Returns how many were archived, and the errors.
         """
-        results = {
-            'archived': 0,
-            'errors': [],
-            'archived_files': []
-        }
-
-        if not files_to_archive:
-            return results
-
-        cogs_path = "cogs"
-        archive_path = os.path.join(cogs_path, "old_cogs_archive")
+        archived, errors = 0, []
+        archive_path = os.path.join("cogs", "old_cogs_archive")
         os.makedirs(archive_path, exist_ok=True)
 
         for filename in files_to_archive:
-            src_path = os.path.join(cogs_path, filename)
+            src_path = os.path.join("cogs", filename)
             if not os.path.exists(src_path):
                 continue
 
             try:
-                # Add timestamp to avoid overwriting
-                timestamp = datetime.now().strftime('%Y%m%d')
-                archive_name = f"{filename[:-3]}_{timestamp}.py"
-                dst_path = os.path.join(archive_path, archive_name)
-
-                # If file already exists in archive, add counter
-                counter = 1
-                while os.path.exists(dst_path):
-                    archive_name = f"{filename[:-3]}_{timestamp}_{counter}.py"
-                    dst_path = os.path.join(archive_path, archive_name)
-                    counter += 1
-
+                dated_name = os.path.join(archive_path, f"{filename[:-3]}_{datetime.now().strftime('%Y%m%d')}")
+                dst_path = self._free_path(dated_name, ".py", "_")
                 shutil.move(src_path, dst_path)
-                results['archived'] += 1
-                results['archived_files'].append(filename)
-                self.logger.info(f"Archived unused cog: {filename} -> {archive_name}")
+                archived += 1
+                self.logger.info(f"Archived unused cog: {filename} -> {os.path.basename(dst_path)}")
 
             except Exception as e:
-                results['errors'].append(f"{filename}: {e}")
+                errors.append(f"{filename}: {e}")
                 self.logger.error(f"Failed to archive cog {filename}: {e}")
 
-        return results
+        return {'archived': archived, 'errors': errors}
+
+    @staticmethod
+    def _free_path(base: str, extension: str, counter_mark: str) -> str:
+        """base + extension, with a counter in between when that file already exists."""
+        path = base + extension
+        counter = 1
+        while os.path.exists(path):
+            path = f"{base}{counter_mark}{counter}{extension}"
+            counter += 1
+        return path
 
     @staticmethod
     def _read_container_memory() -> tuple | None:
@@ -736,8 +574,10 @@ class BotHealth(commands.Cog):
         'Used' is the working set (usage minus inactive file cache) to match what
         Docker/pterodactyl report; limit_mb is None when the cgroup is unlimited."""
         def _read_int(path):
+            """None for the cgroup v2 word for unlimited."""
             with open(path) as f:
-                return int(f.read().strip())
+                raw = f.read().strip()
+            return None if raw == 'max' else int(raw)
 
         def _stat_value(path, key):
             with open(path) as f:
@@ -750,8 +590,7 @@ class BotHealth(commands.Cog):
             if os.path.exists('/sys/fs/cgroup/memory.current'):  # cgroup v2
                 usage = _read_int('/sys/fs/cgroup/memory.current')
                 inactive = _stat_value('/sys/fs/cgroup/memory.stat', 'inactive_file')
-                raw = open('/sys/fs/cgroup/memory.max').read().strip()
-                limit = None if raw == 'max' else int(raw)
+                limit = _read_int('/sys/fs/cgroup/memory.max')
             elif os.path.exists('/sys/fs/cgroup/memory/memory.usage_in_bytes'):  # cgroup v1
                 usage = _read_int('/sys/fs/cgroup/memory/memory.usage_in_bytes')
                 inactive = _stat_value('/sys/fs/cgroup/memory/memory.stat', 'total_inactive_file')
@@ -763,20 +602,16 @@ class BotHealth(commands.Cog):
         except (OSError, ValueError):
             return None
 
-        used_mb = max(0, usage - inactive) / (1024 * 1024)
-        limit_mb = (limit / (1024 * 1024)) if limit else None
-        return used_mb, limit_mb
+        return max(0, usage - inactive) / MB, limit / MB if limit else None
 
     def get_system_health(self) -> dict:
         """Get system health info"""
-        # Uptime
         uptime = datetime.now(timezone.utc) - self.start_time
         days = uptime.days
         hours, remainder = divmod(uptime.seconds, 3600)
         minutes = remainder // 60
         uptime_str = f"{days}d {hours}h {minutes}m" if days else f"{hours}h {minutes}m"
 
-        # Latency
         latency_ms = round(self.bot.latency * 1000)
         if latency_ms > LATENCY_ERROR_MS:
             latency_status = STATUS_ERROR
@@ -784,17 +619,6 @@ class BotHealth(commands.Cog):
             latency_status = STATUS_WARNING
         else:
             latency_status = STATUS_HEALTHY
-
-        # Cogs
-        loaded_cogs = len(self.bot.cogs)
-
-        # Python/Platform info
-        python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-        platform_name = platform.system()
-
-        # Container detection (Docker, Kubernetes, Podman, LXC, etc.)
-        if is_container():
-            platform_name = "Container"
 
         # Memory (containers only — cgroup gives both usage and the limit)
         mem = self._read_container_memory()
@@ -816,138 +640,74 @@ class BotHealth(commands.Cog):
             'uptime': uptime_str,
             'latency_ms': latency_ms,
             'latency_status': latency_status,
-            'loaded_cogs': loaded_cogs,
-            'python_version': python_version,
-            'platform': platform_name,
+            'loaded_cogs': len(self.bot.cogs),
+            'python_version': f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            'platform': "Container" if is_container() else platform.system(),
             'memory_msg': memory_msg,
             'memory_status': memory_status,
         }
 
     def get_requirements_health(self) -> dict:
         """Check installed packages against requirements.txt"""
-        requirements_file = "requirements.txt"
         missing = []
         outdated = []
         ok_count = 0
+        status, error = STATUS_HEALTHY, None
 
         try:
-            if not os.path.isfile(requirements_file):
-                return {
-                    'status': STATUS_WARNING,
-                    'missing': [],
-                    'outdated': [],
-                    'ok_count': 0,
-                    'total': 0,
-                    'error': 'requirements.txt not found'
-                }
-
-            with open(requirements_file, 'r') as f:
-                lines = f.readlines()
+            with open("requirements.txt", 'r') as f:
+                lines = [line.strip() for line in f]
 
             for line in lines:
-                line = line.strip()
-                if not line or line.startswith('#'):
-                    continue
-
-                # Parse requirement (e.g., "discord.py>=2.5.2" or "aiohttp>=3.11.18")
+                # Parse requirement (e.g., "discord.py>=2.5.2" or "aiohttp>=3.11.18"); comments don't match
                 match = re.match(r'^([a-zA-Z0-9_.-]+)\s*([<>=!]+)?\s*([0-9a-zA-Z.*]+)?', line)
                 if not match:
                     continue
 
-                package_name = match.group(1)
-                operator = match.group(2)
-                required_version = match.group(3)
-
-                # Normalize package name for lookup (e.g., discord.py -> discord-py)
-                lookup_name = package_name.replace('_', '-').lower()
-
+                package_name, sign, required_version = match.groups()
                 try:
-                    installed_version = get_package_version(lookup_name)
-
-                    # Check version if specified
-                    if operator and required_version:
-                        installed_v = parse_version(installed_version)
-                        required_v = parse_version(required_version)
-
-                        version_ok = True
-                        if '>=' in operator:
-                            version_ok = installed_v >= required_v
-                        elif '==' in operator:
-                            version_ok = installed_v == required_v
-                        elif '>' in operator:
-                            version_ok = installed_v > required_v
-
-                        if not version_ok:
-                            outdated.append({
-                                'package': package_name,
-                                'required': f"{operator}{required_version}",
-                                'installed': installed_version
-                            })
-                        else:
-                            ok_count += 1
-                    else:
-                        ok_count += 1
-
+                    installed_version = get_package_version(package_name.replace('_', '-').lower())
                 except PackageNotFoundError:
                     missing.append(package_name)
+                    continue
 
-            total = ok_count + len(missing) + len(outdated)
+                compare = next((check for symbol, check in ((">=", operator.ge), ("==", operator.eq), (">", operator.gt))
+                                if symbol in (sign or "")), None)
+                if (compare and required_version
+                        and not compare(parse_version(installed_version), parse_version(required_version))):
+                    outdated.append({
+                        'package': package_name,
+                        'required': f"{sign}{required_version}",
+                        'installed': installed_version
+                    })
+                else:
+                    ok_count += 1
 
-            # Determine status
             if missing:
                 status = STATUS_ERROR
             elif outdated:
                 status = STATUS_WARNING
-            else:
-                status = STATUS_HEALTHY
 
-            return {
-                'status': status,
-                'missing': missing,
-                'outdated': outdated,
-                'ok_count': ok_count,
-                'total': total,
-                'error': None
-            }
-
+        except FileNotFoundError:
+            status, error = STATUS_WARNING, 'requirements.txt not found'
         except Exception as e:
-            return {
-                'status': STATUS_ERROR,
-                'missing': [],
-                'outdated': [],
-                'ok_count': 0,
-                'total': 0,
-                'error': str(e)
-            }
+            missing, outdated, ok_count = [], [], 0
+            status, error = STATUS_ERROR, str(e)
 
-    def get_overall_status(self, db_health: dict, log_health: dict, system_health: dict,
-                           wos_api: dict | None = None, gift_api: dict | None = None,
-                           requirements: dict | None = None) -> str:
-        """Determine overall health status"""
-        statuses = [
-            db_health['status'], log_health['status'], system_health['latency_status'],
-            system_health.get('memory_status', STATUS_HEALTHY),
-            self.get_disk_health()['status'],
-        ]
-
-        if wos_api:
-            statuses.append(wos_api['status'])
-        if gift_api:
-            statuses.append(gift_api['status'])
-        if requirements:
-            statuses.append(requirements['status'])
-
-        if STATUS_ERROR in statuses:
-            return STATUS_ERROR
-        elif STATUS_WARNING in statuses:
-            return STATUS_WARNING
-        return STATUS_HEALTHY
+        return {
+            'status': status,
+            'missing': missing,
+            'outdated': outdated,
+            'ok_count': ok_count,
+            'total': ok_count + len(missing) + len(outdated),
+            'error': error
+        }
 
     def _status_icon(self, status: str) -> str:
         """Get status icon"""
         if status == STATUS_HEALTHY:
             return theme.verifiedIcon
-        elif status == STATUS_WARNING:
+        if status == STATUS_WARNING:
             return theme.warnIcon
         return theme.deniedIcon
 
@@ -955,7 +715,7 @@ class BotHealth(commands.Cog):
         """Get embed color for status"""
         if status == STATUS_HEALTHY:
             return theme.emColor3  # Green
-        elif status == STATUS_WARNING:
+        if status == STATUS_WARNING:
             return theme.emColor2  # Yellow/Orange
         return 0xFF0000  # Red
 
@@ -973,98 +733,57 @@ class BotHealth(commands.Cog):
             'errors': []
         }
 
-        try:
-            checkpoint_results = await self._checkpoint_all_databases()
-            for r in checkpoint_results:
-                if r.get('success') and not r.get('skipped'):
-                    results['db_cleaned_mb'] += (r['wal_size_before'] - r['wal_size_after']) / (1024 * 1024)
-        except Exception as e:
-            results['errors'].append(f"DB cleanup: {e}")
-            self.logger.error(f"Cleanup DB error: {e}")
-
-        try:
-            archived = await self._archive_orphaned_logs()
-            results['logs_archived'] = archived
-        except Exception as e:
-            results['errors'].append(f"Log archival: {e}")
-            self.logger.error(f"Cleanup log error: {e}")
-
-        try:
-            results['legacy_artifacts_removed'] = self._remove_legacy_artifacts()
-        except Exception as e:
-            results['errors'].append(f"Legacy artifacts: {e}")
-            self.logger.error(f"Cleanup legacy artifacts error: {e}")
-
-        try:
-            results['legacy_packages_removed'] = await self._remove_legacy_packages()
-        except Exception as e:
-            results['errors'].append(f"Legacy packages: {e}")
-            self.logger.error(f"Cleanup legacy packages error: {e}")
-
-        try:
-            results['requirements_cleaned'] = self._strip_obsolete_requirements()
-        except Exception as e:
-            results['errors'].append(f"Requirements cleanup: {e}")
-            self.logger.error(f"Cleanup requirements error: {e}")
+        for key, label, step in (
+                ('db_cleaned_mb', "DB cleanup", self._checkpoint_all_databases),
+                ('logs_archived', "Log archival", self._archive_orphaned_logs),
+                ('legacy_artifacts_removed', "Legacy artifacts", self._remove_legacy_artifacts),
+                ('legacy_packages_removed', "Legacy packages", self._remove_legacy_packages),
+                ('requirements_cleaned', "Requirements cleanup", self._strip_obsolete_requirements)):
+            try:
+                results[key] = await step()
+            except Exception as e:
+                results['errors'].append(f"{label}: {e}")
+                self.logger.error(f"Cleanup error, {label}: {e}")
 
         self.update_config(last_cleanup_date=datetime.now(timezone.utc).date().isoformat())
-
         return results
 
-    def _remove_legacy_artifacts(self) -> list:
+    async def _remove_legacy_artifacts(self) -> list:
         """Remove leftover directories and files from older bot versions and
         aborted updates. Returns the list of paths that were removed."""
-        removed = []
-
-        for dirname in LEGACY_DIRS + UPDATE_ARTIFACTS_DIRS:
-            if os.path.isdir(dirname) and not os.path.islink(dirname):
-                try:
-                    shutil.rmtree(dirname, onerror=self._on_rmtree_error)
-                    removed.append(dirname)
-                except Exception as e:
-                    self.logger.warning(f"Could not remove dir {dirname}: {e}")
-
-        for filename in LEGACY_FILES + UPDATE_ARTIFACTS_FILES:
-            if os.path.isfile(filename):
-                try:
-                    os.remove(filename)
-                    removed.append(filename)
-                except Exception as e:
-                    self.logger.warning(f"Could not remove file {filename}: {e}")
+        leftovers = [d for d in LEGACY_DIRS + UPDATE_ARTIFACTS_DIRS if os.path.isdir(d) and not os.path.islink(d)]
+        leftovers += [f for f in LEGACY_FILES + UPDATE_ARTIFACTS_FILES if os.path.isfile(f)]
 
         # Stale db.bak / db.bak_<timestamp> created by the update flow.
         # Only remove if older than 7 days so a recent backup is still recoverable.
         # Skip symlinks — `db.bak → ../something_important` would otherwise be followed.
         cutoff = datetime.now(timezone.utc).timestamp() - 7 * 86400
-        for entry in os.listdir('.'):
-            if entry == 'db.bak' or entry.startswith('db.bak_'):
-                full = os.path.abspath(entry)
-                try:
-                    if os.path.islink(full):
-                        continue
-                    if os.path.getmtime(full) < cutoff and os.path.isdir(full):
-                        shutil.rmtree(full, onerror=self._on_rmtree_error)
-                        removed.append(entry)
-                except Exception as e:
-                    self.logger.warning(f"Could not remove {entry}: {e}")
+        leftovers += [entry for entry in os.listdir('.')
+                      if (entry == 'db.bak' or entry.startswith('db.bak_'))
+                      and os.path.isdir(entry) and not os.path.islink(entry) and os.path.getmtime(entry) < cutoff]
 
         # Developer-only `tests/` dir: export-ignored from releases, so it should
         # never be in a production install. Remove it there, but leave it alone
         # in a git checkout (presence of `.git`) so developers keep their tests.
         if os.path.isdir("tests") and not os.path.exists(".git"):  # a file in a git worktree
-            try:
-                shutil.rmtree("tests", onerror=self._on_rmtree_error)
-                removed.append("tests")
-            except Exception as e:
-                self.logger.warning(f"Could not remove tests dir: {e}")
+            leftovers.append("tests")
 
+        removed = []
+        for path in leftovers:
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, onerror=self._on_rmtree_error)
+                else:
+                    os.remove(path)
+                removed.append(path)
+            except Exception as e:
+                self.logger.warning(f"Could not remove {path}: {e}")
         return removed
 
     @staticmethod
     def _on_rmtree_error(func, path, _):
         """rmtree onerror hook: clear read-only bit (Windows) and retry."""
         try:
-            import stat
             os.chmod(path, stat.S_IWRITE)
             func(path)
         except Exception:
@@ -1073,18 +792,12 @@ class BotHealth(commands.Cog):
     async def _remove_legacy_packages(self) -> list:
         """Pip-uninstall legacy packages from old bot versions if installed.
         Runs pip in a thread so the event loop isn't blocked."""
-        installed_legacy = []
+        removed = []
         for pkg in LEGACY_PACKAGES_TO_REMOVE:
             try:
                 get_package_version(pkg)
-                installed_legacy.append(pkg)
-            except PackageNotFoundError:
-                continue
             except Exception:
-                continue
-
-        removed = []
-        for pkg in installed_legacy:
+                continue  # not installed
             try:
                 proc = await asyncio.to_thread(
                     subprocess.run,
@@ -1100,7 +813,7 @@ class BotHealth(commands.Cog):
 
         return removed
 
-    def _strip_obsolete_requirements(self) -> list:
+    async def _strip_obsolete_requirements(self) -> list:
         """Remove any LEGACY_PACKAGES_TO_REMOVE entries from requirements.txt so
         a later reinstall won't pull them back. Rewrites the file only when it
         actually changes. Returns the package names that were stripped."""
@@ -1111,18 +824,13 @@ class BotHealth(commands.Cog):
         with open(path, "r", encoding="utf-8") as f:
             lines = f.readlines()
 
-        legacy = {p.lower() for p in LEGACY_PACKAGES_TO_REMOVE}
         kept, stripped = [], []
         for line in lines:
-            bare = line.strip()
-            if bare and not bare.startswith("#"):
-                name = bare
-                for sep in ("==", ">=", "<=", "~=", "!="):
-                    name = name.split(sep)[0]
-                if name.strip().lower() in legacy:
-                    stripped.append(name.strip().lower())
-                    continue
-            kept.append(line)
+            name = re.split("==|>=|<=|~=|!=", line)[0].strip().lower()
+            if name in LEGACY_PACKAGES_TO_REMOVE:
+                stripped.append(name)
+            else:
+                kept.append(line)
 
         if stripped:
             with open(path, "w", encoding="utf-8") as f:
@@ -1130,141 +838,70 @@ class BotHealth(commands.Cog):
 
         return stripped
 
-    async def _checkpoint_all_databases(self) -> list:
-        """Checkpoint all databases"""
-        results = []
-        if not os.path.exists(self.db_path):
-            return results
+    def _database_files(self) -> list[str]:
+        return [os.path.join(self.db_path, f) for f in os.listdir(self.db_path) if f.endswith('.sqlite')]
 
-        db_files = [f for f in os.listdir(self.db_path) if f.endswith('.sqlite')]
+    @staticmethod
+    def _execute(db_path: str, sql: str, timeout: float):
+        with closing(sqlite3.connect(db_path, timeout=timeout)) as conn:
+            conn.execute(sql)
 
-        for db_file in db_files:
-            db_path = os.path.join(self.db_path, db_file)
-            result = await self._checkpoint_database(db_path)
-            results.append(result)
-
-        return results
-
-    async def _checkpoint_database(self, db_path: str) -> dict:
-        """Run WAL checkpoint on a single database"""
-        result = {
-            'database': os.path.basename(db_path),
-            'success': False,
-            'wal_size_before': 0,
-            'wal_size_after': 0,
-            'skipped': False,
-            'error': None
-        }
-
-        wal_path = f"{db_path}-wal"
-
-        try:
-            if os.path.exists(wal_path):
-                result['wal_size_before'] = os.path.getsize(wal_path)
-
-            # Skip if WAL < 1KB
-            if result['wal_size_before'] < 1024:
-                result['success'] = True
-                result['skipped'] = True
-                return result
-
-            def do_checkpoint():
-                with closing(sqlite3.connect(db_path, timeout=30.0)) as conn:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, do_checkpoint)
-
-            if os.path.exists(wal_path):
-                result['wal_size_after'] = os.path.getsize(wal_path)
-
-            result['success'] = True
-
-        except Exception as e:
-            result['error'] = str(e)
-            self.logger.error(f"Checkpoint failed for {db_path}: {e}")
-
-        return result
+    async def _checkpoint_all_databases(self) -> float:
+        """Write the WAL file of every database back into it. Returns the MB that freed."""
+        freed = 0
+        for db_path in self._database_files():
+            wal_path = f"{db_path}-wal"
+            try:
+                size_before = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+                if size_before < 1024:
+                    continue
+                await asyncio.to_thread(self._execute, db_path, "PRAGMA wal_checkpoint(TRUNCATE)", 30.0)
+                size_after = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+                freed += (size_before - size_after) / MB
+            except Exception as e:
+                self.logger.error(f"Checkpoint failed for {db_path}: {e}")
+        return freed
 
     async def _archive_orphaned_logs(self) -> int:
         """Archive orphaned log files and return count"""
-        if not os.path.exists(self.log_path):
-            return 0
-
-        orphaned = []
-        for filename in os.listdir(self.log_path):
-            filepath = os.path.join(self.log_path, filename)
-            if os.path.isfile(filepath) and self._is_orphaned_log(filename):
-                orphaned.append(filepath)
-
+        orphaned = [f.path for f in os.scandir(self.log_path) if f.is_file() and self._is_orphaned_log(f.name)]
         if not orphaned:
             return 0
 
-        # Create archive
         os.makedirs(self.archive_path, exist_ok=True)
-        archive_name = f"{datetime.now().strftime('%Y-%m-%d')}-cleanup.zip"
-        archive_path = os.path.join(self.archive_path, archive_name)
-
-        # If archive already exists today, append number
-        counter = 1
-        while os.path.exists(archive_path):
-            archive_name = f"{datetime.now().strftime('%Y-%m-%d')}-cleanup-{counter}.zip"
-            archive_path = os.path.join(self.archive_path, archive_name)
-            counter += 1
-
-        try:
-            with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                for filepath in orphaned:
-                    zf.write(filepath, os.path.basename(filepath))
-
-            # Delete originals after successful archive
+        archive_path = self._free_path(
+            os.path.join(self.archive_path, f"{datetime.now().strftime('%Y-%m-%d')}-cleanup"), ".zip", "-")
+        with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as zf:
             for filepath in orphaned:
-                os.remove(filepath)
+                zf.write(filepath, os.path.basename(filepath))
 
-            self.logger.info(f"Archived {len(orphaned)} log files to {archive_name}")
-            return len(orphaned)
+        # Delete originals after successful archive
+        for filepath in orphaned:
+            os.remove(filepath)
 
-        except Exception as e:
-            self.logger.error(f"Failed to archive logs: {e}")
-            raise
+        self.logger.info(f"Archived {len(orphaned)} log files to {os.path.basename(archive_path)}")
+        return len(orphaned)
 
     async def run_optimization(self) -> dict:
         """Run deep optimization (VACUUM) on all databases"""
         results = {
             'space_recovered_mb': 0,
             'databases_optimized': 0,
-            'errors': []
         }
 
-        if not os.path.exists(self.db_path):
-            return results
-
-        db_files = [f for f in os.listdir(self.db_path) if f.endswith('.sqlite')]
-
-        for db_file in db_files:
-            db_path = os.path.join(self.db_path, db_file)
+        for db_path in self._database_files():
             try:
                 size_before = os.path.getsize(db_path)
-
-                def do_vacuum():
-                    with closing(sqlite3.connect(db_path, timeout=60.0)) as conn:
-                        conn.execute("VACUUM")
-
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, do_vacuum)
-
-                size_after = os.path.getsize(db_path)
-                results['space_recovered_mb'] += (size_before - size_after) / (1024 * 1024)
+                await asyncio.to_thread(self._execute, db_path, "VACUUM", 60.0)
+                results['space_recovered_mb'] += (size_before - os.path.getsize(db_path)) / MB
                 results['databases_optimized'] += 1
-
             except Exception as e:
-                results['errors'].append(f"{db_file}: {e}")
                 self.logger.error(f"VACUUM failed for {db_path}: {e}")
 
         self.update_config(last_optimization_date=datetime.now(timezone.utc).date().isoformat())
         return results
 
-    async def cleanup_old_archives(self, days: int = 30):
+    async def cleanup_old_archives(self, days: int):
         """Delete archives older than specified days"""
         if not os.path.exists(self.archive_path):
             return
@@ -1288,35 +925,28 @@ class BotHealth(commands.Cog):
         try:
             config = self.get_config()
             now = datetime.now(timezone.utc)
+            today = now.date().isoformat()
 
             # Fire at/after the scheduled time (not an exact-minute match) so a
             # missed tick still runs later the same day.
-            last_cleanup = config.get('last_cleanup_date')
-            scheduled_passed = (now.hour, now.minute) >= (config['cleanup_hour'], config['cleanup_minute'])
-            if scheduled_passed and last_cleanup != now.date().isoformat():
+            if (now.hour, now.minute) < (config['cleanup_hour'], config['cleanup_minute']):
+                return
+            if config['last_cleanup_date'] != today:
                 self.logger.info("Starting scheduled cleanup")
-                results = await self.run_cleanup()
-
-                # Cleanup old archives
+                await self.run_cleanup()
                 await self.cleanup_old_archives(30)
 
-            # Check if monthly optimization is due
-            opt_day = config.get('monthly_optimization_day', 0)
-            if scheduled_passed and opt_day > 0 and now.day == opt_day:
-                last_opt = config.get('last_optimization_date')
-                if last_opt != now.date().isoformat():
-                    self.logger.info("Starting monthly optimization")
-                    opt_results = await self.run_optimization()
+            if now.day == config['monthly_optimization_day'] and config['last_optimization_date'] != today:
+                self.logger.info("Starting monthly optimization")
+                opt_results = await self.run_optimization()
 
-                    # Notify admin
-                    notify_id = config.get('notify_user_id')
-                    if notify_id:
-                        await self._notify_user(
-                            notify_id,
-                            f"{theme.verifiedIcon} **Monthly Optimization Complete**\n\n"
-                            f"Recovered {opt_results['space_recovered_mb']:.1f} MB from "
-                            f"{opt_results['databases_optimized']} databases."
-                        )
+                if config['notify_user_id']:
+                    await self._notify_user(
+                        config['notify_user_id'],
+                        f"{theme.verifiedIcon} **Monthly Optimization Complete**\n\n"
+                        f"Recovered {opt_results['space_recovered_mb']:.1f} MB from "
+                        f"{opt_results['databases_optimized']} databases."
+                    )
 
         except Exception as e:
             self.logger.error(f"Error in maintenance loop: {e}")
@@ -1345,8 +975,7 @@ class BotHealth(commands.Cog):
         if not is_container():
             return
         try:
-            mb = await asyncio.to_thread(self._compute_bot_footprint_mb)
-            self._bot_footprint_mb = mb
+            self._bot_footprint_mb = await asyncio.to_thread(self._compute_bot_footprint_mb)
         except Exception as e:
             self.logger.warning(f"Bot footprint walk failed: {e}")
 
@@ -1360,13 +989,11 @@ class BotHealth(commands.Cog):
         caches so it matches the container's real disk usage / quota."""
         bot_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         total = 0
-        for root, dirs, files in os.walk(bot_dir):
+        for root, _, files in os.walk(bot_dir):
             for f in files:
-                try:
+                with contextlib.suppress(OSError):
                     total += os.path.getsize(os.path.join(root, f))
-                except (OSError, FileNotFoundError):
-                    pass
-        return total / (1024 * 1024)
+        return total / MB
 
     async def _notify_user(self, user_id: int, message: str):
         """Send DM to user"""
@@ -1379,22 +1006,15 @@ class BotHealth(commands.Cog):
 
     async def cog_unload(self):
         """Cleanup when cog is unloaded"""
-        self.maintenance_loop.cancel()
-        if self.update_bot_footprint_loop.is_running():
-            self.update_bot_footprint_loop.cancel()
-        if self.api_status_loop.is_running():
-            self.api_status_loop.cancel()
+        for loop in (self.maintenance_loop, self.update_bot_footprint_loop, self.api_status_loop):
+            loop.cancel()
         if self._api_refresh_task and not self._api_refresh_task.done():
             self._api_refresh_task.cancel()
         self.logger.info("[HEALTH] Bot Health cog unloaded")
 
     def get_loaded_cogs(self) -> list:
         """Get list of loaded cog module names (without 'cogs.' prefix)"""
-        cogs = []
-        for ext in self.bot.extensions.keys():
-            if ext.startswith("cogs."):
-                cogs.append(ext[5:])  # Remove "cogs." prefix
-        return sorted(cogs)
+        return sorted(ext.removeprefix("cogs.") for ext in self.bot.extensions if ext.startswith("cogs."))
 
     async def reload_cogs(self, cog_names: list) -> dict:
         """
@@ -1410,28 +1030,19 @@ class BotHealth(commands.Cog):
         for cog_name in cog_names:
             ext_name = f"cogs.{cog_name}"
 
-            # Skip bot_health - can't reload ourselves mid-operation
-            if cog_name == "bot_health":
+            if cog_name in CANT_RELOAD:
                 results['failed'].append(cog_name)
-                results['errors'][cog_name] = "Cannot reload bot_health while in use"
-                continue
-            # Importers keep the old module, so a reload would split the OCR model registry in two.
-            if cog_name == "onnx_lifecycle":
-                results['failed'].append(cog_name)
-                results['errors'][cog_name] = "Restart the bot to apply onnx_lifecycle changes"
+                results['errors'][cog_name] = CANT_RELOAD[cog_name]
                 continue
 
             try:
-                # Check if extension is loaded
                 if ext_name in self.bot.extensions:
                     await self.bot.reload_extension(ext_name)
-                    results['success'].append(cog_name)
                     self.logger.info(f"Reloaded cog: {cog_name}")
                 else:
-                    # Try to load if not loaded
                     await self.bot.load_extension(ext_name)
-                    results['success'].append(cog_name)
                     self.logger.info(f"Loaded cog: {cog_name}")
+                results['success'].append(cog_name)
 
             except Exception as e:
                 results['failed'].append(cog_name)
@@ -1461,8 +1072,7 @@ class BotHealth(commands.Cog):
         self.logger.info(
             f"Bot restart initiated by user (allow_update={allow_update})"
         )
-        is_windows_host = sys.platform == 'win32' and not is_container()
-        if is_windows_host:
+        if sys.platform == 'win32' and not is_container():
             title = f"{theme.refreshIcon} Stopping the bot..."
             description = (
                 "The bot is stopping. On Windows the bot does not auto-restart. "
@@ -1479,22 +1089,18 @@ class BotHealth(commands.Cog):
             title = f"{theme.refreshIcon} Restarting..."
             description = "The bot is restarting. Please wait a moment."
         self.logger.info(title)
-        try:
+        with contextlib.suppress(discord.HTTPException):
             await ui_v2.notice(description, title=title, color=theme.emColor1).display(interaction)
-        except discord.HTTPException:
-            pass
 
         # Persist where to update the message once the new bot is ready
         try:
-            with self._db(self.settings_db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
+            with closing(self._db(self.settings_db_path)) as conn, conn:
+                conn.execute(
                     "REPLACE INTO restart_marker (id, channel_id, message_id, initiated_at) "
                     "VALUES (1, ?, ?, ?)",
                     (interaction.channel_id, interaction.message.id,
                      datetime.now(timezone.utc).timestamp()),
                 )
-                conn.commit()
         except Exception as e:
             self.logger.warning(f"Could not persist restart marker: {e}")
 
@@ -1515,16 +1121,13 @@ class BotHealth(commands.Cog):
     async def _consume_restart_marker(self):
         """Read and clear the restart marker, then update the original embed."""
         try:
-            with self._db(self.settings_db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
+            with closing(self._db(self.settings_db_path)) as conn, conn:
+                row = conn.execute(
                     "SELECT channel_id, message_id, initiated_at FROM restart_marker WHERE id = 1"
-                )
-                row = cursor.fetchone()
+                ).fetchone()
                 if not row:
                     return
-                cursor.execute("DELETE FROM restart_marker WHERE id = 1")
-                conn.commit()
+                conn.execute("DELETE FROM restart_marker WHERE id = 1")
         except Exception as e:
             self.logger.error(f"Error reading restart marker: {e}")
             return
@@ -1588,7 +1191,9 @@ class BotHealth(commands.Cog):
         requirements = self.get_requirements_health()
         disk = self.get_disk_health()
         errors, errors_by_file = await asyncio.to_thread(count_recent_errors, self.log_path)
-        ocr_status, ocr_summary = self._build_ocr_summary(onnx_lifecycle.get_status_lines())
+        engines = onnx_lifecycle.get_status_lines()
+        in_use = sum(engine['refcount'] > 0 for engine in engines)
+        ocr_summary = (f"{len(engines)} configured" if engines else "Not configured") + (f" · {in_use} in use" if in_use else "")
 
         def fact(icon: str, name: str, value, status: str = STATUS_HEALTHY) -> str:
             alarm = "" if status == STATUS_HEALTHY else f"{self._status_icon(status)} "
@@ -1597,7 +1202,7 @@ class BotHealth(commands.Cog):
         services = [
             fact(theme.ticketIcon, "Redemption API", wos_api['message'], wos_api['status']),
             fact(theme.giftIcon, "Distribution API", gift_api['message'], gift_api['status']),
-            fact(theme.globeIcon, "OCR Engines", ocr_summary, ocr_status),
+            fact(theme.globeIcon, "OCR Engines", ocr_summary),
         ]
         machine = [
             fact(theme.timeIcon, "Uptime", system['uptime'].removeprefix("0h ")),
@@ -1605,7 +1210,7 @@ class BotHealth(commands.Cog):
             fact(theme.infoIcon, "Python", f"{system['python_version']} on {system['platform']}, "
                                            f"{system['loaded_cogs']} cogs"),
         ]
-        if system.get('memory_msg'):
+        if system['memory_msg']:
             machine.append(fact(theme.chartIcon, "Memory", system['memory_msg'], system['memory_status']))
         queue = self.bot.get_cog("ProcessQueue")
         if queue is not None:
@@ -1617,38 +1222,25 @@ class BotHealth(commands.Cog):
             fact(theme.archiveIcon, "Databases", db_health['message'], db_health['status']),
             fact(theme.documentIcon, "Logs", log_health['message'], log_health['status']),
         ]
-        if requirements.get('error'):
+        if requirements['error']:
             packages, packages_status = requirements['error'], STATUS_ERROR
         else:
             problems = [f"{len(requirements[kind])} {kind}" for kind in ('missing', 'outdated') if requirements[kind]]
             packages = f"{requirements['ok_count']}/{requirements['total']} OK" + (
                 f" ({', '.join(problems)})" if problems else "")
-            packages_status = requirements['status'] if problems else STATUS_HEALTHY
+            packages_status = requirements['status']
         checks = [
             fact(theme.documentIcon, "Logged Errors", error_count_message(errors, errors_by_file),
                  error_count_status(errors)),
             fact(theme.packageIcon, "Dependencies", packages, packages_status),
         ]
-        overall = self.get_overall_status(db_health, log_health, system, wos_api, gift_api, requirements)
+        statuses = [
+            db_health['status'], log_health['status'], system['latency_status'], system['memory_status'],
+            disk['status'], wos_api['status'], gift_api['status'], requirements['status'],
+        ]
+        overall = next((status for status in (STATUS_ERROR, STATUS_WARNING) if status in statuses), STATUS_HEALTHY)
         return overall, [("Services", services), ("System", machine), ("Storage", storage), ("Checks", checks)]
 
-    def _build_ocr_summary(self, status_lines: list[dict]) -> tuple[str, str]:
-        """Compact OCR engines summary for the Health section.
-
-        Returns (status, message) — status uses STATUS_* constants and is fed
-        into status_prefix so degraded states get a warn/error icon. Pinned
-        engines (e.g. captcha) and unloaded-but-ready engines all count as
-        'configured'; engines currently held by an active session count as
-        'in use'."""
-        if not status_lines:
-            return STATUS_HEALTHY, "Not configured"
-        total = len(status_lines)
-        in_use = sum(1 for s in status_lines if s.get('refcount', 0) > 0)
-        if in_use:
-            msg = f"{total} configured · {in_use} in use"
-        else:
-            msg = f"{total} configured"
-        return STATUS_HEALTHY, msg
 
 async def _global_admin_only(interaction: discord.Interaction) -> bool:
     if PermissionManager.is_admin(interaction.user.id)[1]:
@@ -1772,7 +1364,7 @@ def describe_job(process: dict, alliance_names: dict) -> str:
     if action == 'gift_redeem_member':
         who = details.get('nickname') or details.get('fid', '?')
         count = len(details.get('codes') or [])
-        return f"Redeeming {count} missed {'code' if count == 1 else 'codes'} for {who}"
+        return f"Redeeming {count} missed {plural(count, 'code')} for {who}"
     if action == 'member_add':
         return f"Adding members to {details.get('alliance_name') or alliance}"
     if action == 'state_resolve':
@@ -1915,7 +1507,7 @@ class RunningNowView(HealthScreen):
         pq = self._queue()
         removed = pq.clear_processes(("queued", "failed")) if pq else 0
         self.cog.logger.info(f"Bot Health: admin cleared {removed} queued/failed process(es)")
-        self.last_result = f"Cleared {removed} waiting or failed {'job' if removed == 1 else 'jobs'}."
+        self.last_result = f"Cleared {removed} waiting or failed {plural(removed, 'job')}."
 
 
 def _alliances_per_server() -> dict:
@@ -2040,13 +1632,11 @@ class UnusedFilesView(HealthScreen):
 class ReloadCogsView(HealthScreen):
     """Pick cogs to load again from disk."""
 
-    CANT_RELOAD = ("bot_health", "onnx_lifecycle")
-
     def __init__(self, cog: BotHealth):
         super().__init__(cog, timeout=menu_timeout())
         self.loaded = cog.get_loaded_cogs()
         self.options = [discord.SelectOption(label=name, value=name) for name in self.loaded
-                        if name not in self.CANT_RELOAD]
+                        if name not in CANT_RELOAD]
         self.picked: list[str] = []
         self.page = 0
         self._build()
@@ -2114,7 +1704,7 @@ class CustomHelperFilesModal(discord.ui.Modal, title="Files to Keep"):
 
     async def on_submit(self, interaction: discord.Interaction):
         cog = self.menu.cog
-        cog.set_custom_helper_files([name.strip() for name in self.helper_files.value.split("\n") if name.strip()])
+        cog.set_custom_helper_files(self.helper_files.value.split("\n"))
         unused = cog.get_unused_cog_files()
         if unused:
             await UnusedFilesView(cog, unused, self.menu.report).display(interaction)
@@ -2128,50 +1718,21 @@ class HealthSettingsModal(discord.ui.Modal, title="Health Settings"):
         super().__init__()
         self.cog = cog
 
-        self.cleanup_time = discord.ui.TextInput(
-            label="Daily Cleanup Time (HH:MM UTC)",
-            placeholder="03:00",
-            default=f"{config['cleanup_hour']:02d}:{config['cleanup_minute']:02d}",
-            max_length=5,
-            required=True
-        )
-        self.add_item(self.cleanup_time)
+        def field(label: str, placeholder: str, default: str, max_length: int, required: bool = True):
+            text_input = discord.ui.TextInput(label=label, placeholder=placeholder, default=default,
+                                              max_length=max_length, required=required)
+            self.add_item(text_input)
+            return text_input
 
-        self.monthly_day = discord.ui.TextInput(
-            label="Monthly Deep Cleanup Day (1-28, 0=off)",
-            placeholder="0",
-            default=str(config.get('monthly_optimization_day', 0)),
-            max_length=2,
-            required=True
-        )
-        self.add_item(self.monthly_day)
-
-        self.notify_id = discord.ui.TextInput(
-            label="Notify User ID (for issue alerts)",
-            placeholder="Leave empty to disable notifications",
-            default=str(config['notify_user_id']) if config.get('notify_user_id') else "",
-            max_length=20,
-            required=False
-        )
-        self.add_item(self.notify_id)
-
-        self.menu_timeout = discord.ui.TextInput(
-            label="Menu timeout (minutes, 0 = never)",
-            placeholder="120",
-            default=str(get_menu_timeout_minutes()),
-            max_length=4,
-            required=True
-        )
-        self.add_item(self.menu_timeout)
-
-        self.confirm_timeout = discord.ui.TextInput(
-            label="Confirm dialog timeout (seconds, 0 = never)",
-            placeholder="60",
-            default=str(get_confirm_timeout_seconds()),
-            max_length=4,
-            required=True
-        )
-        self.add_item(self.confirm_timeout)
+        self.cleanup_time = field("Daily Cleanup Time (HH:MM UTC)", "03:00",
+                                  f"{config['cleanup_hour']:02d}:{config['cleanup_minute']:02d}", 5)
+        self.monthly_day = field("Monthly Deep Cleanup Day (1-28, 0=off)", "0",
+                                 str(config.get('monthly_optimization_day', 0)), 2)
+        self.notify_id = field("Notify User ID (for issue alerts)", "Leave empty to disable notifications",
+                               str(config.get('notify_user_id') or ""), 20, required=False)
+        self.menu_timeout = field("Menu timeout (minutes, 0 = never)", "120", str(get_menu_timeout_minutes()), 4)
+        self.confirm_timeout = field("Confirm dialog timeout (seconds, 0 = never)", "60",
+                                     str(get_confirm_timeout_seconds()), 4)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
@@ -2179,47 +1740,37 @@ class HealthSettingsModal(discord.ui.Modal, title="Health Settings"):
                 time = datetime.strptime(self.cleanup_time.value.strip(), "%H:%M")
             except ValueError:
                 raise ValueError("Enter the cleanup time as HH:MM, like 03:00") from None
-            hour, minute = time.hour, time.minute
+            monthly_day = self._number(self.monthly_day, 28, "The monthly cleanup day must be 0 to 28 (0 = off)")
 
-            day = self.monthly_day.value.strip()
-            if not day.isdecimal() or int(day) > 28:
-                raise ValueError("The monthly cleanup day must be 0 to 28 (0 = off)")
-            monthly_day = int(day)
+            notify_id = self.notify_id.value.strip()
+            if notify_id and not notify_id.isdecimal():
+                raise ValueError("The user ID to notify must be a number")
 
-            # Parse notify ID
-            notify_id = None
-            if self.notify_id.value.strip():
-                if not self.notify_id.value.strip().isdecimal():
-                    raise ValueError("The user ID to notify must be a number")
-                notify_id = int(self.notify_id.value.strip())
+            menu_minutes = self._number(self.menu_timeout, MENU_TIMEOUT_MAX_MINUTES,
+                                        f"Menu timeout must be 0-{MENU_TIMEOUT_MAX_MINUTES} minutes (0 = never)")
+            confirm_seconds = self._number(
+                self.confirm_timeout, CONFIRM_TIMEOUT_MAX_SECONDS,
+                f"Confirm dialog timeout must be 0-{CONFIRM_TIMEOUT_MAX_SECONDS} seconds (0 = never)")
 
-            try:
-                menu_minutes = int(self.menu_timeout.value.strip())
-            except ValueError:
-                menu_minutes = -1
-            if not 0 <= menu_minutes <= MENU_TIMEOUT_MAX_MINUTES:
-                raise ValueError(f"Menu timeout must be 0-{MENU_TIMEOUT_MAX_MINUTES} minutes (0 = never)")
-            try:
-                confirm_seconds = int(self.confirm_timeout.value.strip())
-            except ValueError:
-                confirm_seconds = -1
-            if not 0 <= confirm_seconds <= CONFIRM_TIMEOUT_MAX_SECONDS:
-                raise ValueError(f"Confirm dialog timeout must be 0-{CONFIRM_TIMEOUT_MAX_SECONDS} "
-                                 f"seconds (0 = never)")
-
-            # Update config
             self.cog.update_config(
-                cleanup_hour=hour,
-                cleanup_minute=minute,
+                cleanup_hour=time.hour,
+                cleanup_minute=time.minute,
                 monthly_optimization_day=monthly_day,
-                notify_user_id=notify_id
+                notify_user_id=int(notify_id) if notify_id else None
             )
-
             set_menu_timeout_minutes(menu_minutes)
             set_confirm_timeout_seconds(confirm_seconds)
             await self.cog.show_health_menu(interaction, f"{theme.verifiedIcon} Settings saved.")
         except ValueError as e:
             await ui_v2.tell(interaction, f"{theme.deniedIcon} {e}")
+
+    @staticmethod
+    def _number(text_input: discord.ui.TextInput, maximum: int, problem: str) -> int:
+        """The typed whole number from 0 to `maximum`. Raises ValueError with `problem` for anything else."""
+        value = text_input.value.strip()
+        if not value.isdecimal() or int(value) > maximum:
+            raise ValueError(problem)
+        return int(value)
 
 
 async def setup(bot):

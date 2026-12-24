@@ -6,13 +6,13 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import zipfile
 from contextlib import closing
 from datetime import datetime
 
 import discord
 
 from .alliance_member_edit import new_member_name
-from .permission_handler import PermissionManager
 from . import ui_v2
 from .pimp_my_bot import count_text, theme, menu_timeout, confirm_timeout
 
@@ -37,8 +37,6 @@ STAT_KEYS = ["alliances_matched", "alliances_new", "players_imported",
 
 def _int(v):
     # Discord snowflakes are TEXT in the JS bot but INTEGER here. None-safe.
-    if v is None or v == "":
-        return None
     try:
         return int(v)
     except (ValueError, TypeError):
@@ -97,7 +95,6 @@ def extract_js_db_from_zip(zip_path, dest_dir):
 
     Entries resolving outside dest_dir (path traversal) are rejected.
     """
-    import zipfile
     os.makedirs(dest_dir, exist_ok=True)
     dest_root = os.path.realpath(dest_dir)
     try:
@@ -113,7 +110,7 @@ def extract_js_db_from_zip(zip_path, dest_dir):
                     shutil.copyfileobj(src, dst)
                 return target
     except zipfile.BadZipFile:
-        return None
+        pass
     return None
 
 
@@ -229,22 +226,16 @@ def _import_id_channels(js, idch_db, gt, mapping, stats):
 
 def _import_changes(js, changes_db, gt, stats):
     # No unique constraint on the target tables - dedupe by exact-row existence.
-    for fc in js.execute("SELECT * FROM furnace_changes WHERE game_type = ?", (gt,)):
-        row = (fc["fid"], fc["old_furnace_lv"], fc["new_furnace_lv"], _iso_to_pydate(fc["change_date"]))
-        cur = changes_db.execute(
-            "INSERT INTO furnace_changes (fid, old_furnace_lv, new_furnace_lv, change_date) "
-            "SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM furnace_changes "
-            "WHERE fid IS ? AND old_furnace_lv IS ? AND new_furnace_lv IS ? AND change_date IS ?)",
-            row + row)
-        stats["furnace_changes_imported"] += cur.rowcount
-    for nc in js.execute("SELECT * FROM nickname_changes WHERE game_type = ?", (gt,)):
-        row = (nc["fid"], nc["old_nickname"], nc["new_nickname"], _iso_to_pydate(nc["change_date"]))
-        cur = changes_db.execute(
-            "INSERT INTO nickname_changes (fid, old_nickname, new_nickname, change_date) "
-            "SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM nickname_changes "
-            "WHERE fid IS ? AND old_nickname IS ? AND new_nickname IS ? AND change_date IS ?)",
-            row + row)
-        stats["nickname_changes_imported"] += cur.rowcount
+    for table, column in (("furnace_changes", "furnace_lv"), ("nickname_changes", "nickname")):
+        old, new = f"old_{column}", f"new_{column}"
+        for change in js.execute(f"SELECT * FROM {table} WHERE game_type = ?", (gt,)):
+            row = (change["fid"], change[old], change[new], _iso_to_pydate(change["change_date"]))
+            cur = changes_db.execute(
+                f"INSERT INTO {table} (fid, {old}, {new}, change_date) "
+                f"SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM {table} "
+                f"WHERE fid IS ? AND {old} IS ? AND {new} IS ? AND change_date IS ?)",
+                row + row)
+            stats[f"{table}_imported"] += cur.rowcount
 
 
 def _import_test_fids(js, settings_db, gt, stats):
@@ -316,35 +307,28 @@ STAT_LABELS = [
 ]
 
 
-async def _check_global_admin(interaction: discord.Interaction) -> bool:
-    if PermissionManager.is_admin(interaction.user.id)[1]:
-        return True
-    await ui_v2.tell(interaction, f"{theme.deniedIcon} Only Global Admins can use this menu.")
-    return False
+NOT_ALLOWED = "Only Global Admins can use this menu."
 
 
 def _stats_lines(stats: dict) -> str:
-    lines = []
-    for key, label in STAT_LABELS:
-        if stats.get(key, 0):
-            lines.append(f"**{label}:** {stats[key]}")
-    return "\n".join(lines) if lines else "Nothing to import for this game."
+    lines = [f"**{label}:** {stats[key]}" for key, label in STAT_LABELS if stats[key]]
+    return "\n".join(lines) or "Nothing to import for this game."
 
 
 def _cleanup_dir(path):
-    if path and os.path.isdir(path):
+    if path:
         shutil.rmtree(path, ignore_errors=True)
 
 
-class ImportSourceView(ui_v2.MenuLayout):
+class ImportSourceView(ui_v2.GlobalAdminLayout):
     """Pick where the JS bot's Database.db comes from: a file in the bot's folder, or an upload."""
+    denial_text = NOT_ALLOWED
 
     def __init__(self, cog, notice: str = ""):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
-        found = find_local_js_dbs()
-        options = [discord.SelectOption(label=str(path)[-100:], value=str(n)) for n, path in enumerate(found[:25])]
-        self.found = found
+        self.found = find_local_js_dbs()
+        options = [discord.SelectOption(label=path[-100:], value=str(n)) for n, path in enumerate(self.found[:25])]
         self.show(
             ui_v2.header(theme.importIcon, "Import from JS Bot"),
             *([ui_v2.text(f"{theme.warnIcon} {notice}")] if notice else []),
@@ -358,9 +342,6 @@ class ImportSourceView(ui_v2.MenuLayout):
                               ui_v2.button("Upload", self._upload, style=discord.ButtonStyle.primary)),
             ui_v2.separator(),
             ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon)))
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await _check_global_admin(interaction)
 
     async def _use_file(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -423,7 +404,9 @@ async def _check_file(cog, interaction: discord.Interaction, js_db_path, cleanup
     await ConfirmImportView(cog, js_db_path, cleanup_dir, stats, members, alliances).display(interaction)
 
 
-class ConfirmImportView(ui_v2.MenuLayout):
+class ConfirmImportView(ui_v2.GlobalAdminLayout):
+    denial_text = NOT_ALLOWED
+
     def __init__(self, cog, js_db_path, cleanup_dir, stats: dict, members: int, alliances: int):
         super().__init__(timeout=confirm_timeout())
         self.cog = cog
@@ -440,9 +423,6 @@ class ConfirmImportView(ui_v2.MenuLayout):
             ui_v2.row(ui_v2.button("Back", self._back, emoji=theme.backIcon),
                       ui_v2.button("Start Import", self._start, emoji=theme.importIcon,
                                    style=discord.ButtonStyle.success)))
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await _check_global_admin(interaction)
 
     async def on_timeout(self):
         _cleanup_dir(self.cleanup_dir)

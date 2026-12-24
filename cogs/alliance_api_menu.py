@@ -94,16 +94,24 @@ def _whole_number(text):
     return int(text) if text.isdigit() else None
 
 
+def _load(name):
+    return asyncio.to_thread(sync.load_setting, name)
+
+
+def _save(name, value):
+    return asyncio.to_thread(sync.save_setting, name, value)
+
+
 async def _store_profile(profile):
     found = sync.problems(profile)
     if found:
         return " ".join(found)
-    await asyncio.to_thread(sync.save_setting, "profile", profile)
+    await _save("profile", profile)
     return None
 
 
 async def _save_profile(change):
-    profile = await asyncio.to_thread(sync.load_setting, "profile")
+    profile = await _load("profile")
     change(profile)
     return await _store_profile(profile)
 
@@ -118,9 +126,9 @@ def _host(url) -> str:
 
 async def _clear_key_if_site_changed(old_url, new_url) -> bool:
     old_host = _host(old_url)
-    if not old_host or old_host == _host(new_url) or not await asyncio.to_thread(sync.load_setting, "key"):
+    if not old_host or old_host == _host(new_url) or not await _load("key"):
         return False
-    await asyncio.to_thread(sync.save_setting, "key", "")
+    await _save("key", "")
     logger.info("Player Sync: API key cleared because the API changed")
     return True
 
@@ -153,7 +161,7 @@ class _SyncView(ui_v2.GlobalAdminLayout):
     def _opens_form(self, modal_class):
         """A button callback that opens a form with the saved setup filled in."""
         async def callback(interaction: discord.Interaction):
-            profile = await asyncio.to_thread(sync.load_setting, "profile")
+            profile = await _load("profile")
             await interaction.response.send_modal(modal_class(self, profile))
         return callback
 
@@ -270,8 +278,8 @@ class PlayerSyncView(_SyncView):
             *self._back_row(self._back))
 
     async def _toggle(self, interaction):
-        on = not await asyncio.to_thread(sync.load_setting, "enabled")
-        await asyncio.to_thread(sync.save_setting, "enabled", on)
+        on = not await _load("enabled")
+        await _save("enabled", on)
         logger.info(f"Player Sync: admin turned automatic sync {'on' if on else 'off'}")
         if on:
             state = await asyncio.to_thread(sync.load_settings, "last_queued", "interval")
@@ -288,7 +296,7 @@ class PlayerSyncView(_SyncView):
                                self.cog.queue_sync).refresh(interaction)
 
     async def _change_interval(self, interaction):
-        hours = await asyncio.to_thread(sync.load_setting, "interval")
+        hours = await _load("interval")
         await interaction.response.send_modal(ScheduleModal(self, sync.SYNC, hours))
 
     async def _back(self, interaction):
@@ -327,7 +335,7 @@ class ApiSetupView(_SyncView):
             ui_v2.note("Setup files leave out your API key. Bot backups include it, so keep those private."))
 
     async def _export(self, interaction):
-        profile = await asyncio.to_thread(sync.load_setting, "profile")
+        profile = await _load("profile")
         file = discord.File(io.BytesIO(sync.export_profile(profile).encode("utf-8")), filename="api-profile.json")
         await ui_v2.tell(interaction, f"{theme.exportIcon} Here's your setup file. It's safe to share, since your "
                                       "API key stays out of it.", file=file)
@@ -433,12 +441,12 @@ class ChannelsView(_SyncView):
         await self.refresh(interaction, _done(f"Results for {self.names[self.alliance_id]} are no longer posted."))
 
     async def _next_keep(self, interaction):
-        mode = _next_keep(await asyncio.to_thread(sync.load_setting, "keep"))
-        await asyncio.to_thread(sync.save_setting, "keep", mode)
+        mode = _next_keep(await _load("keep"))
+        await _save("keep", mode)
         await self.refresh(interaction)
 
     async def _delete_after(self, interaction):
-        minutes = await asyncio.to_thread(sync.load_setting, "keep_minutes")
+        minutes = await _load("keep_minutes")
         await interaction.response.send_modal(DeleteAfterModal(self, minutes))
 
 
@@ -461,7 +469,7 @@ def _field_select(prompt, paths, fields, callback) -> discord.ui.ActionRow:
 
 class FieldPickView(_SyncView):
     async def build(self, notice: str = ""):
-        paths = (await asyncio.to_thread(sync.load_setting, "profile"))["fields"]
+        paths = (await _load("profile"))["fields"]
         self.show(
             *self._top(theme.editListIcon, "Fields", FIELDS_HELP, notice=notice), ui_v2.separator(),
             ui_v2.text(_path_lines(paths, FIELD_LABELS)),
@@ -470,7 +478,7 @@ class FieldPickView(_SyncView):
 
     async def _pick(self, interaction):
         field = interaction.data["values"][0]
-        profile = await asyncio.to_thread(sync.load_setting, "profile")
+        profile = await _load("profile")
         await interaction.response.send_modal(FieldPathModal(self, field, profile["fields"][field]))
 
 
@@ -519,13 +527,13 @@ class RosterView(_SyncView):
 
     async def _pick_field(self, interaction):
         field = interaction.data["values"][0]
-        profile = await asyncio.to_thread(sync.load_setting, "profile")
+        profile = await _load("profile")
         await interaction.response.send_modal(
             FieldPathModal(self, field, profile["roster_fields"][field], "roster_fields"))
 
     async def _pick_alliance(self, interaction):
         alliance_id = interaction.data["values"][0]
-        tags = await asyncio.to_thread(sync.load_setting, "tags")
+        tags = await _load("tags")
         await interaction.response.send_modal(TagModal(self, alliance_id, self.names[alliance_id], tags.get(alliance_id)))
 
 
@@ -616,7 +624,7 @@ class TroopTiersView(_SyncView):
     async def _pick_schedule(self, interaction):
         value = interaction.data["values"][0]
         if value == CUSTOM:
-            hours = await asyncio.to_thread(sync.load_setting, "troop_interval")
+            hours = await _load("troop_interval")
             await interaction.response.send_modal(ScheduleModal(self, sync.TROOP_CHECK, hours))
             return
         await apply_schedule(interaction, self, sync.TROOP_CHECK, int(value))
@@ -624,7 +632,7 @@ class TroopTiersView(_SyncView):
     async def _pick_alliances(self, interaction):
         picked = ui_v2.repick(self.options, self.page, interaction.data["values"], self.picked)
         rosters = {option.value for option in self.options}
-        await asyncio.to_thread(sync.save_setting, "troop_alliances", [] if rosters <= set(picked) else picked)
+        await _save("troop_alliances", [] if rosters <= set(picked) else picked)
         logger.info(f"Player Sync: troop checks now include alliances {picked}")
         await self.refresh(interaction)
 
@@ -643,6 +651,12 @@ class _SyncModal(discord.ui.Modal):
     def __init__(self, view: _SyncView, title: str):
         super().__init__(title=title)
         self.view = view
+
+    def _field(self, label, default=None, placeholder=None, max_length=200) -> discord.ui.TextInput:
+        field = discord.ui.TextInput(label=label, default=default or None, placeholder=placeholder, required=False,
+                                     max_length=max_length)
+        self.add_item(field)
+        return field
 
     async def _allowed(self, interaction) -> bool:
         return (await require_global_admin(interaction, DENIAL)
@@ -663,22 +677,15 @@ class _SyncModal(discord.ui.Modal):
         await report_failed_click(interaction, type(self).__name__, error)
 
 
-def _text_input(label, default=None, placeholder=None, max_length=200, style=discord.TextStyle.short):
-    return discord.ui.TextInput(label=label, default=default or None, placeholder=placeholder,
-                                required=False, max_length=max_length, style=style)
-
-
 class ConnectionModal(_SyncModal):
     def __init__(self, view, profile):
         super().__init__(view, "Connection")
-        self.base_url = _text_input("Base URL", profile["base_url"], "https://api.example.com")
-        self.player_path = _text_input("Player path ({id} = player ID)", profile["player_path"],
+        self.base_url = self._field("Base URL", profile["base_url"], "https://api.example.com")
+        self.player_path = self._field("Player path ({id} = player ID)", profile["player_path"],
                                        "/v1/players/{id}")
-        self.add_item(self.base_url)
-        self.add_item(self.player_path)
 
     async def apply(self):
-        profile = await asyncio.to_thread(sync.load_setting, "profile")
+        profile = await _load("profile")
         old_url = profile["base_url"]
         profile.update(base_url=self.base_url.value.strip(), player_path=self.player_path.value.strip())
         error = await _store_profile(profile)
@@ -692,18 +699,16 @@ class ConnectionModal(_SyncModal):
 class KeyModal(_SyncModal):
     def __init__(self, view, profile):
         super().__init__(view, "API Key")
-        self.header = _text_input("Header name", profile["auth_header"], "Authorization or X-Api-Key", 60)
-        self.key = _text_input("Key (include Bearer if the API needs it)", None,
+        self.header = self._field("Header name", profile["auth_header"], "Authorization or X-Api-Key", 60)
+        self.key = self._field("Key (include Bearer if the API needs it)", None,
                                "Leave empty to keep your current key", 500)
-        self.add_item(self.header)
-        self.add_item(self.key)
 
     async def apply(self):
         error = await _save_profile(lambda p: p.update(auth_header=self.header.value.strip()))
         if error:
             return error, None
         if self.key.value.strip():
-            await asyncio.to_thread(sync.save_setting, "key", self.key.value)
+            await _save("key", self.key.value)
             logger.info("Player Sync: admin changed the API key")
             return None, _done("API key saved.")
         return None, _done("Header saved. Your key stays the same.")
@@ -712,10 +717,8 @@ class KeyModal(_SyncModal):
 class LimitsModal(_SyncModal):
     def __init__(self, view, profile):
         super().__init__(view, "Request Limits")
-        self.per_minute = _text_input("Requests per minute", str(profile["per_minute"]), "30", 4)
-        self.per_day = _text_input("Requests per day", str(profile["per_day"]), "1000", 7)
-        self.add_item(self.per_minute)
-        self.add_item(self.per_day)
+        self.per_minute = self._field("Requests per minute", str(profile["per_minute"]), "30", 4)
+        self.per_day = self._field("Requests per day", str(profile["per_day"]), "1000", 7)
 
     async def apply(self):
         per_minute, per_day = _whole_number(self.per_minute.value), _whole_number(self.per_day.value)
@@ -726,14 +729,13 @@ class LimitsModal(_SyncModal):
 class DeleteAfterModal(_SyncModal):
     def __init__(self, view, minutes):
         super().__init__(view, "Delete After")
-        self.minutes = _text_input(f"Minutes before deleting ({sync.KEEP_MINUTES_MIN} to {sync.KEEP_MINUTES_MAX})",
+        self.minutes = self._field(f"Minutes before deleting ({sync.KEEP_MINUTES_MIN} to {sync.KEEP_MINUTES_MAX})",
                                    str(minutes), "5", 4)
-        self.add_item(self.minutes)
 
     async def apply(self):
         minutes = _whole_number(self.minutes.value)
         try:
-            await asyncio.to_thread(sync.save_setting, "keep_minutes", minutes if minutes is not None else -1)
+            await _save("keep_minutes", minutes if minutes is not None else -1)
         except ValueError:
             return (f"Enter a whole number of minutes from {sync.KEEP_MINUTES_MIN} to {sync.KEEP_MINUTES_MAX}.", None)
         return None, _done(f"Results are deleted after {count_text(minutes, 'minute')}.")
@@ -745,9 +747,8 @@ class FieldPathModal(_SyncModal):
     def __init__(self, view, field, current, group="fields"):
         super().__init__(view, f"{FIELD_LABELS[field]} Path")
         self.field, self.group = field, group
-        self.path = _text_input(f"{FIELD_LABELS[field]} path (leave empty to skip)", current,
+        self.path = self._field(f"{FIELD_LABELS[field]} path (leave empty to skip)", current,
                                 self.EXAMPLES[group][field])
-        self.add_item(self.path)
 
     async def apply(self):
         path = self.path.value.strip()
@@ -759,12 +760,10 @@ class FieldPathModal(_SyncModal):
 class RosterPathModal(_SyncModal):
     def __init__(self, view, profile):
         super().__init__(view, "Roster")
-        self.roster_path = _text_input("Roster path ({kingdom} and {tag})", profile["roster_path"],
+        self.roster_path = self._field("Roster path ({kingdom} and {tag})", profile["roster_path"],
                                        "/v1/alliances/{kingdom}/{tag}")
-        self.roster_list = _text_input("Member list path", profile["roster_list"], "members")
-        self.roster_id = _text_input("Player ID path (inside each member)", profile["roster_id"], "id")
-        for item in (self.roster_path, self.roster_list, self.roster_id):
-            self.add_item(item)
+        self.roster_list = self._field("Member list path", profile["roster_list"], "members")
+        self.roster_id = self._field("Player ID path (inside each member)", profile["roster_id"], "id")
 
     async def apply(self):
         values = {"roster_path": self.roster_path.value.strip(), "roster_list": self.roster_list.value.strip(),
@@ -776,9 +775,8 @@ class TagModal(_SyncModal):
     def __init__(self, view, alliance_id, name, current):
         super().__init__(view, f"Tag for {name}"[:45])
         self.alliance_id, self.name = alliance_id, name
-        self.tag = _text_input("Alliance tag, as shown in the game", current,
+        self.tag = self._field("Alliance tag, as shown in the game", current,
                                "Leave empty to look members up one by one", 20)
-        self.add_item(self.tag)
 
     async def apply(self):
         tag = self.tag.value.strip()
@@ -800,8 +798,8 @@ class ImportModal(_SyncModal):
         profile, error = sync.import_profile(content)
         if error:
             return error, None
-        old_url = (await asyncio.to_thread(sync.load_setting, "profile"))["base_url"]
-        await asyncio.to_thread(sync.save_setting, "profile", profile)
+        old_url = (await _load("profile"))["base_url"]
+        await _save("profile", profile)
         logger.info("Player Sync: admin imported a setup")
         if await _clear_key_if_site_changed(old_url, profile["base_url"]):
             return None, f"{theme.infoIcon} Setup imported. {KEY_CLEARED}"
@@ -813,8 +811,7 @@ class TestModal(_SyncModal):
 
     def __init__(self, view, profile):
         super().__init__(view, "Test One Player")
-        self.fid = _text_input("Player ID", None, "A member's in-game ID", 12)
-        self.add_item(self.fid)
+        self.fid = self._field("Player ID", None, "A member's in-game ID", 12)
 
     async def apply(self):
         fid = _whole_number(self.fid.value)
@@ -855,7 +852,7 @@ async def apply_schedule(interaction, view: _SyncView, kind, hours):
 
 
 async def _save_schedule(interaction, view: _SyncView, kind, hours):
-    await asyncio.to_thread(sync.save_setting, SCHEDULE_SETTINGS[kind], hours)
+    await _save(SCHEDULE_SETTINGS[kind], hours)
     logger.info(f"Player Sync: admin set the {kind} schedule to {hours} hours")
     await view.refresh(interaction, _done(_schedule_saved_text(kind, hours)))
 
@@ -865,8 +862,7 @@ class ScheduleModal(_SyncModal):
         super().__init__(view, "Sync Interval" if kind == sync.SYNC else "Troop Check Schedule")
         self.kind = kind
         label = "Time between syncs" if kind == sync.SYNC else "Time between troop checks"
-        self.when = _text_input(label, sync.short_hours(hours) if hours else None, "Like 12h, 3d or 2d5h", 20)
-        self.add_item(self.when)
+        self.when = self._field(label, sync.short_hours(hours) if hours else None, "Like 12h, 3d or 2d5h", 20)
 
     async def on_submit(self, interaction: discord.Interaction):
         if not await self._allowed(interaction):

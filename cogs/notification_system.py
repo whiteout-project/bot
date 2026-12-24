@@ -12,19 +12,22 @@ import asyncio
 import traceback
 import time
 from . import ui_v2
-from .notification_event_types import get_timezone
+from .db_helpers import add_missing_columns
+from .notification_editor import EMBED_FIELDS
+from .notification_event_types import (
+    EVENT_CONFIG, cycle_repeat_minutes, get_event_config, get_instance_defaults, get_timezone)
+from .notification_fields import CUSTOM_TIMES, SEND_TIMES, check_admin, fill_marks, web_link
 from .notification_menu import NotificationMenu, PausedNotificationsNotice
-from .permission_handler import PermissionManager
-from .pimp_my_bot import count_text, theme, use_guild_theme
+from .pimp_my_bot import count_text, use_guild_theme
 
 logger = logging.getLogger('notification')
+
 
 def _format_paused_line(event_type, hour, minute, timezone, description, channel_label=None):
     """One human-readable line per paused notification for the quarantine DM."""
     description = description or ""
     if description.startswith("CUSTOM_TIMES:"):
-        parts = description.split("|", 1)
-        description = parts[1] if len(parts) > 1 else ""
+        description = description.partition("|")[2]
     short = (description[:50] + "...") if len(description) > 50 else description
     if "EMBED_MESSAGE:" in short:
         short = "(Embed notification)"
@@ -42,6 +45,58 @@ def next_weekday_time(after, weekdays, hour, minute, tz):
             if candidate > after:
                 return candidate
     return None
+
+
+def _send_times(notification_type: int, description: str) -> list[int]:
+    """The minutes before the event at which this notification is sent."""
+    if notification_type != CUSTOM_TIMES:
+        return list(SEND_TIMES.get(notification_type, ()))
+    if not description.startswith("CUSTOM_TIMES:"):
+        return []
+    times = description.removeprefix("CUSTOM_TIMES:").split("|")[0]
+    return [int(part) for part in times.split("," if "," in times else "-")]
+
+
+def _time_left_text(minutes: int) -> str:
+    for unit, size in (("day", 1440), ("hour", 60), ("minute", 1)):
+        if minutes == size:
+            return f"1 {unit}"
+        if minutes > size:
+            return f"{round(minutes / size)} {unit}s"
+    return "0 minutes"
+
+
+async def _mention_text(guild: discord.Guild, mention_type: str) -> str:
+    if mention_type == "everyone":
+        return "@everyone"
+    kind, _, target = mention_type.partition("_")
+    if kind == "role":
+        role = guild.get_role(int(target))
+        return role.mention if role else f"Role {target}"
+    if kind == "member":
+        member = guild.get_member(int(target))
+        if member is None:
+            try:
+                member = await guild.fetch_member(int(target))
+            except discord.HTTPException:
+                pass
+        return member.mention if member else f"Member {target}"
+    return ""
+
+
+def _build_embed(parts: dict, description: str | None, fill) -> discord.Embed:
+    embed = discord.Embed(title=fill(parts["title"]) if parts["title"] else None,
+                          description=fill(description) if description else None)
+    try:
+        embed.color = int(parts["color"])
+    except (ValueError, TypeError):
+        embed.color = discord.Color.blue()
+    embed.set_image(url=web_link(parts["image_url"])).set_thumbnail(url=web_link(parts["thumbnail_url"]))
+    if parts["footer"]:
+        embed.set_footer(text=fill(parts["footer"]))
+    if parts["author"]:
+        embed.set_author(name=fill(parts["author"]))
+    return embed
 
 
 # Friendly wording for pause reasons shown to admins (console + quarantine DM).
@@ -152,28 +207,6 @@ class NotificationSystem(commands.Cog):
         """)
         self.conn.commit()
 
-        try:
-            self.cursor.execute("SELECT mention_message FROM bear_notification_embeds LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE bear_notification_embeds ADD COLUMN mention_message TEXT")
-
-        try:
-            self.cursor.execute("SELECT event_type FROM bear_notifications LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE bear_notifications ADD COLUMN event_type TEXT")
-        try:
-            self.cursor.execute("SELECT wizard_batch_id FROM bear_notifications LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE bear_notifications ADD COLUMN wizard_batch_id TEXT")
-        try:
-            self.cursor.execute("SELECT instance_identifier FROM bear_notifications LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE bear_notifications ADD COLUMN instance_identifier TEXT")
-        try:
-            self.cursor.execute("SELECT auto_disabled_at FROM bear_notifications LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE bear_notifications ADD COLUMN auto_disabled_at TEXT")
-
         # Message deletion settings
         self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS bear_trap_settings (
@@ -184,44 +217,23 @@ class NotificationSystem(commands.Cog):
             )
         """)
 
-        # Add custom delete delay column to notifications
-        try:
-            self.cursor.execute("SELECT custom_delete_delay_minutes FROM bear_notifications LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE bear_notifications ADD COLUMN custom_delete_delay_minutes INTEGER DEFAULT NULL")
-
-        # Last-known channel name, so quarantine messages can name a deleted channel
-        try:
-            self.cursor.execute("SELECT channel_name FROM bear_notifications LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE bear_notifications ADD COLUMN channel_name TEXT DEFAULT NULL")
-
-        # Add message tracking columns to notification_history
-        try:
-            self.cursor.execute("SELECT message_id FROM notification_history LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE notification_history ADD COLUMN message_id BIGINT DEFAULT NULL")
-
-        try:
-            self.cursor.execute("SELECT channel_id FROM notification_history LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE notification_history ADD COLUMN channel_id BIGINT DEFAULT NULL")
-
-        try:
-            self.cursor.execute("SELECT scheduled_delete_at FROM notification_history LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE notification_history ADD COLUMN scheduled_delete_at TIMESTAMP DEFAULT NULL")
-
-        try:
-            self.cursor.execute("SELECT deleted_at FROM notification_history LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE notification_history ADD COLUMN deleted_at TIMESTAMP DEFAULT NULL")
-
-        # Add schedule board settings column
-        try:
-            self.cursor.execute("SELECT show_daily_reset_on_schedule FROM bear_trap_settings LIMIT 1")
-        except sqlite3.OperationalError:
-            self.cursor.execute("ALTER TABLE bear_trap_settings ADD COLUMN show_daily_reset_on_schedule INTEGER DEFAULT 0")
+        # Columns that tables of older versions lack
+        add_missing_columns(self.cursor, "bear_notification_embeds", {"mention_message": "TEXT"})
+        add_missing_columns(self.cursor, "bear_notifications", {
+            "event_type": "TEXT",
+            "wizard_batch_id": "TEXT",
+            "instance_identifier": "TEXT",
+            "auto_disabled_at": "TEXT",
+            "custom_delete_delay_minutes": "INTEGER DEFAULT NULL",
+            "channel_name": "TEXT DEFAULT NULL",  # last known, so pause messages can name a deleted channel
+        })
+        add_missing_columns(self.cursor, "notification_history", {
+            "message_id": "BIGINT DEFAULT NULL",
+            "channel_id": "BIGINT DEFAULT NULL",
+            "scheduled_delete_at": "TIMESTAMP DEFAULT NULL",
+            "deleted_at": "TIMESTAMP DEFAULT NULL",
+        })
+        add_missing_columns(self.cursor, "bear_trap_settings", {"show_daily_reset_on_schedule": "INTEGER DEFAULT 0"})
 
         # Initialize default settings for all guilds with notifications
         self.cursor.execute("""
@@ -233,37 +245,33 @@ class NotificationSystem(commands.Cog):
         self._apply_instance_descriptions()
         self._realign_biweekly_cycle()
 
-    def _realign_biweekly_cycle(self):
-        """One-time repair for 2-weekly events that shipped configured as 4-weekly."""
-        from .notification_event_types import EVENT_CONFIG, cycle_repeat_minutes
-
+    def _run_once(self, name: str, repair) -> int:
+        """Runs a one-time repair of saved notifications. Returns how many rows it changed, 0 when it ran before."""
         self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS notification_repairs (
                 name TEXT PRIMARY KEY,
                 applied_at TEXT
             )
         """)
-        if self.cursor.execute("SELECT 1 FROM notification_repairs WHERE name = ?",
-                               ("biweekly_cycle",)).fetchone():
-            return
+        if self.cursor.execute("SELECT 1 FROM notification_repairs WHERE name = ?", (name,)).fetchone():
+            return 0
+        updated = repair()
+        self.cursor.execute("INSERT INTO notification_repairs (name, applied_at) VALUES (?, ?)",
+                            (name, datetime.now().isoformat(timespec="seconds")))
+        self.conn.commit()
+        return updated
 
-        four_weekly = 28 * 24 * 60
-        updated = 0
-        for event_type, config in EVENT_CONFIG.items():
-            if config.get("cycle_weeks") != 2:
-                continue
-            repeat_minutes = cycle_repeat_minutes(event_type)
-            self.cursor.execute("""
+    def _realign_biweekly_cycle(self):
+        """One-time repair for 2-weekly events that shipped configured as 4-weekly."""
+        def repair() -> int:
+            two_weekly = [event_type for event_type, config in EVENT_CONFIG.items() if config.get("cycle_weeks") == 2]
+            return sum(self.cursor.execute("""
                 UPDATE bear_notifications
                 SET repeat_minutes = ?
                 WHERE event_type = ? AND repeat_minutes = ?
-            """, (repeat_minutes, event_type, four_weekly))
-            updated += self.cursor.rowcount
+            """, (cycle_repeat_minutes(event_type), event_type, 28 * 24 * 60)).rowcount for event_type in two_weekly)
 
-        self.cursor.execute(
-            "INSERT INTO notification_repairs (name, applied_at) VALUES (?, ?)",
-            ("biweekly_cycle", datetime.now().isoformat(timespec="seconds")))
-        self.conn.commit()
+        updated = self._run_once("biweekly_cycle", repair)
         if updated:
             logger.info(f"Corrected {updated} notifications from a 4-week to a 2-week repeat")
             print(f"[NOTIFICATIONS] Corrected {updated} notification(s) from a 4-week to a 2-week "
@@ -271,61 +279,34 @@ class NotificationSystem(commands.Cog):
 
     def _apply_instance_descriptions(self):
         """One-time repair giving phase and legion embeds their own default text."""
-        from .notification_event_types import EVENT_CONFIG, get_instance_defaults
+        def repair() -> int:
+            return sum(self.cursor.execute("""
+                UPDATE bear_notification_embeds
+                SET description = ?
+                WHERE description = ?
+                AND notification_id IN (
+                    SELECT id FROM bear_notifications
+                    WHERE event_type = ? AND instance_identifier = ?
+                )
+            """, (description, config["description"], event_type, instance)).rowcount
+                for event_type, config in EVENT_CONFIG.items()
+                for instance, description in get_instance_defaults(event_type).items())
 
-        self.cursor.execute("""
-            CREATE TABLE IF NOT EXISTS notification_repairs (
-                name TEXT PRIMARY KEY,
-                applied_at TEXT
-            )
-        """)
-        if self.cursor.execute("SELECT 1 FROM notification_repairs WHERE name = ?",
-                               ("instance_descriptions",)).fetchone():
-            return
-
-        updated = 0
-        for event_type, config in EVENT_CONFIG.items():
-            generic = config.get("description")
-            descriptions = get_instance_defaults(event_type)
-            if not generic:
-                continue
-            for instance_identifier, instance_description in descriptions.items():
-                self.cursor.execute("""
-                    UPDATE bear_notification_embeds
-                    SET description = ?
-                    WHERE description = ?
-                    AND notification_id IN (
-                        SELECT id FROM bear_notifications
-                        WHERE event_type = ? AND instance_identifier = ?
-                    )
-                """, (instance_description, generic, event_type, instance_identifier))
-                updated += self.cursor.rowcount
-
-        self.cursor.execute(
-            "INSERT INTO notification_repairs (name, applied_at) VALUES (?, ?)",
-            ("instance_descriptions", datetime.now().isoformat(timespec="seconds")))
-        self.conn.commit()
+        updated = self._run_once("instance_descriptions", repair)
         if updated:
             logger.info(f"Applied per-instance default descriptions to {updated} notification embeds")
             print(f"[NOTIFICATIONS] Applied per-instance default descriptions to {updated} notification embeds")
 
     async def cog_load(self):
-
         self.notification_task = asyncio.create_task(self.check_notifications())
         self.deletion_task = asyncio.create_task(self.check_message_deletions())
         self._register_quarantine_views()
         asyncio.create_task(self._sweep_orphaned_notifications())
 
     async def cog_unload(self):
-
-        if hasattr(self, 'notification_task'):
-            self.notification_task.cancel()
-        if hasattr(self, 'deletion_task'):
-            self.deletion_task.cancel()
-
-        # Close database connection
-        if hasattr(self, 'conn'):
-            self.conn.close()
+        self.notification_task.cancel()
+        self.deletion_task.cancel()
+        self.conn.close()
 
     async def _resolve_send_channel(self, channel_id: int):
         """Resolve the channel to deliver to, checked only when a notification is
@@ -387,18 +368,14 @@ class NotificationSystem(commands.Cog):
 
     async def _pause_and_notify(self, *, channel_id: int | None = None,
                                 guild_id: int | None = None, reason: str):
-        if channel_id is not None:
-            where_sql, where_params = "channel_id = ?", (channel_id,)
-        elif guild_id is not None:
-            where_sql, where_params = "guild_id = ?", (guild_id,)
-        else:
-            return 0
+        """Pauses every active notification of a channel or of a whole server. Returns how many."""
+        column, value = ("channel_id", channel_id) if channel_id is not None else ("guild_id", guild_id)
         try:
             self.cursor.execute(
                 f"SELECT id, description, guild_id, event_type, hour, minute, timezone, "
                 f"channel_id, channel_name FROM bear_notifications "
-                f"WHERE {where_sql} AND is_enabled = 1",
-                where_params,
+                f"WHERE {column} = ? AND is_enabled = 1",
+                (value,),
             )
             affected = self.cursor.fetchall()
             if not affected:
@@ -408,8 +385,8 @@ class NotificationSystem(commands.Cog):
             ts_iso = datetime.now(pytz.UTC).isoformat()
             self.cursor.execute(
                 f"UPDATE bear_notifications SET is_enabled = 0, auto_disabled_at = ? "
-                f"WHERE {where_sql} AND is_enabled = 1",
-                (ts_iso, *where_params),
+                f"WHERE {column} = ? AND is_enabled = 1",
+                (ts_iso, value),
             )
             self.conn.commit()
             logger.info(f"Notifications: paused {len(affected)} notification(s) - {reason} (guild {gid}, channel {channel_id})")
@@ -448,8 +425,7 @@ class NotificationSystem(commands.Cog):
             scope = f"{channel_label} in {guild_label}" if channel_label else guild_label
             reason_phrase = _PAUSE_REASON_PHRASES.get(reason, reason)
             notif_lines = []
-            for row in affected[:10]:
-                _nid, desc, _gid, event_type, hour, minute, tz_name, row_channel_id, row_channel_name = row
+            for _, desc, _, event_type, hour, minute, tz_name, row_channel_id, row_channel_name in affected[:10]:
                 # Guild-wide pauses span channels, so name each one per line.
                 per_line_label = None if channel_label else self._channel_label(row_channel_id, row_channel_name)
                 notif_lines.append(_format_paused_line(event_type, hour, minute, tz_name, desc, per_line_label))
@@ -504,62 +480,43 @@ class NotificationSystem(commands.Cog):
             logger.error(f"Reload paused-notification buttons failed: {e}")
             print(f"[NOTIFICATIONS] Could not reload paused-notification buttons: {e}")
 
+    async def _update_boards(self, event: str, guild_id: int, channel_ids: list[int]):
+        """Tells the schedule boards that notifications in these channels were sent or changed."""
+        schedule_cog = self.bot.get_cog("NotificationSchedule")
+        if schedule_cog:
+            await schedule_cog.on_notifications_changed(event, guild_id, channel_ids)
+
     async def save_notification(self, guild_id: int, channel_id: int, start_date: datetime,
                                 hour: int, minute: int, timezone: str, description: str,
                                 created_by: int, notification_type: int, mention_type: str,
                                 repeat_enabled: bool, repeat_minutes: int = 0,
-                                selected_weekdays: list[int] = None, event_type: str = None, wizard_batch_id: str = None, instance_identifier: str = None, skip_board_update: bool = False) -> int:
+                                selected_weekdays: list[int] = None, event_type: str = None, wizard_batch_id: str = None,
+                                instance_identifier: str = None, embed_data: dict = None,
+                                skip_board_update: bool = False) -> int:
         try:
-            embed_data = None
-            notification_description = description
-
-            if description.startswith("CUSTOM_TIMES:"):
-                parts = description.split("|", 1)
-                notification_description = description
-
-                if len(parts) > 1 and "EMBED_MESSAGE:" in parts[1]:
-                    if hasattr(self, 'current_embed_data'):
-                        embed_data = self.current_embed_data
-            elif "EMBED_MESSAGE:" in description:
-                if hasattr(self, 'current_embed_data'):
-                    embed_data = self.current_embed_data
-                    title = embed_data.get("title", "true")
-                    notification_description = f"EMBED_MESSAGE:{title}"
-
-            tz = get_timezone(timezone)
-            naive_dt = start_date.replace(
-                hour=hour,
-                minute=minute,
-                second=0,
-                microsecond=0,
-                tzinfo=None
-            )
-            next_notification = tz.localize(naive_dt)
-
+            next_notification = get_timezone(timezone).localize(
+                start_date.replace(hour=hour, minute=minute, second=0, microsecond=0, tzinfo=None))
             channel_name = getattr(self.bot.get_channel(channel_id), "name", None)
             self.cursor.execute("""
                 INSERT INTO bear_notifications
                 (guild_id, channel_id, hour, minute, timezone, description, notification_type,
                 mention_type, repeat_enabled, repeat_minutes, created_by, next_notification, event_type, wizard_batch_id, instance_identifier, channel_name)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (guild_id, channel_id, hour, minute, timezone, notification_description, notification_type,
+            """, (guild_id, channel_id, hour, minute, timezone, description, notification_type,
                   mention_type, 1 if repeat_enabled else 0, repeat_minutes, created_by,
                   next_notification.isoformat(), event_type, wizard_batch_id, instance_identifier, channel_name))
 
             notification_id = self.cursor.lastrowid
 
             if embed_data:
-                await self.save_notification_embed(notification_id, embed_data)
+                self._save_embed(notification_id, embed_data)
             if repeat_minutes == -1:
-                await self.save_notification_fixed(notification_id, selected_weekdays)
+                self._save_weekdays(notification_id, selected_weekdays)
 
             self.conn.commit()
 
-            # Notify schedule boards of new notification (skip if bulk creating)
             if not skip_board_update:
-                schedule_cog = self.bot.get_cog("NotificationSchedule")
-                if schedule_cog:
-                    await schedule_cog.on_notification_created(guild_id, channel_id)
+                await self._update_boards("created", guild_id, [channel_id])
 
             return notification_id
         except Exception as e:
@@ -567,142 +524,85 @@ class NotificationSystem(commands.Cog):
             print(f"Error saving notification: {e}")
             raise
 
-    async def update_notification(self, notification_id: int, hour: int, minute: int, timezone: str,
-                                  description: str, notification_type: int, mention_type: str,
+    async def update_notification(self, notification_id: int, start_date: datetime, hour: int, minute: int,
+                                  timezone: str, description: str, notification_type: int, mention_type: str,
                                   repeat_minutes: int = 0, selected_weekdays: list[int] = None,
                                   event_type: str = None, embed_data: dict = None,
-                                  instance_identifier: str = None, skip_board_update: bool = False,
-                                  start_date: datetime = None) -> bool:
-        """Update an existing notification"""
+                                  instance_identifier: str = None) -> bool:
+        """Update an existing notification. The caller updates the schedule boards."""
         try:
-            notification_description = description
-            if description.startswith("CUSTOM_TIMES:"):
-                notification_description = description
-            elif "EMBED_MESSAGE:" in description:
-                title = embed_data.get("title", "true") if embed_data else "true"
-                notification_description = f"EMBED_MESSAGE:{title}"
-            tz = get_timezone(timezone)
-
-            # If start_date is provided, use it as the base date (for wizard updates)
-            if start_date:
-                next_notification = tz.localize(start_date.replace(hour=hour, minute=minute, second=0, microsecond=0, tzinfo=None))
-            else:
-                # Fall back to existing behavior: keep current date, update time only
-                self.cursor.execute("SELECT next_notification FROM bear_notifications WHERE id = ?", (notification_id,))
-                row = self.cursor.fetchone()
-                if row:
-                    current_next = datetime.fromisoformat(row[0])
-                    next_notification = current_next.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                else:
-                    next_notification = datetime.now(tz).replace(hour=hour, minute=minute, second=0, microsecond=0)
+            next_notification = get_timezone(timezone).localize(
+                start_date.replace(hour=hour, minute=minute, second=0, microsecond=0, tzinfo=None))
             self.cursor.execute("""
                 UPDATE bear_notifications
                 SET hour = ?, minute = ?, timezone = ?, description = ?, notification_type = ?,
                     mention_type = ?, repeat_enabled = ?, repeat_minutes = ?, event_type = ?,
                     next_notification = ?, instance_identifier = ?
                 WHERE id = ?
-            """, (hour, minute, timezone, notification_description, notification_type,
+            """, (hour, minute, timezone, description, notification_type,
                   mention_type, 1 if repeat_minutes != 0 else 0, repeat_minutes, event_type,
                   next_notification.isoformat(), instance_identifier, notification_id))
             if embed_data:
                 self.cursor.execute("DELETE FROM bear_notification_embeds WHERE notification_id = ?", (notification_id,))
-                await self.save_notification_embed(notification_id, embed_data)
-            if repeat_minutes == -1 and selected_weekdays:
-                self.cursor.execute("DELETE FROM notification_days WHERE notification_id = ?", (notification_id,))
-                await self.save_notification_fixed(notification_id, selected_weekdays)
-            elif repeat_minutes != -1:
+                self._save_embed(notification_id, embed_data)
+            if repeat_minutes != -1 or selected_weekdays:
                 # Leaving weekday mode drops the day rows, or the startup repair migration re-enables them.
                 self.cursor.execute("DELETE FROM notification_days WHERE notification_id = ?", (notification_id,))
+            if repeat_minutes == -1 and selected_weekdays:
+                self._save_weekdays(notification_id, selected_weekdays)
             self.conn.commit()
-            if not skip_board_update:
-                schedule_cog = self.bot.get_cog("NotificationSchedule")
-                if schedule_cog:
-                    self.cursor.execute("SELECT guild_id, channel_id FROM bear_notifications WHERE id = ?", (notification_id,))
-                    row = self.cursor.fetchone()
-                    if row:
-                        await schedule_cog.on_notification_created(row[0], row[1])
             return True
         except Exception as e:
             logger.error(f"Error updating notification: {e}")
             print(f"Error updating notification: {e}")
             return False
 
-    async def save_notification_embed(self, notification_id: int, embed_data: dict) -> bool:
+    def _save_embed(self, notification_id: int, embed_data: dict):
         try:
-            self.cursor.execute("""
-                INSERT INTO bear_notification_embeds 
-                (notification_id, title, description, color, image_url, thumbnail_url, footer, author, mention_message)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                notification_id,
-                embed_data.get('title'),
-                embed_data.get('description'),
-                int(embed_data.get('color', discord.Color.blue().value)),
-                embed_data.get('image_url'),
-                embed_data.get('thumbnail_url'),
-                embed_data.get('footer'),
-                embed_data.get('author'),
-                embed_data.get('mention_message')
-            ))
+            values = {name: embed_data.get(name) for name in EMBED_FIELDS}
+            values["color"] = int(embed_data.get("color", discord.Color.blue().value))
+            self.cursor.execute(
+                f"INSERT INTO bear_notification_embeds (notification_id, {', '.join(values)}) "
+                f"VALUES ({', '.join('?' * (len(values) + 1))})", (notification_id, *values.values()))
             self.conn.commit()
-            return True
         except Exception as e:
             logger.error(f"Error saving embed: {e}")
             print(f"Error saving embed: {e}")
-            return False
 
-    async def save_notification_fixed(self, notification_id: int, weekdays: list[int]):
+    def _save_weekdays(self, notification_id: int, weekdays: list[int]):
+        if not weekdays:
+            raise ValueError("Weekdays list is empty")
+        self.cursor.execute("INSERT INTO notification_days (notification_id, weekday) VALUES (?, ?)",
+                            (notification_id, "|".join(map(str, sorted(weekdays)))))
+
+    def _load_embed(self, notification_id: int) -> dict | None:
         try:
-            if not weekdays:
-                raise ValueError("Weekdays list is empty")
-
-            sorted_days = sorted(weekdays)
-            weekday = "|".join(str(d) for d in sorted_days)
-
-            self.cursor.execute("""
-                INSERT INTO notification_days (notification_id, weekday)
-                VALUES (?, ?)
-            """, (notification_id, weekday))
-
-            self.conn.commit()
-        except Exception as e:
-            logger.error(f"Error saving fixed weekdays: {e}")
-            print(f"Error saving fixed weekdays: {e}")
-            raise
-
-    async def get_notification_embed(self, notification_id: int) -> dict:
-        try:
-            self.cursor.execute("""
-                SELECT title, description, color, image_url, thumbnail_url, footer, author, mention_message
-                FROM bear_notification_embeds 
-                WHERE notification_id = ?
-            """, (notification_id,))
-
-            result = self.cursor.fetchone()
-            if result:
-                return {
-                    'title': result[0],
-                    'description': result[1],
-                    'color': result[2],
-                    'image_url': result[3],
-                    'thumbnail_url': result[4],
-                    'footer': result[5],
-                    'author': result[6],
-                    'mention_message': result[7]
-                }
-            return None
+            self.cursor.execute(f"SELECT {', '.join(EMBED_FIELDS)} FROM bear_notification_embeds "
+                                "WHERE notification_id = ?", (notification_id,))
+            row = self.cursor.fetchone()
+            return dict(zip(EMBED_FIELDS, row)) if row else None
         except Exception as e:
             logger.error(f"Error getting embed: {e}")
             print(f"Error getting embed: {e}")
             return None
+
+    async def _delete_sent_message(self, channel, history_id: int, message_id: int):
+        """Deletes a sent message. It counts as deleted even when Discord refuses."""
+        try:
+            if channel:
+                message = await channel.fetch_message(message_id)
+                await message.delete()
+        except discord.HTTPException:
+            pass
+        finally:
+            self.cursor.execute("UPDATE notification_history SET deleted_at = ? WHERE id = ?",
+                                (datetime.now(pytz.UTC).isoformat(), history_id))
 
     async def check_message_deletions(self):
         """Background task to delete messages when their scheduled time arrives"""
         await self.bot.wait_until_ready()
         while not self.bot.is_closed():
             try:
-                now = datetime.now(pytz.UTC)
-
                 # Find messages ready to delete
                 self.cursor.execute("""
                     SELECT id, message_id, channel_id
@@ -711,30 +611,14 @@ class NotificationSystem(commands.Cog):
                       AND scheduled_delete_at <= ?
                       AND deleted_at IS NULL
                       AND message_id IS NOT NULL
-                """, (now.isoformat(),))
+                """, (datetime.now(pytz.UTC).isoformat(),))
 
-                rows = self.cursor.fetchall()
-
-                for history_id, message_id, channel_id in rows:
+                for history_id, message_id, channel_id in self.cursor.fetchall():
                     try:
-                        channel = self.bot.get_channel(channel_id)
-                        if channel:
-                            try:
-                                msg = await channel.fetch_message(message_id)
-                                await msg.delete()
-                            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                                # Message already deleted, no permission, or other error
-                                pass
+                        await self._delete_sent_message(self.bot.get_channel(channel_id), history_id, message_id)
                     except Exception as e:
                         logger.error(f"Error deleting message {message_id}: {e}")
                         print(f"Error deleting message {message_id}: {e}")
-                    finally:
-                        # Mark as deleted regardless
-                        self.cursor.execute("""
-                            UPDATE notification_history
-                            SET deleted_at = ?
-                            WHERE id = ?
-                        """, (now.isoformat(), history_id))
 
                 self.conn.commit()
 
@@ -748,7 +632,6 @@ class NotificationSystem(commands.Cog):
         await self.bot.wait_until_ready()
         while not self.bot.is_closed():
             try:
-
                 self.cursor.execute("""
                     SELECT id, guild_id, channel_id, hour, minute, timezone, description,
                            notification_type, mention_type, repeat_enabled, repeat_minutes,
@@ -757,17 +640,13 @@ class NotificationSystem(commands.Cog):
                     FROM bear_notifications
                     WHERE is_enabled = 1 AND next_notification IS NOT NULL
                 """)
-                notifications = self.cursor.fetchall()
-
-                now = datetime.now(pytz.UTC)
-                for notification in notifications:
+                for notification in self.cursor.fetchall():
                     try:
                         with use_guild_theme(notification[1]):
                             await self.process_notification(notification)
                     except Exception as e:
                         logger.error(f"Error processing notification {notification[0]}: {e}")
                         print(f"Error processing notification {notification[0]}: {e}")
-                        continue
 
             except Exception as e:
                 logger.error(f"Error in notification checker: {e}")
@@ -783,10 +662,7 @@ class NotificationSystem(commands.Cog):
             WHERE guild_id = ?
         """, (guild_id,))
         row = self.cursor.fetchone()
-        if row:
-            return (bool(row[0]), row[1])
-        # Default if not found
-        return (True, 60)
+        return (bool(row[0]), row[1]) if row else (True, 60)
 
     def set_guild_deletion_settings(self, guild_id: int, enabled: bool, delay_minutes: int):
         self.cursor.execute("""
@@ -801,38 +677,17 @@ class NotificationSystem(commands.Cog):
                               custom_delete_delay: int, notification_times: list, current_time: int,
                               sent_at: datetime) -> datetime | None:
         """Calculate when to delete a message. Returns None for non-last notifications."""
-        is_last = (current_time == min(notification_times))
+        if current_time != min(notification_times):
+            return None  # deleted when the next one is sent
 
-        if not is_last:
-            # Non-last notifications will be deleted when next one is sent
+        deletion_enabled, default_delay = self.get_guild_deletion_settings(guild_id)
+        if not deletion_enabled:
             return None
 
-        # This is the last notification - calculate delete time
-        deletion_enabled, default_delay = self.get_guild_deletion_settings(guild_id)
-
-        if not deletion_enabled:
-            return None  # Deletion disabled
-
-        # Determine delay in minutes
-        delay_minutes = None
-
-        # 1. Check for per-notification custom delay
-        if custom_delete_delay is not None:
-            delay_minutes = custom_delete_delay
-        # 2. Check for event type duration
-        elif event_type:
-            from .notification_event_types import get_event_config
-            event_config = get_event_config(event_type)
-            if event_config:
-                event_duration = event_config.get("duration_minutes", default_delay)
-                # If event has 0 duration (like Daily Reset), use default delay instead
-                delay_minutes = event_duration if event_duration > 0 else default_delay
-            else:
-                delay_minutes = default_delay
-        # 3. Fall back to guild default
-        else:
-            delay_minutes = default_delay
-
+        delay_minutes = custom_delete_delay
+        if delay_minutes is None:
+            # Events without a duration (custom ones and Daily Reset) use the default delay
+            delay_minutes = (get_event_config(event_type) or {}).get("duration_minutes") or default_delay
         return sent_at + timedelta(minutes=delay_minutes)
 
     async def store_message_for_deletion(self, notification_id: int, notification_time: int,
@@ -860,9 +715,8 @@ class NotificationSystem(commands.Cog):
             if not channel:
                 return
 
-            # Find messages that should be deleted on next notification (scheduled_delete_at IS NULL)
+            notification_ids = [notification_id]
             if event_type and instance_identifier:
-                # Get sibling notification IDs (same event_type, same channel, different instance)
                 self.cursor.execute("""
                     SELECT id FROM bear_notifications
                     WHERE channel_id = ?
@@ -870,44 +724,19 @@ class NotificationSystem(commands.Cog):
                       AND instance_identifier != ?
                       AND is_enabled = 1
                 """, (channel_id, event_type, instance_identifier))
-                sibling_ids = [row[0] for row in self.cursor.fetchall()]
+                notification_ids += [row[0] for row in self.cursor.fetchall()]
 
-                # Include current notification + siblings
-                all_notification_ids = [notification_id] + sibling_ids
-                placeholders = ','.join('?' * len(all_notification_ids))
-
-                self.cursor.execute(f"""
-                    SELECT id, message_id FROM notification_history
-                    WHERE notification_id IN ({placeholders})
-                      AND scheduled_delete_at IS NULL
-                      AND deleted_at IS NULL
-                      AND message_id IS NOT NULL
-                """, all_notification_ids)
-            else:
-                # For non-multi-instance events
-                self.cursor.execute("""
-                    SELECT id, message_id FROM notification_history
-                    WHERE notification_id = ?
-                      AND scheduled_delete_at IS NULL
-                      AND deleted_at IS NULL
-                      AND message_id IS NOT NULL
-                """, (notification_id,))
-
-            rows = self.cursor.fetchall()
-            for history_id, message_id in rows:
-                try:
-                    msg = await channel.fetch_message(message_id)
-                    await msg.delete()
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
-                    # Message already deleted, no permission, or other error
-                    pass
-                finally:
-                    # Mark as deleted regardless
-                    self.cursor.execute("""
-                        UPDATE notification_history
-                        SET deleted_at = ?
-                        WHERE id = ?
-                    """, (datetime.now(pytz.UTC).isoformat(), history_id))
+            # Messages without a delete time stay until the next notification
+            placeholders = ','.join('?' * len(notification_ids))
+            self.cursor.execute(f"""
+                SELECT id, message_id FROM notification_history
+                WHERE notification_id IN ({placeholders})
+                  AND scheduled_delete_at IS NULL
+                  AND deleted_at IS NULL
+                  AND message_id IS NOT NULL
+            """, notification_ids)
+            for history_id, message_id in self.cursor.fetchall():
+                await self._delete_sent_message(channel, history_id, message_id)
 
             self.conn.commit()
         except Exception as e:
@@ -916,465 +745,172 @@ class NotificationSystem(commands.Cog):
 
     def _notification_weekdays(self, notification_id):
         self.cursor.execute("SELECT weekday FROM notification_days WHERE notification_id = ?", (notification_id,))
-        weekdays = set()
-        for row in self.cursor.fetchall():
-            weekdays.update(int(p) for p in row[0].split('|') if p)
-        return weekdays
+        return {int(day) for (days,) in self.cursor.fetchall() for day in days.split('|') if day}
+
+    def _next_after_missed(self, notification_id, next_time: datetime, now: datetime, hour: int, minute: int, tz,
+                           repeat_enabled, repeat_minutes) -> datetime:
+        """The next event time of a notification whose event time is in the past."""
+        if repeat_enabled:
+            if repeat_minutes == -1:
+                weekdays = self._notification_weekdays(notification_id)
+                return next_weekday_time(now, weekdays, hour, minute, tz) or next_time
+            if isinstance(repeat_minutes, int) and repeat_minutes > 0:
+                minutes_late = (now - next_time).total_seconds() / 60
+                return next_time + timedelta(minutes=repeat_minutes * (int(minutes_late / repeat_minutes) + 1))
+        elif repeat_minutes == 0:
+            next_time = next_time.replace(year=now.year, month=now.month, day=now.day)
+            if next_time < now:
+                next_time += timedelta(days=1)
+        return next_time
+
+    def _sent_recently(self, notification_id, notify_time: int) -> bool:
+        # sent_at is stored as UTC wall time - compare in UTC, not the notification's timezone.
+        thirty_seconds_ago = (datetime.now(pytz.UTC) - timedelta(seconds=30)).strftime('%Y-%m-%d %H:%M:%S')
+        self.cursor.execute("""
+            SELECT 1 FROM notification_history
+            WHERE notification_id = ?
+            AND notification_time = ?
+            AND sent_at >= ?
+        """, (notification_id, notify_time, thirty_seconds_ago))
+        return self.cursor.fetchone() is not None
+
+    async def _send_messages(self, channel, notification_id, description: str, event_type: str | None,
+                             instance_identifier: str | None, mention: str, fill, starts_in: str) -> list[int]:
+        """Sends a notification. Returns the IDs of its messages."""
+        sent_message_ids = []
+
+        async def send(*args, **kwargs):
+            sent_message_ids.append((await channel.send(*args, **kwargs)).id)
+
+        if "EMBED_MESSAGE:" not in description:
+            if description.startswith("CUSTOM_TIMES:") and "|" in description:
+                description = description.partition("|")[2]
+            text = description.removeprefix("PLAIN_MESSAGE:")
+            message = fill(text)
+            await send(message if message != text else f"{mention} ⏰ **{text}**{starts_in}")
+            return sent_message_ids
+
+        parts = self._load_embed(notification_id)
+        if not parts:
+            return sent_message_ids
+
+        def report(e):
+            logger.error(f"Error creating embed: {e}")
+            print(f"Error creating embed: {e}")
+        plain_text = f"{mention} ⏰ **Error sending embed notification**{starts_in}"
+        try:
+            embed = _build_embed(
+                parts, parts["description"] or get_instance_defaults(event_type).get(instance_identifier), fill)
+            if mention:
+                above = parts["mention_message"]
+                if above:
+                    await send(fill(above) if "@tag" in above or "{tag}" in above else f"{mention} {fill(above)}")
+                else:
+                    await send(f"{mention} {embed.title}" if embed.title else mention)
+            await send(embed=embed)
+        except Exception as e:
+            report(e)
+            try:
+                await send(plain_text)
+            except Exception as e:  # one more try, so the reminder isn't lost
+                report(e)
+                await send(plain_text)
+        return sent_message_ids
 
     async def process_notification(self, notification):
-        id = None  # Initialize to avoid UnboundLocalError in exception handler
+        (id, guild_id, channel_id, hour, minute, timezone, description,
+         notification_type, mention_type, repeat_enabled, repeat_minutes,
+         _, _, _, _, next_notification, event_type, instance_identifier, custom_delete_delay_minutes) = notification
         try:
-            (id, guild_id, channel_id, hour, minute, timezone, description,
-             notification_type, mention_type, repeat_enabled, repeat_minutes,
-             is_enabled, created_at, created_by, last_notification,
-             next_notification, event_type, instance_identifier, custom_delete_delay_minutes) = notification
-
-            if not is_enabled:
-                return
-
             tz = get_timezone(timezone)
             now = datetime.now(tz)
             next_time = datetime.fromisoformat(next_notification)
 
             if next_time < now:
-                if repeat_enabled:
-                    if isinstance(repeat_minutes, int) and repeat_minutes > 0:
-                        # Handle repeated notifications: Move next_time forward by missed intervals
-                        time_diff = (now - next_time).total_seconds() / 60
-                        periods_passed = int(time_diff / repeat_minutes) + 1
-                        next_time = next_time + timedelta(minutes=repeat_minutes * periods_passed)
-
-                    elif repeat_minutes == -1:
-                        weekdays = self._notification_weekdays(id)
-                        next_time = next_weekday_time(now, weekdays, hour, minute, tz) or next_time
-
-                elif repeat_minutes == 0:
-                    # Handle non-repeating notifications: Keep time, but set date to today
-                    next_time = next_time.replace(year=now.year, month=now.month, day=now.day)
-
-                    # If the updated time is still in the past, move it to tomorrow
-                    if next_time < now:
-                        next_time = next_time + timedelta(days=1)
-
-                self.cursor.execute("""
-                    UPDATE bear_notifications 
-                    SET next_notification = ? 
-                    WHERE id = ?
-                """, (next_time.isoformat(), id))
+                next_time = self._next_after_missed(id, next_time, now, hour, minute, tz, repeat_enabled, repeat_minutes)
+                self.cursor.execute("UPDATE bear_notifications SET next_notification = ? WHERE id = ?",
+                                    (next_time.isoformat(), id))
                 self.conn.commit()
                 return
 
-            time_until = next_time - now
-            minutes_until = time_until.total_seconds() / 60
+            minutes_until = (next_time - now).total_seconds() / 60
+            notification_times = _send_times(notification_type, description)
+            current_time = next((minutes for minutes in notification_times if abs(minutes_until - minutes) < 0.1), None)
+            if current_time is None or self._sent_recently(id, current_time):
+                return
+            if notification_type == CUSTOM_TIMES:
+                description = description.split("|")[1]
 
-            if time_until.total_seconds() < -0.1:
+            # Resolve the channel only now, when we are actually about to send.
+            channel = await self._resolve_send_channel(channel_id)
+            if channel is None:
                 return
 
-            notification_times = []
+            # Recent Forbidden send: skip re-sends until the next confirmation window.
+            fb_state = self.send_forbidden_state.get(channel_id)
+            if fb_state and time.time() - fb_state['last'] < self.CHANNEL_CONFIRM_INTERVAL:
+                return
 
-            if notification_type == 1:
-                notification_times = [30, 10, 5, 0]
-            elif notification_type == 2:
-                notification_times = [10, 5, 0]
-            elif notification_type == 3:
-                notification_times = [5, 0]
-            elif notification_type == 4:
-                notification_times = [5]
-            elif notification_type == 5:
-                notification_times = [0]
-            elif notification_type == 6:
-                if description.startswith("CUSTOM_TIMES:"):
-                    times_str = description.split("CUSTOM_TIMES:")[1].split("|")[0]
-                    if ',' in times_str:
-                        notification_times = [int(t.strip()) for t in times_str.split(',')]
-                    else:
-                        notification_times = [int(t.strip()) for t in times_str.split('-')]
-                    description = description.split("|")[1]
+            await self.delete_previous_notifications(id, channel_id, event_type, instance_identifier)
 
-            should_notify = False
-            current_time = None
+            mention = await _mention_text(channel.guild, mention_type)
+            rounded_time = round(minutes_until)
+            time_text = _time_left_text(rounded_time)
+            start = next_time.astimezone(tz)
 
-            for notify_time in notification_times:
-                time_diff = abs(minutes_until - notify_time)
-                if time_diff < 0.1:
-                    # sent_at is stored as UTC wall time - compare in UTC, not the notification's timezone.
-                    thirty_seconds_ago = (datetime.now(pytz.UTC) - timedelta(seconds=30)).strftime('%Y-%m-%d %H:%M:%S')
+            def fill(text: str) -> str:
+                return fill_marks(text, event_type, start, time_text, mention)
+            sent_message_ids = await self._send_messages(
+                channel, id, description, event_type, instance_identifier, mention, fill,
+                f" will start in **{time_text}**!" if rounded_time > 0 else "")
 
-                    self.cursor.execute("""
-                        SELECT COUNT(*) FROM notification_history 
-                        WHERE notification_id = ? 
-                        AND notification_time = ? 
-                        AND sent_at >= ?
-                    """, (id, notify_time, thirty_seconds_ago))
-
-                    count = self.cursor.fetchone()[0]
-                    if count == 0:
-                        should_notify = True
-                        current_time = notify_time
-                    break
-
-            if should_notify:
-                # Resolve the channel only now, when we are actually about to send.
-                channel = await self._resolve_send_channel(channel_id)
-                if channel is None:
-                    return
-
-                # Recent Forbidden send: skip re-sends until the next confirmation window.
-                fb_state = self.send_forbidden_state.get(channel_id)
-                if fb_state and time.time() - fb_state['last'] < self.CHANNEL_CONFIRM_INTERVAL:
-                    return
-
-                # Delete previous notifications before sending new ones
-                await self.delete_previous_notifications(id, channel_id, event_type, instance_identifier)
-
-                # Track message IDs for deletion
-                sent_message_ids = []
-
-                mention_text = ""
-                if mention_type == "everyone":
-                    mention_text = "@everyone"
-                elif mention_type.startswith("role_"):
-                    role_id = int(mention_type.split("_")[1])
-                    role = channel.guild.get_role(role_id)
-                    if role:
-                        mention_text = role.mention
-                    else:
-                        mention_text = f"Role {role_id}"
-                elif mention_type.startswith("member_"):
-                    member_id = int(mention_type.split("_")[1])
-                    member = channel.guild.get_member(member_id)
-                    if member is None:
-                        try:
-                            member = await channel.guild.fetch_member(member_id)
-                        except (discord.NotFound, discord.HTTPException):
-                            member = None
-                    if member:
-                        mention_text = member.mention
-                    else:
-                        mention_text = f"Member {member_id}"
-
-                rounded_time = round(minutes_until)
-
-                if rounded_time == 1:
-                    time_unit = "minute"
-                elif rounded_time < 60:
-                    time_unit = "minutes"
-                elif rounded_time == 60:
-                    rounded_time = 1
-                    time_unit = "hour"
-                elif rounded_time < 1440:
-                    rounded_time = round(rounded_time / 60)
-                    time_unit = "hours"
-                elif rounded_time == 1440:
-                    rounded_time = 1
-                    time_unit = "day"
-                else:
-                    rounded_time = round(rounded_time / 1440)
-                    time_unit = "days"
-
-                time_text = f"{rounded_time} {time_unit}"
-
-                # Calculate event name, date, and time placeholders
-                event_name = event_type if event_type else "Event"
-
-                # Get event emoji from event_types config
-                event_emoji = ""
-                if event_type:
-                    from .notification_event_types import get_event_icon
-                    event_emoji = get_event_icon(event_type)
-
-                # Format event time in user's timezone
-                event_datetime = next_time.astimezone(tz)
-                event_time = event_datetime.strftime("%H:%M")
-
-                # Format event date as "MMM DD" (e.g., "Nov 15")
-                event_date = event_datetime.strftime("%b %d")
-
-                if "EMBED_MESSAGE:" in description:
-                    try:
-                        embed_data = await self.get_notification_embed(id)
-
-                        if embed_data:
-                            try:
-                                embed = discord.Embed()
-
-                                try:
-                                    color_value = embed_data.get("color")
-                                    if color_value is not None and str(color_value).strip() != '':
-                                        embed.color = int(color_value)
-                                    else:
-                                        embed.color = discord.Color.blue()
-                                except (ValueError, TypeError):
-                                    embed.color = discord.Color.blue()
-
-                                title = embed_data.get("title", "")
-                                if title and isinstance(title, str):
-                                    title = title.replace("%t", time_text)
-                                    title = title.replace("{time}", time_text)
-                                    title = title.replace("%n", event_name)
-                                    title = title.replace("%e", event_time)
-                                    title = title.replace("%d", event_date)
-                                    title = title.replace("%i", event_emoji)
-                                    if "@tag" in title or "{tag}" in title:
-                                        title = title.replace("@tag", mention_text)
-                                        title = title.replace("{tag}", mention_text)
-                                    embed.title = title
-
-                                embed_description = embed_data.get("description", "")
-
-                                # Fall back to the instance default only when nothing is stored
-                                if not embed_description and event_type and instance_identifier:
-                                    from .notification_event_types import get_instance_defaults
-                                    embed_description = get_instance_defaults(event_type).get(instance_identifier)
-
-                                if embed_description and isinstance(embed_description, str):
-                                    embed_description = embed_description.replace("%t", time_text)
-                                    embed_description = embed_description.replace("{time}", time_text)
-                                    embed_description = embed_description.replace("%n", event_name)
-                                    embed_description = embed_description.replace("%e", event_time)
-                                    embed_description = embed_description.replace("%d", event_date)
-                                    embed_description = embed_description.replace("%i", event_emoji)
-                                    if "@tag" in embed_description or "{tag}" in embed_description:
-                                        embed_description = embed_description.replace("@tag", mention_text)
-                                        embed_description = embed_description.replace("{tag}", mention_text)
-                                    embed.description = embed_description
-
-                                image_url = embed_data.get("image_url", "")
-                                if image_url and isinstance(image_url,
-                                                            str) and image_url.strip() and image_url.startswith(
-                                        ('http://', 'https://')):
-                                    embed.set_image(url=image_url)
-
-                                thumbnail_url = embed_data.get("thumbnail_url", "")
-                                if thumbnail_url and isinstance(thumbnail_url,
-                                                                str) and thumbnail_url.strip() and thumbnail_url.startswith(
-                                        ('http://', 'https://')):
-                                    embed.set_thumbnail(url=thumbnail_url)
-
-                                footer_text = embed_data.get("footer", "")
-                                if footer_text and isinstance(footer_text, str):
-                                    footer_text = footer_text.replace("%t", time_text)
-                                    footer_text = footer_text.replace("{time}", time_text)
-                                    footer_text = footer_text.replace("%n", event_name)
-                                    footer_text = footer_text.replace("%e", event_time)
-                                    footer_text = footer_text.replace("%d", event_date)
-                                    footer_text = footer_text.replace("%i", event_emoji)
-                                    if "@tag" in footer_text or "{tag}" in footer_text:
-                                        footer_text = footer_text.replace("@tag", mention_text)
-                                        footer_text = footer_text.replace("{tag}", mention_text)
-                                    embed.set_footer(text=footer_text)
-
-                                author_text = embed_data.get("author", "")
-                                if author_text and isinstance(author_text, str):
-                                    author_text = author_text.replace("%t", time_text)
-                                    author_text = author_text.replace("{time}", time_text)
-                                    author_text = author_text.replace("%n", event_name)
-                                    author_text = author_text.replace("%e", event_time)
-                                    author_text = author_text.replace("%d", event_date)
-                                    author_text = author_text.replace("%i", event_emoji)
-                                    if "@tag" in author_text or "{tag}" in author_text:
-                                        author_text = author_text.replace("@tag", mention_text)
-                                        author_text = author_text.replace("{tag}", mention_text)
-                                    embed.set_author(name=author_text)
-
-                                if embed.to_dict():
-                                    if mention_text:
-                                        mention_message = embed_data.get("mention_message", "")
-                                        if mention_message:
-                                            if "@tag" in mention_message or "{tag}" in mention_message:
-                                                mention_message = mention_message.replace("@tag", mention_text)
-                                                mention_message = mention_message.replace("{tag}", mention_text)
-                                            else:
-                                                mention_message = f"{mention_text} {mention_message}"
-                                            mention_message = mention_message.replace("%t", time_text)
-                                            mention_message = mention_message.replace("{time}", time_text)
-                                            mention_message = mention_message.replace("%n", event_name)
-                                            mention_message = mention_message.replace("%e", event_time)
-                                            mention_message = mention_message.replace("%d", event_date)
-                                            mention_message = mention_message.replace("%i", event_emoji)
-                                            msg = await channel.send(mention_message)
-                                            sent_message_ids.append(msg.id)
-                                        else:  # Fallback: auto-generate from embed title
-                                            if embed.title:
-                                                mention_message = f"{mention_text} {embed.title}"
-                                            else:  # Fallback to bare mention if no title for some reason
-                                                mention_message = mention_text
-                                            msg = await channel.send(mention_message)
-                                            sent_message_ids.append(msg.id)
-                                    msg = await channel.send(embed=embed)
-                                    sent_message_ids.append(msg.id)
-                                else:
-                                    if rounded_time > 0:
-                                        msg = await channel.send(
-                                            f"{mention_text} ⏰ **Notification** will start in **{time_text}**!")
-                                    else:
-                                        msg = await channel.send(f"{mention_text} ⏰ **Notification**")
-                                    sent_message_ids.append(msg.id)
-                            except Exception as e:
-                                logger.error(f"Error creating embed: {e}")
-                                print(f"Error creating embed: {e}")
-                                if rounded_time > 0:
-                                    msg = await channel.send(
-                                        f"{mention_text} ⏰ **Error sending embed notification** will start in **{time_text}**!")
-                                else:
-                                    msg = await channel.send(f"{mention_text} ⏰ **Error sending embed notification**")
-                                sent_message_ids.append(msg.id)
-                    except Exception as e:
-                        logger.error(f"Error creating embed: {e}")
-                        print(f"Error creating embed: {e}")
-                        if rounded_time > 0:
-                            msg = await channel.send(
-                                f"{mention_text} ⏰ **Error sending embed notification** will start in **{time_text}**!")
-                        else:
-                            msg = await channel.send(f"{mention_text} ⏰ **Error sending embed notification**")
-                        sent_message_ids.append(msg.id)
-                else:
-                    actual_description = description
-                    if description.startswith("CUSTOM_TIMES:"):
-                        parts = description.split("|", 1)
-                        if len(parts) > 1:
-                            actual_description = parts[1]
-
-                    if actual_description.startswith("PLAIN_MESSAGE:"):
-                        actual_description = actual_description.replace("PLAIN_MESSAGE:", "", 1)
-
-                    if "@tag" in actual_description or "{tag}" in actual_description or "%t" in actual_description or "{time}" in actual_description or "%n" in actual_description or "%e" in actual_description or "%d" in actual_description or "%i" in actual_description:
-                        message = actual_description
-                        if "@tag" in message or "{tag}" in message:
-                            message = message.replace("@tag", mention_text)
-                            message = message.replace("{tag}", mention_text)
-                        if "%t" in message:
-                            message = message.replace("%t", time_text)
-                        if "{time}" in message:
-                            message = message.replace("{time}", time_text)
-                        if "%n" in message:
-                            message = message.replace("%n", event_name)
-                        if "%e" in message:
-                            message = message.replace("%e", event_time)
-                        if "%d" in message:
-                            message = message.replace("%d", event_date)
-                        if "%i" in message:
-                            message = message.replace("%i", event_emoji)
-                        msg = await channel.send(message)
-                        sent_message_ids.append(msg.id)
-                    else:
-                        if rounded_time > 0:
-                            msg = await channel.send(
-                                f"{mention_text} ⏰ **{actual_description}** will start in **{time_text}**!")
-                        else:
-                            msg = await channel.send(f"{mention_text} ⏰ **{actual_description}**")
-                        sent_message_ids.append(msg.id)
-
-                # Sends succeeded: clear Forbidden confirmations and refresh the last-known channel name.
-                self.send_forbidden_state.pop(channel_id, None)
-                channel_name = getattr(channel, "name", None)
-                if channel_name:
-                    self.cursor.execute(
-                        "UPDATE bear_notifications SET channel_name = ? "
-                        "WHERE id = ? AND (channel_name IS NULL OR channel_name != ?)",
-                        (channel_name, id, channel_name),
-                    )
-
-                # Calculate when to delete messages
-                scheduled_delete_at = self.calculate_delete_time(
-                    guild_id, event_type, custom_delete_delay_minutes,
-                    notification_times, current_time, now
+            # Sends succeeded: clear Forbidden confirmations and refresh the last-known channel name.
+            self.send_forbidden_state.pop(channel_id, None)
+            channel_name = getattr(channel, "name", None)
+            if channel_name:
+                self.cursor.execute(
+                    "UPDATE bear_notifications SET channel_name = ? "
+                    "WHERE id = ? AND (channel_name IS NULL OR channel_name != ?)",
+                    (channel_name, id, channel_name),
                 )
 
-                # Store each sent message for deletion
-                for message_id in sent_message_ids:
-                    await self.store_message_for_deletion(
-                        id, current_time, channel_id, message_id, scheduled_delete_at
-                    )
+            scheduled_delete_at = self.calculate_delete_time(
+                guild_id, event_type, custom_delete_delay_minutes,
+                notification_times, current_time, now
+            )
+            for message_id in sent_message_ids:
+                await self.store_message_for_deletion(
+                    id, current_time, channel_id, message_id, scheduled_delete_at
+                )
 
-                self.cursor.execute("""
-                    UPDATE bear_notifications 
-                    SET last_notification = ? 
-                    WHERE id = ?
-                """, (now.isoformat(), id))
+            self.cursor.execute("UPDATE bear_notifications SET last_notification = ? WHERE id = ?", (now.isoformat(), id))
 
-                # Handle notification disabling for non-repeating notifications
-                should_disable = False
-                if not repeat_enabled and current_time == min(notification_times):
-                    should_disable = True
-                elif rounded_time == 0 and not repeat_enabled:
-                    should_disable = True
-
-                if should_disable:
-                    # Build informative message
-                    event_display = event_type if event_type else "Custom"
-                    time_str = f"{hour:02d}:{minute:02d}"
-                    desc_preview = description[:50] + "..." if len(description) > 50 else description
-                    if "EMBED_MESSAGE:" in desc_preview:
-                        desc_preview = "Embed notification"
-                    elif desc_preview.startswith("CUSTOM_TIMES:"):
-                        parts = desc_preview.split("|", 1)
-                        if len(parts) > 1:
-                            desc_preview = parts[1][:50]
-
-                    logger.info(f"Notification {id} - {event_display} {time_str} ({desc_preview}) was disabled since it is not set to repeat")
-
-                    self.cursor.execute("""
-                        UPDATE bear_notifications
-                        SET is_enabled = 0
-                        WHERE id = ?
-                    """, (id,))
-
-                elif rounded_time == 0 and repeat_enabled:
-                    if isinstance(repeat_minutes, int) and repeat_minutes > 0:
-                        current_next = datetime.fromisoformat(next_notification)
-                        next_time = current_next + timedelta(minutes=repeat_minutes)
-
-                    elif repeat_minutes == -1:
+            if repeat_enabled:
+                if rounded_time == 0:
+                    if repeat_minutes == -1:
                         weekdays = self._notification_weekdays(id)
                         next_time = next_weekday_time(max(now, next_time), weekdays, hour, minute, tz) or next_time
+                    elif isinstance(repeat_minutes, int) and repeat_minutes > 0:
+                        next_time += timedelta(minutes=repeat_minutes)
+                    self.cursor.execute("UPDATE bear_notifications SET next_notification = ? WHERE id = ?",
+                                        (next_time.isoformat(), id))
+            elif rounded_time == 0 or current_time == min(notification_times):
+                desc_preview = "Embed notification" if "EMBED_MESSAGE:" in description else \
+                    description[:50] + ("..." if len(description) > 50 else "")
+                logger.info(f"Notification {id} - {event_type or 'Custom'} {hour:02d}:{minute:02d} ({desc_preview}) "
+                            "was disabled since it is not set to repeat")
+                self.cursor.execute("UPDATE bear_notifications SET is_enabled = 0 WHERE id = ?", (id,))
 
-                    self.cursor.execute("""
-                        UPDATE bear_notifications
-                        SET next_notification = ?
-                        WHERE id = ?
-                    """, (next_time.isoformat(), id))
-
-                self.conn.commit()
-
-                # Notify schedule boards after sending notification
-                schedule_cog = self.bot.get_cog("NotificationSchedule")
-                if schedule_cog:
-                    await schedule_cog.on_notification_sent(guild_id, channel_id)
+            self.conn.commit()
+            await self._update_boards("sent", guild_id, [channel_id])
 
         except discord.Forbidden:
             # Send permission lost on a cached channel: quarantine instead of retrying forever.
             await self._handle_send_forbidden(channel_id)
         except Exception as e:
-            notif_id = id if id is not None else "unknown"
-            error_msg = f"[ERROR] Error processing notification {notif_id}: {str(e)}\nType: {type(e)}\nTrace: {traceback.format_exc()}"
+            error_msg = f"[ERROR] Error processing notification {id}: {str(e)}\nType: {type(e)}\nTrace: {traceback.format_exc()}"
             logger.error(error_msg)
             print(error_msg)
-
-    async def delete_notification(self, notification_id):
-        try:
-            # Ensure we're using the same connection as toggle_notification
-            self.cursor.execute("""SELECT id, guild_id, channel_id FROM bear_notifications WHERE id = ?""", (notification_id,))
-            result = self.cursor.fetchone()
-            if not result:
-                return False  # If the notification doesn't exist, return False
-
-            notif_id, guild_id, channel_id = result
-
-            # If the notification exists, proceed to delete
-            self.cursor.execute("""DELETE FROM bear_notifications WHERE id = ?""", (notification_id,))
-            self.conn.commit()  # Commit the changes using the same connection as toggle_notification
-
-            # Notify schedule boards of deletion
-            schedule_cog = self.bot.get_cog("NotificationSchedule")
-            if schedule_cog:
-                await schedule_cog.on_notification_deleted(guild_id, channel_id)
-
-            return True
-        except Exception as e:
-            logger.error(f"Error deleting notification {notification_id}: {e}")
-            print(f"[ERROR] Error deleting notification {notification_id}: {e}")
-            return False
 
     async def delete_notifications(self, guild_id: int, notification_ids: list) -> "int | None":
         """Deletes the given notifications of one server. Returns how many, or None on a database error."""
@@ -1391,22 +927,17 @@ class NotificationSystem(commands.Cog):
             logger.error(f"Error deleting notifications {notification_ids}: {e}")
             return None
 
-        schedule_cog = self.bot.get_cog("NotificationSchedule")
-        if rows and schedule_cog:
-            await schedule_cog.on_notifications_deleted(guild_id, sorted({row[1] for row in rows}))
+        if rows:
+            await self._update_boards("deleted", guild_id, sorted({row[1] for row in rows}))
         return len(rows)
 
     async def toggle_notification(self, notification_id: int, enabled: bool, skip_board_update: bool = False) -> bool:
         try:
-
-            self.cursor.execute("""
-                SELECT is_enabled, guild_id, channel_id FROM bear_notifications WHERE id = ?
-            """, (notification_id,))
+            self.cursor.execute("SELECT guild_id, channel_id FROM bear_notifications WHERE id = ?", (notification_id,))
             result = self.cursor.fetchone()
             if not result:
                 return False
-
-            old_enabled, guild_id, channel_id = result
+            guild_id, channel_id = result
 
             self.cursor.execute("""
                 UPDATE bear_notifications
@@ -1415,11 +946,8 @@ class NotificationSystem(commands.Cog):
             """, (1 if enabled else 0, notification_id))
             self.conn.commit()
 
-            # Notify schedule boards of toggle
             if not skip_board_update:
-                schedule_cog = self.bot.get_cog("NotificationSchedule")
-                if schedule_cog:
-                    await schedule_cog.on_notification_toggled(guild_id, channel_id)
+                await self._update_boards("toggled", guild_id, [channel_id])
 
             return True
         except Exception as e:
@@ -1428,18 +956,8 @@ class NotificationSystem(commands.Cog):
             return False
 
     async def show_notification_menu(self, interaction: discord.Interaction):
-        if await self.check_admin(interaction):
+        if await check_admin(interaction):
             await NotificationMenu(self, interaction).display(interaction)
-
-    async def check_admin(self, interaction: discord.Interaction) -> bool:
-        is_admin, _ = PermissionManager.is_admin(interaction.user.id)
-        if not is_admin:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} You don't have permission to use this command!",
-                ephemeral=True
-            )
-            return False
-        return True
 
 
 async def setup(bot):

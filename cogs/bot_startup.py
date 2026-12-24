@@ -134,54 +134,43 @@ class BotStartup(commands.Cog):
 
     def get_orphaned_users(self) -> dict:
         """Returns {alliance_id: [(fid, nickname), ...]} for orphaned users"""
-        with sqlite3.connect('db/users.sqlite') as conn_users:
-            with sqlite3.connect('db/alliance.sqlite') as conn_alliance:
-                cursor_alliance = conn_alliance.cursor()
-                cursor_alliance.execute("SELECT alliance_id FROM alliance_list")
-                valid_alliances = {str(row[0]) for row in cursor_alliance.fetchall()}
+        valid_alliances = {str(alliance_id) for alliance_id, _ in PermissionManager.list_alliances()}
+        orphaned = {}
+        with closing(sqlite3.connect('db/users.sqlite')) as db:
+            for fid, nickname, alliance in db.execute(
+                    "SELECT fid, nickname, alliance FROM users WHERE alliance IS NOT NULL AND alliance != ''"):
+                if alliance not in valid_alliances:
+                    orphaned.setdefault(alliance, []).append((fid, nickname or "Unknown"))
+        return orphaned
 
-                cursor_users = conn_users.cursor()
-                cursor_users.execute(
-                    "SELECT fid, nickname, alliance FROM users "
-                    "WHERE alliance IS NOT NULL AND alliance != ''"
-                )
-
-                orphaned = {}
-                for fid, nickname, alliance in cursor_users.fetchall():
-                    if alliance not in valid_alliances:
-                        if alliance not in orphaned:
-                            orphaned[alliance] = []
-                        orphaned[alliance].append((fid, nickname or "Unknown"))
-
-                return orphaned
-
-    def _alliance_lines(self, alliances: list[tuple]) -> list[str]:
+    def _alliance_lines(self) -> list[str]:
         """Each alliance with its size, server, sync log and gift codes."""
-        with closing(sqlite3.connect('db/users.sqlite')) as users_db, \
-             closing(sqlite3.connect('db/alliance.sqlite')) as alliance_db, \
-             closing(sqlite3.connect('db/giftcode.sqlite')) as gift_db:
+        with closing(sqlite3.connect('db/users.sqlite')) as db:
+            sizes = dict(db.execute("SELECT alliance, COUNT(*) FROM users GROUP BY alliance"))
+        with closing(sqlite3.connect('db/alliance.sqlite')) as db:
+            alliances = db.execute("SELECT alliance_id, name, discord_server_id FROM alliance_list").fetchall()
+            sync_logs = dict(db.execute("SELECT alliance_id, channel_id FROM alliancesettings"))
+        with closing(sqlite3.connect('db/giftcode.sqlite')) as db:
+            redeems = dict(db.execute("SELECT alliance_id, status FROM giftcodecontrol"))
+            gift_channels = dict(db.execute("SELECT alliance_id, channel_id FROM giftcode_channel"))
 
-            def value(db, sql, alliance_id):
-                row = db.execute(sql, (alliance_id,)).fetchone()
-                return row[0] if row else None
+        lines = []
+        for alliance_id, name, server in alliances:
+            facts = [count_text(sizes.get(str(alliance_id), 0), "member")]
+            if server:
+                guild = self.bot.get_guild(server)
+                facts.append(guild.name if guild else f"Server ID {server}")
+            if sync_logs.get(alliance_id):
+                facts.append(f"Sync log <#{sync_logs[alliance_id]}>")
+            facts.append(f"Auto redeem {'on' if redeems.get(alliance_id) == 1 else 'off'}"
+                         + (f", codes in <#{gift_channels[alliance_id]}>" if gift_channels.get(alliance_id) else ""))
+            lines.append(f"**{name}**\n-# {' · '.join(facts)}")
+        return lines
 
-            lines = []
-            for alliance_id, name in alliances:
-                members = value(users_db, "SELECT COUNT(*) FROM users WHERE alliance = ?", alliance_id)
-                facts = [count_text(members, "member")]
-                server = value(alliance_db, "SELECT discord_server_id FROM alliance_list WHERE alliance_id = ?", alliance_id)
-                if server:
-                    guild = self.bot.get_guild(server)
-                    facts.append(guild.name if guild else f"Server ID {server}")
-                sync_log = value(alliance_db, "SELECT channel_id FROM alliancesettings WHERE alliance_id = ?", alliance_id)
-                if sync_log:
-                    facts.append(f"Sync log <#{sync_log}>")
-                redeems = value(gift_db, "SELECT status FROM giftcodecontrol WHERE alliance_id = ?", alliance_id) == 1
-                gift_channel = value(gift_db, "SELECT channel_id FROM giftcode_channel WHERE alliance_id = ?", alliance_id)
-                facts.append(f"Auto redeem {'on' if redeems else 'off'}"
-                             + (f", codes in <#{gift_channel}>" if gift_channel else ""))
-                lines.append(f"**{name}**\n-# {' · '.join(facts)}")
-            return lines
+    @staticmethod
+    def _global_admin_ids() -> list[int]:
+        with closing(sqlite3.connect('db/settings.sqlite')) as db:
+            return [admin_id for (admin_id,) in db.execute("SELECT id FROM admin WHERE is_initial = 1")]
 
     async def check_and_notify_orphans(self):
         """Check for orphaned users and notify global admins if found"""
@@ -189,23 +178,17 @@ class BotStartup(commands.Cog):
         if not orphaned:
             return
 
-        total_count = sum(len(users) for users in orphaned.values())
-
-        with sqlite3.connect('db/settings.sqlite') as db:
-            cursor = db.cursor()
-            cursor.execute("SELECT id FROM admin WHERE is_initial = 1")
-            admins = cursor.fetchall()
-
+        total_count = sum(map(len, orphaned.values()))
+        admins = self._global_admin_ids()
         if not admins:
             logger.warning(f"Found {total_count} orphaned users but no global admin to notify")
             return
 
-        for (admin_id,) in admins:
+        for admin_id in admins:
             try:
                 user = await self.bot.fetch_user(admin_id)
-                if user:
-                    await ui_v2.send(user, OrphanView(self, orphaned))
-                    logger.info(f"Notified admin {user.name} about {total_count} orphaned users")
+                await ui_v2.send(user, OrphanView(self, orphaned))
+                logger.info(f"Notified admin {user.name} about {total_count} orphaned users")
             except Exception as e:
                 logger.error(f"Failed to notify admin {admin_id} about orphaned users: {e}")
 
@@ -220,49 +203,35 @@ class BotStartup(commands.Cog):
         self.bot.startup_dm_sent = True
 
         try:
-            with sqlite3.connect('db/settings.sqlite') as settings_db:
-                cursor = settings_db.cursor()
-                cursor.execute("SELECT id FROM admin WHERE is_initial = 1 LIMIT 1")
-                result = cursor.fetchone()
-            
-            if result:
-                admin_id = result[0]
-                admin_user = await self.bot.fetch_user(admin_id)
-                
-                if admin_user:
-                    await ui_v2.send(admin_user, ui_v2.post(
-                        f"{theme.robotIcon} Bot Started",
-                        f"{theme.verifiedIcon} The bot is online and ready to use.",
-                        f"{theme.documentIcon} **Documentation:** [Wiki]({REPO}/wiki)\n"
-                        f"{theme.linkIcon} **Code:** [GitHub]({REPO}) · [Report a bug]({REPO}/issues)\n"
-                        f"{theme.chatIcon} **Community:** [Discord]({DISCORD})\n"
-                        f"☕ **Like the bot?** [Buy me a coffee](https://buymeacoffee.com/justncodes)",
-                        ui_v2.note("Thanks for using the bot! Maintained with ❤️ by the WOSLand Bot Team."),
-                        color=theme.emColor3))
-
-                    with sqlite3.connect('db/alliance.sqlite') as alliance_db:
-                        cursor = alliance_db.cursor()
-                        cursor.execute("SELECT alliance_id, name FROM alliance_list")
-                        alliances = cursor.fetchall()
-
-                    lines = self._alliance_lines(alliances) or ["No alliances yet."]
-                    pages = [lines[i:i + ALLIANCES_PER_MESSAGE] for i in range(0, len(lines), ALLIANCES_PER_MESSAGE)]
-                    for number, page in enumerate(pages, 1):
-                        part = f" ({number}/{len(pages)})" if len(pages) > 1 else ""
-                        await ui_v2.send(admin_user, ui_v2.post(f"{theme.allianceIcon} Your Alliances{part}",
-                                                                "\n".join(page)))
-
-                    logger.info("Activation messages sent to admin user.")
-                else:
-                    logger.warning(f"User with Admin ID {admin_id} not found.")
+            admins = self._global_admin_ids()
+            if admins:
+                await self._send_startup_report(await self.bot.fetch_user(admins[0]))
             else:
                 logger.warning("No record found in the admin table.")
 
-            # Check for orphaned users and notify global admins
             await self.check_and_notify_orphans()
 
         except Exception as e:
             logger.error(f"An error occurred during startup: {e}")
+
+    async def _send_startup_report(self, admin_user: discord.User):
+        await ui_v2.send(admin_user, ui_v2.post(
+            f"{theme.robotIcon} Bot Started",
+            f"{theme.verifiedIcon} The bot is online and ready to use.",
+            f"{theme.documentIcon} **Documentation:** [Wiki]({REPO}/wiki)\n"
+            f"{theme.linkIcon} **Code:** [GitHub]({REPO}) · [Report a bug]({REPO}/issues)\n"
+            f"{theme.chatIcon} **Community:** [Discord]({DISCORD})\n"
+            f"☕ **Like the bot?** [Buy me a coffee](https://buymeacoffee.com/justncodes)",
+            ui_v2.note("Thanks for using the bot! Maintained with ❤️ by the WOSLand Bot Team."),
+            color=theme.emColor3))
+
+        lines = self._alliance_lines() or ["No alliances yet."]
+        pages = [lines[i:i + ALLIANCES_PER_MESSAGE] for i in range(0, len(lines), ALLIANCES_PER_MESSAGE)]
+        for number, page in enumerate(pages, 1):
+            part = f" ({number}/{len(pages)})" if len(pages) > 1 else ""
+            await ui_v2.send(admin_user, ui_v2.post(f"{theme.allianceIcon} Your Alliances{part}", "\n".join(page)))
+
+        logger.info("Activation messages sent to admin user.")
 
     @app_commands.command(name="channel", description="Learn the ID of a channel.")
     @app_commands.describe(channel="The channel you want to learn the ID of")

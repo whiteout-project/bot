@@ -5,13 +5,16 @@ import discord
 from discord.ext import commands
 import sqlite3
 import logging
+from contextlib import closing
 from datetime import datetime, timezone
 from typing import NamedTuple
 import json
 from . import ui_v2
+from .alliance_menu import opens
 from .notification_fields import FieldForm, channel_picker, field, titled
 from .permission_handler import PermissionManager
 from .pimp_my_bot import count_text, menu_timeout, theme
+from .minister_schedule import in_server
 from .minister_signup import (
     CYCLE_LOCK, DAYS, EVENT_NAME, LTR_CLOSE, LTR_OPEN, SLOT_MODE_NAMES, alliance_name, appointments_are_scoped,
     cycle_archive_name, ensure_signup_schema, slot_label, write_archive, _put_setting,
@@ -66,6 +69,11 @@ def change_text(record: tuple) -> str:
     return f"{icon} `{when}` **{username}** {what}"
 
 
+def page_of(lines: list, page: int, size: int = LINES_PER_PAGE) -> tuple[list, int]:
+    """The lines of one page, and how many pages there are."""
+    return lines[page * size:(page + 1) * size], max(1, -(-len(lines) // size))
+
+
 class ArchivePage(ui_v2.GlobalAdminLayout):
     """A screen of the Event Archive, for Global Admins."""
     denial_text = ONLY_GLOBAL
@@ -96,9 +104,11 @@ class ArchiveMenu(ArchivePage):
             ui_v2.separator(),
             ui_v2.setting_row(theme.saveIcon, "Save Current Schedule", "Keep a copy of all booked slots", ui_v2.button(
                 "Save", self.save_clicked, style=discord.ButtonStyle.primary)),
-            ui_v2.open_row(theme.documentIcon, "Change History", "Changes since the last archive", self.history_clicked),
+            ui_v2.open_row(theme.documentIcon, "Change History", "Changes since the last archive",
+                           cog.show_change_history),
             ui_v2.separator(),
-            ui_v2.row(ui_v2.button("Back", self.back_clicked, emoji=theme.backIcon)))
+            ui_v2.row(ui_v2.button("Back", opens(cog.bot, "MinisterMenu", "show_minister_channel_menu"),
+                                   emoji=theme.backIcon)))
 
     async def show_page(self, interaction: discord.Interaction, page: int):
         await ArchiveMenu(self.cog, self.guild_id, page=page).display(interaction)
@@ -113,12 +123,6 @@ class ArchiveMenu(ArchivePage):
             await interaction.response.defer()
             await self.cog.save_current_schedule(interaction, name.strip() or default)
         await interaction.response.send_modal(FieldForm("Save Current Schedule", save, name=field("Name", default)))
-
-    async def history_clicked(self, interaction: discord.Interaction):
-        await self.cog.show_change_history(interaction)
-
-    async def back_clicked(self, interaction: discord.Interaction):
-        await self.cog.bot.get_cog("MinisterMenu").show_minister_channel_menu(interaction)
 
 
 class ArchiveDetails(ArchivePage):
@@ -139,7 +143,7 @@ class ArchiveDetails(ArchivePage):
                        f"{count_text(self.booked, 'booking')} in total."),
             ui_v2.separator(),
             ui_v2.select("Pick a day to see its slots", options, self.day_picked, empty="No bookings in this archive"),
-            ui_v2.row(ui_v2.button("Back", self.back_clicked, emoji=theme.backIcon),
+            ui_v2.row(ui_v2.button("Back", cog.show_archive_menu, emoji=theme.backIcon),
                       ui_v2.button("Change History", self.history_clicked, emoji=theme.documentIcon,
                                    style=discord.ButtonStyle.primary),
                       ui_v2.button("Delete", self.delete_clicked, emoji=theme.trashIcon,
@@ -161,9 +165,6 @@ class ArchiveDetails(ArchivePage):
             f"Delete {self.name}?", f"This removes {count_text(self.booked, 'saved booking')} and the change history "
             "of this archive. It can't be undone.", "Delete", confirm, back, user_id=interaction.user.id).display(interaction)
 
-    async def back_clicked(self, interaction: discord.Interaction):
-        await self.cog.show_archive_menu(interaction)
-
 
 class ArchiveDay(ArchivePage):
     """The slots of one day of an archive, which can be posted in a channel."""
@@ -173,12 +174,12 @@ class ArchiveDay(ArchivePage):
         self.archive_id, self.day, self.page, self.channel = archive_id, day, page, channel
         rows = cog.archive_rows(archive_id, day)
         self.lines = cog.archive_lines(rows)
-        pages = max(1, -(-len(rows) // LINES_PER_PAGE))
+        shown, pages = page_of(self.lines, page)
         self.show(
             ui_v2.header(theme.listIcon, day),
             ui_v2.text(notice or f"{count_text(len(rows), 'booking')}. Times are in UTC."),
             ui_v2.separator(),
-            ui_v2.listing(self.lines[page * LINES_PER_PAGE:(page + 1) * LINES_PER_PAGE] or ["No bookings."]),
+            ui_v2.listing(shown or ["No bookings."]),
             *ui_v2.pager(page, pages, lambda i: self.reopen(i, page=page - 1), lambda i: self.reopen(i, page=page + 1)),
             ui_v2.separator(),
             *titled(theme.announceIcon, "Post it in a channel", channel_picker(channel, self.channel_picked)),
@@ -211,14 +212,13 @@ class ChangeHistory(ArchivePage):
     def __init__(self, cog, guild_id: int, records: list[tuple], archive_id: int | None, page: int = 0):
         super().__init__(cog, guild_id)
         self.records, self.archive_id = records, archive_id
-        pages = max(1, -(-len(records) // LINES_PER_PAGE))
+        shown, pages = page_of(records, page)
         where = f"in archive {archive_id}" if archive_id else "since the last archive"
         self.show(
             ui_v2.header(theme.documentIcon, "Change History"),
             ui_v2.text(f"{count_text(len(records), 'change')} {where}."),
             ui_v2.separator(),
-            ui_v2.listing([change_text(record) for record in
-                           records[page * LINES_PER_PAGE:(page + 1) * LINES_PER_PAGE]] or ["No changes yet."]),
+            ui_v2.listing([change_text(record) for record in shown] or ["No changes yet."]),
             *ui_v2.pager(page, pages, lambda i: self.show_page(i, page - 1), lambda i: self.show_page(i, page + 1)),
             ui_v2.separator(),
             ui_v2.row(ui_v2.button("Back", self.back_clicked, emoji=theme.backIcon)))
@@ -237,16 +237,14 @@ class MinisterArchive(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.svs_conn = sqlite3.connect("db/svs.sqlite", timeout=30.0, check_same_thread=False)
-        self.svs_cursor = self.svs_conn.cursor()
         self.users_conn = sqlite3.connect('db/users.sqlite', timeout=30.0, check_same_thread=False)
-        self.users_cursor = self.users_conn.cursor()
 
         # A refused rebuild leaves the file unchanged, including these tables.
         if not appointments_are_scoped(self.svs_conn):
             return
 
-        # Create archive tables. guild_id is a column, not part of the primary key.
-        self.svs_cursor.execute("""
+        # guild_id is a column, not part of the primary key.
+        self.svs_conn.execute("""
             CREATE TABLE IF NOT EXISTS minister_archives (
                 archive_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 guild_id INTEGER NOT NULL,
@@ -257,7 +255,7 @@ class MinisterArchive(commands.Cog):
             );
         """)
 
-        self.svs_cursor.execute("""
+        self.svs_conn.execute("""
             CREATE TABLE IF NOT EXISTS minister_archive_appointments (
                 archive_id INTEGER NOT NULL,
                 fid INTEGER NOT NULL,
@@ -268,12 +266,12 @@ class MinisterArchive(commands.Cog):
                 FOREIGN KEY (archive_id) REFERENCES minister_archives(archive_id)
             );
         """)
-        self.svs_cursor.execute(
+        self.svs_conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_minister_archive_fid "
             "ON minister_archive_appointments(fid, appointment_type, archive_id)"
         )
 
-        self.svs_cursor.execute("""
+        self.svs_conn.execute("""
             CREATE TABLE IF NOT EXISTS minister_change_history (
                 history_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 archive_id INTEGER,
@@ -297,17 +295,13 @@ class MinisterArchive(commands.Cog):
         self.svs_conn.commit()
 
     async def cog_unload(self):
-        """Close database connections when cog is unloaded."""
-        try:
-            self.svs_conn.close()
-            self.users_conn.close()
-        except Exception:
-            pass
+        self.svs_conn.close()
+        self.users_conn.close()
 
     async def show_archive_menu(self, interaction: discord.Interaction, notice: str = ""):
-        if interaction.guild is None:
-            await ui_v2.tell(interaction, f"{theme.deniedIcon} This command must be used in a server, not in DMs.")
-        elif not PermissionManager.is_admin(interaction.user.id)[1]:
+        if not await in_server(interaction):
+            return
+        if not PermissionManager.is_admin(interaction.user.id)[1]:
             await ui_v2.tell(interaction, f"{theme.deniedIcon} {ONLY_GLOBAL}")
         else:
             await ArchiveMenu(self, interaction.guild.id, notice).display(interaction)
@@ -373,13 +367,11 @@ class MinisterArchive(commands.Cog):
         async def clear(interaction):
             await self.clear_all_after_archive(interaction, archive_id, name)
 
-        async def keep(interaction):
-            await self.show_archive_menu(interaction)
         page = ui_v2.ConfirmPage(
             f"Clear the schedule for the next {EVENT_NAME}?",
             f"{theme.verifiedIcon} Saved {count_text(saved, 'booking')} as **{name}**.\n\nClearing removes every booking "
             f"and application of all days, and sign-ups start over for the next {EVENT_NAME}.",
-            "Clear All Days", clear, keep, user_id=interaction.user.id)
+            "Clear All Days", clear, self.show_archive_menu, user_id=interaction.user.id)
         await page.display(interaction)
 
     async def clear_all_after_archive(self, interaction: discord.Interaction, archive_id: int, name: str):
@@ -408,11 +400,8 @@ class MinisterArchive(commands.Cog):
             (archive_id, appointment_type)).fetchall()
 
     def archive_lines(self, appointments) -> list[str]:
-        alliance_conn = sqlite3.connect('db/alliance.sqlite')
-        try:
+        with closing(sqlite3.connect('db/alliance.sqlite')) as alliance_conn:
             return [archive_line(alliance_conn, row) for row in appointments]
-        finally:
-            alliance_conn.close()
 
     async def delete_archive(self, interaction: discord.Interaction, archive_id: int):
         await interaction.response.defer()

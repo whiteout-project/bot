@@ -188,9 +188,7 @@ class MembersToFixView(_RowsView):
 
     @staticmethod
     def option_description(fid, kid, reason):
-        if reason == 'wrong':
-            return f"ID {fid} - state {kid} was rejected"[:100]
-        return f"ID {fid} - no state on file"[:100]
+        return f"ID {fid} - " + (f"state {kid} was rejected" if reason == 'wrong' else "no state on file")
 
     async def build(self, notice: str = ""):
         if self.rows is None:
@@ -351,6 +349,16 @@ async def _still_allowed(interaction: discord.Interaction, view: _StatesView) ->
             and await check_interaction_user(interaction, view.original_user_id))
 
 
+async def _typed_state(interaction: discord.Interaction, field: discord.ui.TextInput) -> int | None:
+    """The state number in the field. Says so when it isn't one."""
+    kid = parse_state(field.value)
+    if kid is None:
+        await interaction.response.send_message(
+            f"{theme.deniedIcon} `{field.value.strip()}` isn't a state number. Enter digits only, like `911`.",
+            ephemeral=True)
+    return kid
+
+
 class ScanRangeModal(discord.ui.Modal):
     """Lowest and highest state the scan checks."""
 
@@ -428,12 +436,8 @@ class MemberStateModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         if not await _still_allowed(interaction, self.parent_view):
             return
-        kid = parse_state(self.state.value)
+        kid = await _typed_state(interaction, self.state)
         if kid is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} `{self.state.value.strip()}` isn't a state number. "
-                f"Enter digits only, like `911`.",
-                ephemeral=True)
             return
         from . import gift_redemption
         cog = self.parent_view.cog
@@ -463,12 +467,8 @@ class BulkStateModal(discord.ui.Modal):
         if not await _still_allowed(interaction, self.parent_view):
             return
         from . import gift_redemption
-        kid = parse_state(self.state.value)
+        kid = await _typed_state(interaction, self.state)
         if kid is None:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} `{self.state.value.strip()}` isn't a state number. "
-                f"Enter digits only, like `911`.",
-                ephemeral=True)
             return
         cog = self.parent_view.cog
         await asyncio.to_thread(gsr.set_user_kid_many, self.fids, kid)

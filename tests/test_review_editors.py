@@ -95,7 +95,8 @@ def _interaction(user_id):
         sent.append(k)
 
     return types.SimpleNamespace(user=types.SimpleNamespace(id=user_id), guild_id=99,
-                                 response=types.SimpleNamespace(send_message=send_message)), sent
+                                 response=types.SimpleNamespace(send_message=send_message,
+                                                                 is_done=lambda: False)), sent
 
 
 def test_bear_review_follows_the_alliance_setting(monkeypatch):

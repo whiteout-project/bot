@@ -8,10 +8,13 @@ from discord.ext import commands
 import sqlite3
 from discord.ext import tasks
 import asyncio
+import functools
 import os
-import traceback
 import logging
+import traceback
+import unicodedata
 from urllib3.util.retry import Retry
+from .db_helpers import add_missing_columns
 from .gift_operationsapi import GiftCodeAPI
 from .pimp_my_bot import theme
 from . import alliance_api_sync
@@ -23,7 +26,7 @@ from . import alliance_member_states
 from . import process_queue
 from . import gift_channels
 from . import gift_settings
-from .gift_views import GiftView
+from . import gift_views
 
 # raise_on_status=False: the final 5xx comes back as a response so callers can retry it later.
 API_RETRY = Retry(
@@ -47,40 +50,22 @@ class GiftOperations(commands.Cog):
 
         os.makedirs('db', exist_ok=True)
 
-        if hasattr(bot, 'conn'):
-            self.conn = bot.conn
-            self.cursor = self.conn.cursor()
-        else:
-            self.conn = sqlite3.connect('db/giftcode.sqlite', timeout=30.0)
-            self.cursor = self.conn.cursor()
+        self.conn = sqlite3.connect('db/giftcode.sqlite', timeout=30.0)
+        self.cursor = self.conn.cursor()
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA cache_size=10000")
+        self.conn.execute("PRAGMA temp_store=MEMORY")
+        self.conn.commit()
 
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA synchronous=NORMAL")
-            self.conn.execute("PRAGMA cache_size=10000")
-            self.conn.execute("PRAGMA temp_store=MEMORY")
-            self.conn.commit()
-
-        # API Setup
         self.api = GiftCodeAPI(bot)
 
-        # Gift Code Control Table
         self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS giftcodecontrol (
                 alliance_id INTEGER PRIMARY KEY,
                 status INTEGER DEFAULT 0
             )
         """)
-        self.conn.commit()
-
-        # Settings DB Connection
-        self.settings_conn = sqlite3.connect('db/settings.sqlite', timeout=30.0, check_same_thread=False)
-        self.settings_cursor = self.settings_conn.cursor()
-
-        # Alliance DB Connection
-        self.alliance_conn = sqlite3.connect('db/alliance.sqlite', timeout=30.0, check_same_thread=False)
-        self.alliance_cursor = self.alliance_conn.cursor()
-
-        # Gift Code Channel Table
         self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS giftcode_channel (
                 alliance_id INTEGER,
@@ -90,33 +75,23 @@ class GiftOperations(commands.Cog):
         """)
         self.conn.commit()
 
-        # Add scan_history column if it doesn't exist (defaults to 0/False)
-        try:
-            self.cursor.execute("ALTER TABLE giftcode_channel ADD COLUMN scan_history INTEGER DEFAULT 0")
-            self.conn.commit()
-        except sqlite3.OperationalError:
-            pass
+        # Columns that databases of older versions don't have yet
+        add_missing_columns(self.cursor, "giftcode_channel", {"scan_history": "INTEGER DEFAULT 0"})
+        add_missing_columns(self.cursor, "gift_codes", {"validation_status": "TEXT DEFAULT 'pending'"})
+        add_missing_columns(self.cursor, "giftcodecontrol", {"priority": "INTEGER DEFAULT 0"})
+        self.conn.commit()
 
-        # Add validation_status column to gift_codes table if it doesn't exist
-        try:
-            self.cursor.execute("ALTER TABLE gift_codes ADD COLUMN validation_status TEXT DEFAULT 'pending'")
-            self.conn.commit()
-        except sqlite3.OperationalError:
-            pass
+        self.settings_conn = sqlite3.connect('db/settings.sqlite', timeout=30.0, check_same_thread=False)
+        self.settings_cursor = self.settings_conn.cursor()
 
-        # Add priority column to giftcodecontrol table if it doesn't exist
-        try:
-            self.cursor.execute("ALTER TABLE giftcodecontrol ADD COLUMN priority INTEGER DEFAULT 0")
-            self.conn.commit()
-        except sqlite3.OperationalError:
-            pass
+        self.alliance_conn = sqlite3.connect('db/alliance.sqlite', timeout=30.0, check_same_thread=False)
+        self.alliance_cursor = self.alliance_conn.cursor()
 
         # WOS API URLs and key
         self.wos_giftcode_url = "https://wos-giftcode-api.centurygame.com/api/gift_code"
         self.wos_giftcode_redemption_url = "https://wos-giftcode.centurygame.com"
         self.wos_encrypt_key = "tB87#kPtkxqOS2"
 
-        # Retry Configuration for Requests
         self.retry_config = API_RETRY
 
         # Validation pacing (per-FID spacing so validation bursts don't hammer one FID).
@@ -155,12 +130,9 @@ class GiftOperations(commands.Cog):
                 self.settings_cursor.execute("ALTER TABLE test_fid_settings ADD COLUMN kid INTEGER")
                 self.settings_cursor.execute(
                     "UPDATE test_fid_settings SET kid = 312 WHERE test_fid = '45379845'")
-            self.settings_cursor.execute("SELECT test_fid FROM test_fid_settings ORDER BY id DESC LIMIT 1")
-            result = self.settings_cursor.fetchone()
-            if not result:
+            if not self.settings_cursor.execute("SELECT 1 FROM test_fid_settings").fetchone():
                 self.settings_cursor.execute(
                     "INSERT INTO test_fid_settings (test_fid, kid) VALUES (?, ?)", ("45379845", 312))
-                self.settings_conn.commit()
                 self.logger.info("Initialized default test ID (45379845) in database")
             self.settings_conn.commit()
         except Exception as e:
@@ -168,65 +140,31 @@ class GiftOperations(commands.Cog):
 
     # ── Utility methods ─────────────────────────────────────────────────
 
-    async def _execute_with_retry(self, operation, *args, max_retries=3, delay=0.1):
-        for attempt in range(max_retries):
-            try:
-                return operation(*args)
-            except sqlite3.OperationalError as e:
-                if "database is locked" in str(e) and attempt < max_retries - 1:
-                    self.logger.warning(f"Database locked, retrying in {delay}s (attempt {attempt + 1}/{max_retries})")
-                    await asyncio.sleep(delay)
-                    delay *= 2
-                else:
-                    raise
-
     async def cog_unload(self):
         # GiftCodeAPI is not a cog - shut it down here or every reload leaks its sync loop.
-        api = getattr(self, 'api', None)
-        if api is not None:
-            try:
-                await api.cog_unload()
-            except Exception as e:
-                self.logger.error(f"Error shutting down GiftCodeAPI client: {e}")
-                print(f"Error shutting down GiftCodeAPI client: {e}")
-        if hasattr(self, 'periodic_validation_loop') and self.periodic_validation_loop.is_running():
-            self.periodic_validation_loop.cancel()
-        if hasattr(self, 'auto_kingdom_scan_loop') and self.auto_kingdom_scan_loop.is_running():
-            self.auto_kingdom_scan_loop.cancel()
-        for task in list(getattr(self, '_revalidation_tasks', {}).values()):
-            if not task.done():
-                task.cancel()
-        for conn_name in ['conn', 'settings_conn', 'alliance_conn']:
-            if hasattr(self, conn_name):
-                try:
-                    getattr(self, conn_name).close()
-                except Exception:
-                    pass
+        try:
+            await self.api.cog_unload()
+        except Exception as e:
+            self.logger.error(f"Error shutting down GiftCodeAPI client: {e}")
+            print(f"Error shutting down GiftCodeAPI client: {e}")
+        self.periodic_validation_loop.cancel()
+        self.auto_kingdom_scan_loop.cancel()
+        for task in list(self._revalidation_tasks.values()):
+            task.cancel()
+        for conn in (self.conn, self.settings_conn, self.alliance_conn):
+            conn.close()
 
     def clean_gift_code(self, giftcode):
-        import unicodedata
-        cleaned = ''.join(char for char in giftcode if unicodedata.category(char)[0] != 'C')
-        return cleaned.strip()
+        return ''.join(char for char in giftcode if unicodedata.category(char)[0] != 'C').strip()
 
     # ── Event listeners ─────────────────────────────────────────────────
 
     def register_queue_handlers(self, process_queue_cog):
-        process_queue_cog.register_handler(
-            'gift_validate',
-            lambda process: gift_redemption.handle_gift_validate_process(self, process)
-        )
-        process_queue_cog.register_handler(
-            'gift_redeem',
-            lambda process: gift_redemption.handle_gift_redeem_process(self, process)
-        )
-        process_queue_cog.register_handler(
-            'gift_redeem_member',
-            lambda process: gift_redemption.handle_member_redeem_process(self, process)
-        )
-        process_queue_cog.register_handler(
-            'state_resolve',
-            lambda process: gift_redemption.handle_state_resolve_process(self, process)
-        )
+        for action, handler in (('gift_validate', gift_redemption.handle_gift_validate_process),
+                                ('gift_redeem', gift_redemption.handle_gift_redeem_process),
+                                ('gift_redeem_member', gift_redemption.handle_member_redeem_process),
+                                ('state_resolve', gift_redemption.handle_state_resolve_process)):
+            process_queue_cog.register_handler(action, functools.partial(handler, self))
         self.logger.info(
             "GiftOps: Registered gift_validate, gift_redeem, gift_redeem_member "
             "and state_resolve handlers with ProcessQueue")
@@ -259,25 +197,22 @@ class GiftOperations(commands.Cog):
 
     async def _prune_deleted_gift_channels(self):
         self.logger.info("Validating gift code channels...")
-        self.cursor.execute("SELECT channel_id, alliance_id FROM giftcode_channel")
-        channel_configs = self.cursor.fetchall()
-
-        invalid_channels = []
-        for channel_id, alliance_id in channel_configs:
+        self.cursor.execute("SELECT DISTINCT channel_id FROM giftcode_channel")
+        invalid_channels = set()
+        for (channel_id,) in self.cursor.fetchall():
             channel = self.bot.get_channel(channel_id)
             if not channel:
                 if await self._channel_is_gone(channel_id):
-                    invalid_channels.append(channel_id)
+                    invalid_channels.add(channel_id)
             elif not isinstance(channel, discord.TextChannel):
-                invalid_channels.append(channel_id)
+                invalid_channels.add(channel_id)
             elif not channel.permissions_for(channel.guild.me).send_messages:
                 self.logger.warning(f"Missing send message permissions in channel {channel_id}.")
 
         if invalid_channels:
-            unique_invalid = list(set(invalid_channels))
-            placeholders = ','.join('?' * len(unique_invalid))
             try:
-                self.cursor.execute(f"DELETE FROM giftcode_channel WHERE channel_id IN ({placeholders})", unique_invalid)
+                self.cursor.executemany("DELETE FROM giftcode_channel WHERE channel_id = ?",
+                                        [(channel_id,) for channel_id in invalid_channels])
                 self.conn.commit()
             except sqlite3.Error as db_err:
                 self.logger.exception(f"DATABASE ERROR removing invalid channels: {db_err}")
@@ -311,29 +246,17 @@ class GiftOperations(commands.Cog):
                 return
 
             self.cursor.execute("SELECT alliance_id FROM giftcode_channel WHERE channel_id = ?", (message.channel.id,))
-            channel_info = self.cursor.fetchone()
-            if not channel_info:
+            if not self.cursor.fetchone():
                 return
 
-            candidates = gift_redemption._extract_content_codes(message.content)
-            candidates.extend(gift_redemption._extract_embed_codes(message))
-
-            seen = set()
-            for candidate in candidates:
-                giftcode = self.clean_gift_code(candidate)
-                if not giftcode or giftcode in seen:
-                    continue
-                seen.add(giftcode)
+            for giftcode in gift_redemption.codes_in_message(self, message):
                 self.logger.info(f"GiftOps: [on_message] Detected potential code '{giftcode}' in channel {message.channel.id}")
-                await gift_redemption.enqueue_validation(self, giftcode, "channel", message, message.channel)
+                await gift_redemption.enqueue_validation(self, giftcode, "channel", message)
 
         except Exception as e:
             self.logger.exception(f"GiftOps: UNEXPECTED Error in on_message handler: {str(e)}")
             traceback.print_exc()
-            try:
-                self.giftlog.info(f"on_message error: {e}\n{traceback.format_exc()}")
-            except Exception:
-                pass
+            self.giftlog.info(f"on_message error: {e}\n{traceback.format_exc()}")
 
     # ── Background task ─────────────────────────────────────────────────
 
@@ -343,7 +266,7 @@ class GiftOperations(commands.Cog):
 
     @periodic_validation_loop.before_loop
     async def before_periodic_validation_loop(self):
-        await gift_redemption.before_periodic_validation_loop_body(self)
+        await self.bot.wait_until_ready()
 
     @tasks.loop(minutes=5)
     async def auto_kingdom_scan_loop(self):
@@ -360,38 +283,17 @@ class GiftOperations(commands.Cog):
     # ── Menu entry point ──────────────────────────────────────────────
 
     async def show_gift_menu(self, interaction: discord.Interaction):
-        await GiftView(self, interaction.user.id).display(interaction)
+        await gift_views.GiftView(self, interaction.user.id).display(interaction)
 
     # ── Delegation to gift_redemption ─────────────────────────────────
 
     async def validate_gift_code_immediately(self, giftcode, source="unknown", force=False):
         return await gift_redemption.validate_gift_code_immediately(self, giftcode, source, force)
 
-    def encode_data(self, data):
-        return gift_redemption.encode_data(self, data)
-
-    def batch_insert_user_giftcodes(self, user_giftcode_data):
-        return gift_redemption.batch_insert_user_giftcodes(self, user_giftcode_data)
-
-    def batch_update_gift_codes_validation(self, giftcodes_to_validate):
-        return gift_redemption.batch_update_gift_codes_validation(self, giftcodes_to_validate)
-
-    def batch_get_user_giftcode_status(self, giftcode, fids):
-        return gift_redemption.batch_get_user_giftcode_status(self, giftcode, fids)
-
-    def mark_code_invalid(self, giftcode):
-        return gift_redemption.mark_code_invalid(self, giftcode)
-
-    def batch_process_alliance_results(self, results_batch):
-        return gift_redemption.batch_process_alliance_results(self, results_batch)
-
-    async def claim_giftcode_rewards_wos(self, player_id, giftcode, *, skip_cache: bool = False):
-        return await gift_redemption.claim_giftcode_rewards_wos(self, player_id, giftcode, skip_cache=skip_cache)
-
-    def bind_alliance_states(self, *, only_unbound=True):
+    def bind_alliance_states(self):
         """Bind clear-majority alliances to a state and auto-flag genuinely-mixed ones as
         multistate. Returns {'bound': [...], 'multistate': [...]}."""
-        bound = gift_state_resolver.bind_all_alliances(only_unbound=only_unbound)
+        bound = gift_state_resolver.bind_all_alliances()
         flagged = gift_state_resolver.auto_flag_multistate()
         return {"bound": bound, "multistate": flagged}
 
@@ -446,15 +348,12 @@ class GiftOperations(commands.Cog):
 
     def auto_kingdom_scan_tick(self):
         """Queue an auto-scan when it's switched on and the bot has nothing else to do."""
-        if not gift_state_resolver.scan_enabled():
-            return False
         process_queue_cog = self.bot.get_cog('ProcessQueue')
-        if not process_queue_cog:
+        if not process_queue_cog or not gift_state_resolver.scan_enabled():
             return False
         counts = process_queue_cog.queue_counts()
-        if counts['queued'] or counts['active'] or onnx_lifecycle.any_model_in_use():
-            return False
-        if alliance_api_sync.budget_spent():
+        if (counts['queued'] or counts['active'] or onnx_lifecycle.any_model_in_use()
+                or alliance_api_sync.budget_spent()):
             return False
         return bool(self.queue_kingdom_scan('auto'))
 
@@ -496,12 +395,6 @@ class GiftOperations(commands.Cog):
     async def scan_historical_messages(self, channel, alliance_id):
         return await gift_redemption.scan_historical_messages(self, channel, alliance_id)
 
-    async def use_giftcode_for_alliance(self, alliance_id, giftcode):
-        return await gift_redemption.use_giftcode_for_alliance(self, alliance_id, giftcode)
-
-    async def cleanup_old_invalid_codes(self):
-        return await gift_redemption.cleanup_old_invalid_codes(self)
-
     async def _process_auto_use(self, giftcode):
         return await gift_redemption._process_auto_use(self, giftcode)
 
@@ -513,14 +406,6 @@ class GiftOperations(commands.Cog):
 
     async def get_queue_status(self):
         return await gift_redemption.get_queue_status(self)
-
-    async def handle_success(self, message, giftcode):
-        from .gift_views import handle_success as _handle
-        return await _handle(self, message, giftcode)
-
-    async def handle_already_received(self, message, giftcode):
-        from .gift_views import handle_already_received as _handle
-        return await _handle(self, message, giftcode)
 
     # ── Delegation to gift_channels ───────────────────────────────────
 
@@ -550,28 +435,20 @@ class GiftOperations(commands.Cog):
     # ── Delegation to gift_views ──────────────────────────────────────
 
     async def create_gift_code(self, interaction):
-        from .gift_views import create_gift_code as _create
-        return await _create(self, interaction)
+        return await gift_views.create_gift_code(self, interaction)
 
     async def list_gift_codes(self, interaction):
-        from .gift_views import list_gift_codes as _list
-        return await _list(self, interaction)
+        return await gift_views.list_gift_codes(self, interaction)
 
     async def show_settings_menu(self, interaction):
-        from .gift_settings import show_settings_menu as _show
-        return await _show(self, interaction)
+        return await gift_settings.show_settings_menu(self, interaction)
 
     async def show_redeem_results(self, interaction):
         from .gift_redemption_results import show_redeem_results as _show
         return await _show(self, interaction)
 
-    async def get_admin_info(self, user_id):
-        from .gift_views import get_admin_info as _info
-        return await _info(self, user_id)
-
     async def get_available_alliances(self, interaction):
-        from .gift_views import get_available_alliances as _alliances
-        return await _alliances(self, interaction)
+        return await gift_views.get_available_alliances(interaction)
 
 
 async def setup(bot):

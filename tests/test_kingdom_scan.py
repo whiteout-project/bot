@@ -322,7 +322,7 @@ def test_unanswered_kingdom_stops_member_without_marking_done(monkeypatch, dbs):
     monkeypatch.setattr(res, "_probe", down)
     monkeypatch.setattr(res, "_candidate_kids", lambda fid: [])
     monkeypatch.setattr(res, "_reference_center", lambda fid: None)
-    monkeypatch.setattr(res, "_make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(res, "make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(res.asyncio, "sleep", _no_sleep)
     with pytest.raises(res.StateResolveUnavailable):
         _scan(1)
@@ -473,7 +473,7 @@ def test_resume_skips_likely_kingdoms_already_tried(monkeypatch):
     monkeypatch.setattr(res, "_probe", probe)
     monkeypatch.setattr(res, "_candidate_kids", lambda fid: [6])
     monkeypatch.setattr(res, "_reference_center", lambda fid: None)
-    monkeypatch.setattr(res, "_make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(res, "make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(res.asyncio, "sleep", _no_sleep)
     asyncio.run(res.resolve_state(_log_cog(), 1, scan_range=(5, 8), start_at=7))
     assert probed == [6, 7, 8]                     # 6 is below the resume point: tried as likely first
@@ -530,7 +530,7 @@ def test_resume_still_sweeps_kingdoms_that_became_likely(monkeypatch):
     monkeypatch.setattr(res, "_probe", probe)
     monkeypatch.setattr(res, "_candidate_kids", lambda fid: [7])    # a mate found there since
     monkeypatch.setattr(res, "_reference_center", lambda fid: None)
-    monkeypatch.setattr(res, "_make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(res, "make_session", lambda cog: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(res.asyncio, "sleep", _no_sleep)
     asyncio.run(res.resolve_state(_log_cog(), 1, scan_range=(5, 8), start_at=6))
     assert probed == [6, 7, 8]
@@ -620,8 +620,9 @@ def test_survey_matches_per_alliance_binding(dbs):
         c.executemany("INSERT INTO alliance_list VALUES (?,?,?,?,?)",
                       [(5, "A", None, 0, 0), (6, "B", None, 0, 0), (7, "C", None, 1, 0), (8, "D", None, 0, 0)])
     survey = {r["alliance_id"]: r for r in gsr.survey_alliance_bindings()}
-    assert survey[5]["proposed_kid"] == gsr.compute_alliance_binding(5)[0] == 9
-    assert survey[6]["proposed_kid"] is gsr.compute_alliance_binding(6) is None
+    states = gsr.state_distributions()
+    assert survey[5]["proposed_kid"] == gsr.compute_alliance_binding(states.get("5", []))[0] == 9
+    assert survey[6]["proposed_kid"] is gsr.compute_alliance_binding(states.get("6", [])) is None
     assert survey[7]["proposed_kid"] is None and survey[7]["multistate"]
     assert survey[8]["known"] == 0
 

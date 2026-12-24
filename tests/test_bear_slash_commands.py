@@ -30,7 +30,7 @@ def _interaction():
 
     return SimpleNamespace(
         user=SimpleNamespace(id=1),
-        response=SimpleNamespace(send_message=send_message, defer=defer),
+        response=SimpleNamespace(send_message=send_message, defer=defer, is_done=lambda: False),
         followup=SimpleNamespace(send=followup_send),
     ), sent, followups
 
@@ -60,6 +60,7 @@ def _mk_cog():
 
 def test_player_history_without_records_replies(monkeypatch):
     cog = _mk_cog()
+    monkeypatch.setattr(bt, "alliance_name_of", lambda alliance_id: "TestAlliance")
     inter, sent, followups = _interaction()
 
     asyncio.run(bt.BearTrack.bear_player_history.callback(

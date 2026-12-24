@@ -98,5 +98,5 @@ def test_quote_forces_name_over_id():
 
 def test_resolve_player_force_name_treats_digits_as_name():
     roster = [(999, "517"), (1000, "Someone")]
-    fid, nick, _ = bt._resolve_player("517", roster, force_name=True)
+    fid, nick = bt._resolve_player("517", roster, force_name=True)
     assert (fid, nick) == (999, "517"), "digit-only username not resolved as name"

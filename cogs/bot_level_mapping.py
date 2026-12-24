@@ -38,29 +38,21 @@ def format_furnace_level(raw) -> str:
         lv = int(raw)
     except (TypeError, ValueError):
         return str(raw)
-    if lv > 30:
-        return LEVEL_MAPPING.get(lv, f"Level {lv}")
-    return f"Level {lv}"
+    return LEVEL_MAPPING.get(lv, f"Level {lv}")
 
 
 def parse_furnace_level(text):
     """Raw stove level from a display name ('FC 10 - 2') or a number ('82'), else None."""
-    if text is None:
-        return None
-    raw = str(text).strip()
-    if not raw:
-        return None
+    raw = str(text).strip() if text is not None else ""
     if raw.isdigit():
-        lv = int(raw)
-        return lv if 0 <= lv <= MAX_FURNACE_LEVEL else None
+        return int(raw) if int(raw) <= MAX_FURNACE_LEVEL else None
     squashed = _squash(raw)
     if squashed in _LEVEL_LOOKUP:
         return _LEVEL_LOOKUP[squashed]
     # "Level 25" - format_furnace_level's pre-FC output.
-    if squashed.startswith("LEVEL"):
-        digits = squashed[len("LEVEL"):]
-        if digits.isdigit() and int(digits) <= MAX_FURNACE_LEVEL:
-            return int(digits)
+    digits = squashed.removeprefix("LEVEL")
+    if digits != squashed and digits.isdigit() and int(digits) <= MAX_FURNACE_LEVEL:
+        return int(digits)
     return None
 
 

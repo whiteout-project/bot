@@ -8,6 +8,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from typing import Optional
@@ -16,12 +17,14 @@ import discord
 
 from . import ui_v2
 from .pimp_my_bot import theme, menu_timeout, confirm_timeout, count_text
-from .attendance_ocr_parsers import can_edit_session
 from .bear_track import _isolate_rtl, _ltr_line
 from .alliance_member_edit import new_member_name_input, unknown_fid_refusal
 from .alliance_api_sync import look_up_new_member, store_new_member
 from . import alliance_power_changes
+from .db_helpers import alliance_name_of
 from .attendance_ocr_parsers import (
+    can_edit_session,
+    EVENT_TIME_SLOTS,
     EVENT_TYPES,
     _STAT_LABELS,
     STATS_PANEL_EVENTS,
@@ -43,6 +46,8 @@ from .attendance_ocr_parsers import (
 )
 
 logger = logging.getLogger("alliance")
+
+_ATT_DB = "db/attendance.sqlite"
 
 _STATUS_ICON = {
     "auto":     theme.verifiedIcon,
@@ -116,8 +121,6 @@ class EventReviewView(ui_v2.MenuLayout):
     ROWS_PER_PAGE = 25
 
     def __init__(self, session, *,
-                 registration_value_label: str,
-                 result_value_label: str,
                  existing_session_id: Optional[str] = None,
                  enriching_open_session_id: Optional[str] = None,
                  edit_mode: bool = False):
@@ -129,9 +132,11 @@ class EventReviewView(ui_v2.MenuLayout):
         # "Simple" events (e.g. Alliance Showdown) have no registration and no
         # present/absent concept — everyone takes part; we only record who scored.
         # Suppresses the registration/absent framing in the review.
-        self.simple = bool(getattr(session, "simple_results", False))
-        self.registration_value_label = registration_value_label
-        self.result_value_label = result_value_label
+        self.simple = session.simple_results
+        # Power Rankings is a power snapshot, not an event.
+        self.power_only = session.power_only_snapshot
+        self.registration_value_label = session.registration_value_label
+        self.result_value_label = session.result_value_label
         # Set when re-uploading screenshots for a CLOSED event — Submit
         # updates the closed record in place.
         self.existing_session_id = existing_session_id
@@ -144,8 +149,7 @@ class EventReviewView(ui_v2.MenuLayout):
         self.result_rows = self._enrich_rows(session.result_rows, kind="result")
         # Move results off a duplicate-name twin that didn't register, so an
         # extra roster twin isn't pulled in as a phantom player.
-        reg_fids = {r["fid"] for r in self.registered_rows if r.get("fid")}
-        self._reconcile_result_twins(reg_fids)
+        self._reconcile_result_twins()
         # Cache for the merged per-player view — building it is O(n²) and it's
         # consulted ~6× per render (embed, footer, dropdown count, components).
         # Invalidated in refresh(), which runs after every row-mutating edit.
@@ -156,25 +160,22 @@ class EventReviewView(ui_v2.MenuLayout):
         self.show_unmatched_only = False
         self._build()
 
-    def _reconcile_result_twins(self, reg_fids: set) -> None:
+    def _reconcile_result_twins(self) -> None:
         """A result row matched to a duplicate-name twin who didn't register is
         the same player as an unmatched registered twin — move it onto that fid
         so a 2-player event can't surface a phantom 3rd."""
-        used = {r["fid"] for r in self.result_rows if r.get("fid")}
-        open_reg = reg_fids - used
+        reg_fids = {r["fid"] for r in self.registered_rows if r["fid"]}
+        open_reg = reg_fids - {r["fid"] for r in self.result_rows}
         for r in self.result_rows:
             if not open_reg:
                 return
-            fid = r.get("fid")
-            if fid in reg_fids or not r.get("candidates"):
+            if r["fid"] in reg_fids:
                 continue
             for cand_fid, cand_nick, _score, status in r["candidates"]:
                 if cand_fid in open_reg:
-                    used.discard(fid)
                     r["fid"] = cand_fid
                     r["nickname"] = self._lookup_nickname(cand_fid) or cand_nick
                     r["status"] = status
-                    used.add(cand_fid)
                     open_reg.discard(cand_fid)
                     break
 
@@ -198,12 +199,7 @@ class EventReviewView(ui_v2.MenuLayout):
         return enriched
 
     def _lookup_nickname(self, fid: Optional[int]) -> Optional[str]:
-        if fid is None:
-            return None
-        for f, nick in self.roster:
-            if f == fid:
-                return nick
-        return None
+        return next((nick for f, nick in self.roster if f == fid), None)
 
     @property
     def has_registration(self) -> bool:
@@ -228,7 +224,7 @@ class EventReviewView(ui_v2.MenuLayout):
     @property
     def zero_is_absent(self) -> bool:
         """0-point result = absent (Foundry/Canyon); not for power/simple events."""
-        return not self.simple and not getattr(self.session, "power_only_snapshot", False)
+        return not self.simple and not self.power_only
 
     def _global_to_local(self, global_idx: int) -> tuple[list[dict], int]:
         if global_idx < len(self.registered_rows):
@@ -244,88 +240,78 @@ class EventReviewView(ui_v2.MenuLayout):
         by_fid: dict[int, dict] = {}
         nameless: list[dict] = []
 
-        def _empty(template: dict, source: str, idx: int) -> dict:
+        def _entry(row: dict, **values) -> dict:
             return {
-                "fid": template["fid"],
-                "nickname": template["nickname"],
-                "name": template["name"],
-                "match_status": template["status"],
+                "fid": row["fid"],
+                "nickname": row["nickname"],
+                "name": row["name"],
+                "match_status": row["status"],
                 "registered_value": None,
                 "result_value": None,
-                "_reg_idx": idx if source == "reg" else None,
-                "_res_idx": idx if source == "res" else None,
+                "_reg_idx": None,
+                "_res_idx": None,
+                **values,
             }
 
         for i, r in enumerate(self.registered_rows):
-            entry = _empty(r, "reg", i)
-            entry["registered_value"] = r["value"]
+            entry = _entry(r, registered_value=r["value"], _reg_idx=i)
             if r["fid"]:
                 by_fid[r["fid"]] = entry
             else:
                 nameless.append(entry)
 
         for i, r in enumerate(self.result_rows):
-            if r["fid"] and r["fid"] in by_fid:
-                existing = by_fid[r["fid"]]
-                existing["result_value"] = r["value"]
-                existing["_res_idx"] = i
+            result = {"result_value": r["value"], "_res_idx": i}
+            if r["fid"]:
+                existing = by_fid.setdefault(r["fid"], _entry(r))
+                existing.update(result)
                 if (_MATCH_PRIORITY.get(r["status"], 0)
                         > _MATCH_PRIORITY.get(existing["match_status"], 0)):
                     existing["match_status"] = r["status"]
                     existing["nickname"] = r["nickname"] or existing["nickname"]
-            elif r["fid"]:
-                entry = _empty(r, "res", i)
-                entry["result_value"] = r["value"]
-                by_fid[r["fid"]] = entry
+                continue
+            # Try to fold into an existing reg-side nameless row whose
+            # OCR'd name is the same.
+            norm = _normalize_for_match(r["name"])
+            twin = next((n for n in nameless if n["result_value"] is None
+                         and _normalize_for_match(n["name"]) == norm), None)
+            if twin is not None:
+                twin.update(result)
             else:
-                # Try to fold into an existing reg-side nameless row whose
-                # OCR'd name is the same.
-                norm = _normalize_for_match(r["name"])
-                target = None
-                for n in nameless:
-                    if (n["result_value"] is None
-                            and _normalize_for_match(n["name"]) == norm):
-                        target = n
-                        break
-                if target is not None:
-                    target["result_value"] = r["value"]
-                    target["_res_idx"] = i
-                else:
-                    entry = _empty(r, "res", i)
-                    entry["result_value"] = r["value"]
-                    nameless.append(entry)
+                nameless.append(_entry(r, **result))
 
         rows = list(by_fid.values()) + nameless
-        zero_absent = self.zero_is_absent
         for row in rows:
             rv = row["result_value"]
-            if zero_absent and rv == 0:
-                # Joined but scored nothing — counts as absent.
+            if rv is None or (rv == 0 and self.zero_is_absent):
+                # Joined but scored nothing counts as absent too.
                 row["attendance"] = "absent"
-            elif rv is not None and row["registered_value"] is not None:
+            elif row["registered_value"] is not None:
                 row["attendance"] = "present"
-            elif rv is not None:
+            else:
                 # Game rule: a FID can only join one Foundry/Canyon per cycle,
                 # so a result row with no registration match is by definition
                 # an anomaly — missed Substitute, duplicate name, OCR mismatch,
                 # or no registration uploaded.
                 row["attendance"] = "needs_review"
-            else:
-                row["attendance"] = "absent"
 
         att_order = {"present": 0, "needs_review": 1, "absent": 2}
         rows.sort(key=lambda r: (
-            att_order.get(r["attendance"], 3),
+            att_order[r["attendance"]],
             -(r["result_value"] or r["registered_value"] or 0),
         ))
         self._merged_cache = rows
         return rows
 
+    def _attendance_counts(self) -> Counter:
+        """How many merged players are present, absent and needs_review."""
+        return Counter(r["attendance"] for r in self._build_merged_view())
+
     def _status_banner(self) -> str:
         """What Submit will do. In edit mode there is no Submit."""
         if self.edit_mode:
             return f"{theme.infoIcon} Changes are saved as you make them."
-        if getattr(self.session, "power_only_snapshot", False):
+        if self.power_only:
             text = f"{theme.infoIcon} Submit updates the Power of every matched player."
         elif self.simple:
             text = f"{theme.infoIcon} Everyone who scored. Submit saves the event."
@@ -387,15 +373,13 @@ class EventReviewView(ui_v2.MenuLayout):
         if self.show_unmatched_only:
             return f"{theme.deniedIcon} **Unmatched · {self._unmatched_total()}**"
         if self.mode == "complete":
-            merged = self._build_merged_view()
-            counts = {state: sum(1 for r in merged if r["attendance"] == state)
-                      for state in ("present", "absent", "needs_review")}
+            counts = self._attendance_counts()
             bits = [f"{theme.verifiedIcon} {counts['present']} present"]
             if counts["absent"]:
                 bits.append(f"{theme.deniedIcon} {counts['absent']} absent")
             if counts["needs_review"]:
                 bits.append(f"{theme.warnIcon} {counts['needs_review']} to check")
-            return f"{theme.membersIcon} **Players · {len(merged)}** ({' · '.join(bits)})"
+            return f"{theme.membersIcon} **Players · {counts.total()}** ({' · '.join(bits)})"
         if self.has_registration:
             return f"{theme.userIcon} **Registered · {len(self.registered_rows)}** ({self.registration_value_label})"
         return f"{theme.chartIcon} **Results · {len(self.result_rows)}** ({self.result_value_label})"
@@ -406,9 +390,7 @@ class EventReviewView(ui_v2.MenuLayout):
         if kind == "merged":
             number, icon = key + 1, _ATTENDANCE_ICON.get(row["attendance"], "")
             unsure = row["match_status"] in ("likely", "review")
-            values = []
-            if row["registered_value"] is not None:
-                values.append(f"{self._fmt_reg(row['registered_value'])} {self._reg_tag()}")
+            values = self._registered_values(row)
             if row["attendance"] == "absent":
                 values.append("Absent")
             elif row["result_value"] is not None:
@@ -427,9 +409,7 @@ class EventReviewView(ui_v2.MenuLayout):
         status = row["match_status"] if kind == "merged" else row["status"]
         tag = " (unmatched)" if unmatched else " (unsure)" if status in ("likely", "review") else ""
         if kind == "merged":
-            values = []
-            if row["registered_value"] is not None:
-                values.append(f"{self._fmt_reg(row['registered_value'])} {self._reg_tag()}")
+            values = self._registered_values(row)
             if row["result_value"] is not None:
                 values.append(f"{_format_compact(row['result_value'])} Pts")
             elif row["attendance"] == "absent":
@@ -440,22 +420,22 @@ class EventReviewView(ui_v2.MenuLayout):
             label=_ltr_line(f"#{number} {row['nickname'] or row['name'] or '(unreadable)'}{tag}")[:100],
             value=f"{kind}:{key}", description=" · ".join(values)[:100])
 
-    def _reg_tag(self) -> str:
-        return "CP" if self.registration_value_label == "Combat Power" else "Pwr"
-
-    def _fmt_reg(self, value) -> str:
+    def _registered_values(self, row: dict) -> list[str]:
+        """The power a merged player registered with, or nothing."""
+        value = row["registered_value"]
+        if value is None:
+            return []
         # Combat Power is precise and small; don't abbreviate it.
         if self.registration_value_label == "Combat Power":
-            return _format_int(value)
-        return _format_compact(value)
+            return [f"{_format_int(value)} CP"]
+        return [f"{_format_compact(value)} Pwr"]
 
     def _attention(self) -> list[str]:
         """What the admin should look at before submitting."""
         if self.mode == "complete":
-            merged = self._build_merged_view()
-            to_check = sum(1 for r in merged if r["attendance"] == "needs_review")
-            absent = sum(1 for r in merged if r["attendance"] == "absent")
-            unsure = sum(1 for r in merged if not self._fid_unmatched(r["fid"])
+            counts = self._attendance_counts()
+            to_check, absent = counts["needs_review"], counts["absent"]
+            unsure = sum(1 for r in self._build_merged_view() if not self._fid_unmatched(r["fid"])
                          and r["match_status"] in ("likely", "review"))
         else:
             to_check = 0
@@ -471,22 +451,16 @@ class EventReviewView(ui_v2.MenuLayout):
             bits.append(f"{unsure} unsure {'match' if unsure == 1 else 'matches'}")
         if absent:
             bits.append(f"{absent} will be marked absent")
-        if self.session.detected_time is None and _allowed_time_slots(self.session.db_event_type):
+        if self.session.detected_time is None and _allowed_time_slots(self.session.event_type):
             bits.append("The event time isn't set")
         return bits
 
     def _would_be_absent_count(self) -> int:
-        """Count registered rows that will flip to Absent on submit (0 in registration-only mode)."""
-        if not self.has_result:
-            return 0
-        if self.mode == "complete":
-            present_fids = {r["fid"] for r in self.result_rows if r["fid"]}
-            return sum(1 for r in self.registered_rows
-                       if r["fid"] and r["fid"] not in present_fids)
-        if not self.session.detected_date:
+        """Without a registration in this upload: how many players of the saved one will flip to Absent on submit."""
+        if not self.has_result or not self.session.detected_date:
             return 0
         present_fids = {r["fid"] for r in self.result_rows if r["fid"]}
-        with sqlite3.connect("db/attendance.sqlite", timeout=30.0) as conn:
+        with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT player_id FROM attendance_records ar "
                 "JOIN attendance_sessions s ON ar.session_id = s.session_id "
@@ -494,7 +468,7 @@ class EventReviewView(ui_v2.MenuLayout):
                 "AND COALESCE(s.event_subtype, '') = COALESCE(?, '') "
                 "AND ABS(julianday(s.event_date) - julianday(?)) <= 2 "
                 "AND ar.status = 'registered'",
-                (self.session.db_event_type, self.session.alliance_id,
+                (self.session.event_type, self.session.alliance_id,
                  self.session.detected_legion,
                  self.session.detected_date.isoformat()),
             ).fetchall()
@@ -509,38 +483,21 @@ class EventReviewView(ui_v2.MenuLayout):
 
     def _unmatched_total(self) -> int:
         """How many rows still need a player assigned (across the whole list)."""
-        if self.mode == "complete":
-            return sum(1 for mr in self._build_merged_view()
-                       if self._fid_unmatched(mr["fid"]))
-        return sum(1 for r in self.all_rows if self._fid_unmatched(r.get("fid")))
+        rows = self._build_merged_view() if self.mode == "complete" else self.all_rows
+        return sum(1 for r in rows if self._fid_unmatched(r["fid"]))
 
     def _edit_entries(self) -> list[tuple]:
         """Editable rows in display order (honoring the Unmatched-only filter)
         as (kind, key, row, unmatched); 'kind:key' is the dropdown value mapping
         back to the underlying row."""
-        out = []
-        if self.mode == "complete":
-            for idx, mr in enumerate(self._build_merged_view()):
-                um = self._fid_unmatched(mr["fid"])
-                if self.show_unmatched_only and not um:
-                    continue
-                out.append(("merged", idx, mr, um))
-        else:
-            for gi in range(len(self.all_rows)):
-                bucket, li = self._global_to_local(gi)
-                r = bucket[li]
-                um = self._fid_unmatched(r.get("fid"))
-                if self.show_unmatched_only and not um:
-                    continue
-                out.append(("raw", gi, r, um))
-        return out
-
-    def _dropdown_count(self) -> int:
-        """Count behind pagination — the filtered visible entries."""
-        return len(self._edit_entries())
+        kind, rows = ("merged", self._build_merged_view()) if self.mode == "complete" else ("raw", self.all_rows)
+        entries = [(kind, idx, row, self._fid_unmatched(row["fid"])) for idx, row in enumerate(rows)]
+        if self.show_unmatched_only:
+            return [entry for entry in entries if entry[3]]
+        return entries
 
     def _total_pages(self) -> int:
-        return max(1, (self._dropdown_count() + self.ROWS_PER_PAGE - 1) // self.ROWS_PER_PAGE)
+        return max(1, -(-len(self._edit_entries()) // self.ROWS_PER_PAGE))
 
     def _build(self):
         pages = self._total_pages()
@@ -580,13 +537,13 @@ class EventReviewView(ui_v2.MenuLayout):
         session = self.session
         buttons = [ui_v2.button("Add Row", self._on_add_row, emoji=theme.addIcon),
                    # A power snapshot has no event fields but the date.
-                   ui_v2.button("Set Date" if getattr(session, "power_only_snapshot", False) else "Edit Event Info",
+                   ui_v2.button("Set Date" if self.power_only else "Edit Event Info",
                                 self._on_edit_header, emoji=theme.editListIcon)]
-        if _allowed_time_slots(session.db_event_type):
+        if _allowed_time_slots(session.event_type):
             buttons.append(ui_v2.button(f"Time: {session.detected_time or 'not set'}", self._on_set_time,
                                         emoji=theme.timeIcon))
         # Canyon result mails have a stats and MVP panel, so it can always be filled in there.
-        if session.db_event_type in STATS_PANEL_EVENTS or session.stats or session.mvps:
+        if session.event_type in STATS_PANEL_EVENTS or session.stats or session.mvps:
             buttons.append(ui_v2.button("Stats & MVPs", self._on_edit_stats, emoji=theme.crownIcon))
         if session.alliance_scores:
             buttons.append(ui_v2.button("Edit Scoreboard", self._on_edit_scoreboard, emoji=theme.shieldIcon))
@@ -622,46 +579,29 @@ class EventReviewView(ui_v2.MenuLayout):
                 await ui_v2.change(self.session.progress_message, ui_v2.notice(
                     "Nobody finished this review, so nothing was saved. Upload the screenshots again to start over.",
                     title=f"{theme.hourglassIcon} Review Expired"))
-            except (discord.NotFound, discord.HTTPException):
+            except discord.HTTPException:
                 pass
         self.session.cog.end_session(self.session.channel.id, self.session.uploader_id)
 
     # ── callbacks ─────────────────────────────────────────────────────────
 
     async def _on_edit_row(self, interaction: discord.Interaction):
-        raw = interaction.data["values"][0]
-        kind, _, idx_str = raw.partition(":")
-        try:
-            idx = int(idx_str)
-        except ValueError:
-            await interaction.response.send_message(
-                f"{theme.deniedIcon} Bad row reference.", ephemeral=True,
-            )
+        kind, _, idx = interaction.data["values"][0].partition(":")
+        rows = self._build_merged_view() if kind == "merged" else self.all_rows
+        idx = int(idx)
+        if idx >= len(rows):
+            await ui_v2.tell(interaction, f"{theme.deniedIcon} That row no longer exists.")
             return
-        if kind == "merged":
-            merged = self._build_merged_view()
-            if idx >= len(merged):
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} That row no longer exists.", ephemeral=True,
-                )
-                return
-            await interaction.response.send_modal(_EditMergedRowModal(self, merged[idx]))
-        else:
-            if idx >= len(self.all_rows):
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} That row no longer exists.", ephemeral=True,
-                )
-                return
-            await interaction.response.send_modal(_EditRowModal(self, idx))
+        await interaction.response.send_modal(
+            _EditMergedRowModal(self, rows[idx]) if kind == "merged" else _EditRowModal(self, idx))
 
     async def _on_add_row(self, interaction: discord.Interaction):
         if self.mode == "complete":
             # Ask which bucket the row goes into.
             await _AddRowBucketView(self).display(interaction)
             return
-        # Single-mode sessions: target the bucket that's populated.
-        target = "registration" if self.mode == "registration" else "result"
-        await interaction.response.send_modal(_AddRowModal(self, kind=target))
+        # Single-mode sessions: the mode is the bucket that's populated.
+        await interaction.response.send_modal(_AddRowModal(self, kind=self.mode))
 
     async def _on_edit_header(self, interaction: discord.Interaction):
         await interaction.response.send_modal(_EditEventInfoModal(self))
@@ -670,16 +610,14 @@ class EventReviewView(ui_v2.MenuLayout):
         await interaction.response.send_modal(_EditScoreboardModal(self))
 
     async def _on_set_time(self, interaction: discord.Interaction):
-        await _TimeSlotPickerView(self, _allowed_time_slots(self.session.db_event_type)).display(interaction)
+        await _TimeSlotPickerView(self, _allowed_time_slots(self.session.event_type)).display(interaction)
 
     async def _on_prev(self, interaction: discord.Interaction):
-        if self.page > 0:
-            self.page -= 1
+        self.page -= 1
         await self.refresh(interaction)
 
     async def _on_next(self, interaction: discord.Interaction):
-        if self.page < self._total_pages() - 1:
-            self.page += 1
+        self.page += 1
         await self.refresh(interaction)
 
     async def _on_toggle_unmatched(self, interaction: discord.Interaction):
@@ -705,10 +643,7 @@ class EventReviewView(ui_v2.MenuLayout):
     async def _do_delete_event(self, interaction: discord.Interaction):
         delete_session(self.existing_session_id)
         self.stop()
-        attendance_cog = self.session.cog.bot.get_cog("Attendance")
-        if attendance_cog:
-            await attendance_cog.show_session_selection_for_marking(
-                interaction, self.session.alliance_id)
+        await self._on_back_edit(interaction)
 
     async def _save_edit(self, interaction: discord.Interaction):
         """Refresh the screen, then persist immediately when editing a saved
@@ -721,8 +656,7 @@ class EventReviewView(ui_v2.MenuLayout):
             except Exception as e:
                 logger.exception("Attendance edit autosave failed")
                 try:
-                    await interaction.followup.send(
-                        f"{theme.deniedIcon} Couldn't save the edit: {e}", ephemeral=True)
+                    await ui_v2.tell(interaction, f"{theme.deniedIcon} Couldn't save the edit: {e}")
                 except Exception:
                     pass
 
@@ -748,14 +682,14 @@ class EventReviewView(ui_v2.MenuLayout):
         if not interaction.response.is_done():
             await interaction.response.defer()
         try:
-            session_id, _ = self._persist()
+            session_id = self._persist()
         except Exception as e:
             logger.exception("EventReview submit failed")
             await interaction.followup.send(
                 f"{theme.deniedIcon} Submit failed: {e}", ephemeral=True,
             )
             return
-        if getattr(self.session, "power_only_snapshot", False):
+        if self.power_only:
             post = self._power_snapshot_post()
         else:
             post = self._result_post(session_id)
@@ -775,29 +709,28 @@ class EventReviewView(ui_v2.MenuLayout):
 
     # ── persistence ───────────────────────────────────────────────────────
 
-    def _persist(self) -> tuple[str, list[dict]]:
+    def _persist(self) -> Optional[str]:
         """Write session + scoreboard + stats + MVPs + players by mode, returning
-        (session_id, absent_rows). Registration-only stays open; result-only and
+        the session_id. Registration-only stays open; result-only and
         complete close after marking absentees."""
         update_fn = (
             update_users_combat_power
-            if self.session.db_event_type == "foundry_battle"
+            if self.session.event_type == "foundry_battle"
             else update_users_power
         )
         ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self._last_ts = ts
 
-        # Power Rankings is a power snapshot, not an event — write users.power for
-        # matched rows and record no attendance.
-        if getattr(self.session, "power_only_snapshot", False):
-            return self._persist_power_snapshot(ts), []
+        if self.power_only:
+            self._persist_power_snapshot(ts)
+            return None
 
         if self.mode == "registration":
-            return self._persist_registration_only(update_fn, ts), []
+            return self._persist_registration_only(update_fn, ts)
 
         if self.existing_session_id is not None:
             session_id = self.existing_session_id
-            with sqlite3.connect("db/attendance.sqlite", timeout=30.0) as conn:
+            with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
                 conn.execute(
                     "UPDATE attendance_sessions SET awaiting_result = 1 "
                     "WHERE session_id = ?", (session_id,))
@@ -810,19 +743,10 @@ class EventReviewView(ui_v2.MenuLayout):
                 conn.commit()
         else:
             session_id = _find_or_create_session(
-                event_type=self.session.db_event_type,
-                event_date=self.session.detected_date,
-                event_subtype=self.session.detected_legion,
-                alliance_id=self.session.alliance_id,
-                date_confidence=self.session.date_confidence,
-            )
+                **self._event_key(), date_confidence=self.session.date_confidence)
 
-        with sqlite3.connect("db/attendance.sqlite", timeout=30.0) as conn:
-            conn.execute(
-                "UPDATE attendance_sessions "
-                "SET alliance_rank = ?, event_time = ? WHERE session_id = ?",
-                (self.session.alliance_rank, self.session.detected_time, session_id),
-            )
+        with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
+            self._update_session_rank_time(conn, session_id)
             self._write_scoreboard(conn, session_id)
             self._write_stats(conn, session_id)
             self._write_mvps(conn, session_id)
@@ -839,56 +763,53 @@ class EventReviewView(ui_v2.MenuLayout):
 
         next_unmatched = _unmatched_id_floor(session_id) - 1
         present_fids = set()
-        zero_absent = self.zero_is_absent
         for r in self.result_rows:
             # Honor a reopened row's saved present/absent so an untouched Submit
             # round-trips unchanged; edits clear it and fall back to the rule
             # (0 points = joined-but-did-nothing = absent for Foundry/Canyon).
             row_status = r.get("saved_status") or (
-                "absent" if (zero_absent and not r["value"]) else "present")
+                "absent" if (self.zero_is_absent and not r["value"]) else "present")
             if r["fid"]:
-                if row_status == "present":
-                    present_fids.add(r["fid"])
                 learn_name_alias(self.session.alliance_id, r["name"], r["fid"])
                 row_fid: int = r["fid"]
+            elif reg_fids := unmatched_reg_by_name.get(_normalize_for_match(r["name"])):
+                row_fid = reg_fids.pop(0)
             else:
-                norm = _normalize_for_match(r["name"])
-                matched_neg = None
-                if norm and unmatched_reg_by_name.get(norm):
-                    matched_neg = unmatched_reg_by_name[norm].pop(0)
-                if matched_neg is not None:
-                    row_fid = matched_neg
-                    if row_status == "present":
-                        present_fids.add(row_fid)
-                else:
-                    row_fid = next_unmatched
-                    next_unmatched -= 1
+                row_fid = next_unmatched
+                next_unmatched -= 1
+            if row_status == "present":
+                present_fids.add(row_fid)
             _upsert_attendance_row(
                 session_id=session_id,
-                event_type=self.session.db_event_type,
-                event_date=self.session.detected_date,
-                event_subtype=self.session.detected_legion,
-                alliance_id=self.session.alliance_id,
+                **self._event_key(),
                 fid=row_fid,
                 name=r["nickname"] or r["name"],
                 status=row_status,
                 points=r["value"],
             )
-        absent_rows = _mark_registered_as_absent(session_id, except_fids=present_fids)
+        _mark_registered_as_absent(session_id, except_fids=present_fids)
         _close_session(session_id)
-        return session_id, absent_rows
+        return session_id
 
-    def _persist_power_snapshot(self, ts: str) -> Optional[str]:
+    def _persist_power_snapshot(self, ts: str) -> None:
         """Power Rankings: update users.power for each matched row, learn the
-        alias, and record NO attendance. Returns None (there is no session)."""
-        count = 0
+        alias, and record NO attendance."""
         for r in self.result_rows:
             if r["fid"]:
                 update_users_power(r["fid"], r["value"], ts)
                 learn_name_alias(self.session.alliance_id, r["name"], r["fid"])
-                count += 1
-        self._power_updated_count = count
-        return None
+
+    def _event_key(self) -> dict:
+        """What identifies the event, as the session and attendance-row helpers take it."""
+        return {"event_type": self.session.event_type, "event_date": self.session.detected_date,
+                "event_subtype": self.session.detected_legion, "alliance_id": self.session.alliance_id}
+
+    def _update_session_rank_time(self, conn, session_id: str) -> None:
+        conn.execute(
+            "UPDATE attendance_sessions "
+            "SET alliance_rank = ?, event_time = ? WHERE session_id = ?",
+            (self.session.alliance_rank, self.session.detected_time, session_id),
+        )
 
     def _update_session_date_legion(self, conn, session_id: str) -> None:
         event_date = self.session.detected_date
@@ -900,23 +821,11 @@ class EventReviewView(ui_v2.MenuLayout):
         )
 
     def _persist_registration_only(self, update_fn, ts: str) -> str:
-        if self.existing_session_id is not None:
-            session_id = self.existing_session_id
-        else:
-            session_id = _find_or_create_session(
-                event_type=self.session.db_event_type,
-                event_date=self.session.detected_date,
-                event_subtype=self.session.detected_legion,
-                alliance_id=self.session.alliance_id,
-                date_confidence=self.session.date_confidence,
-            )
+        session_id = self.existing_session_id or _find_or_create_session(
+            **self._event_key(), date_confidence=self.session.date_confidence)
         self._write_registered_rows(session_id, update_fn, ts)
-        with sqlite3.connect("db/attendance.sqlite", timeout=30.0) as conn:
-            conn.execute(
-                "UPDATE attendance_sessions "
-                "SET alliance_rank = ?, event_time = ? WHERE session_id = ?",
-                (self.session.alliance_rank, self.session.detected_time, session_id),
-            )
+        with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
+            self._update_session_rank_time(conn, session_id)
             if self.existing_session_id is not None:
                 self._update_session_date_legion(conn, session_id)
             conn.commit()
@@ -927,7 +836,7 @@ class EventReviewView(ui_v2.MenuLayout):
         """Wipe + reinsert registered rows; return normalized-name → placeholder
         negative-fids for unmatched reg rows, so the result pass can fold
         unmatched results onto the same row by name."""
-        with sqlite3.connect("db/attendance.sqlite", timeout=30.0) as conn:
+        with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
             conn.execute(
                 "DELETE FROM attendance_records WHERE session_id = ? AND status = 'registered'",
                 (session_id,),
@@ -948,10 +857,7 @@ class EventReviewView(ui_v2.MenuLayout):
                     name_to_neg.setdefault(norm, []).append(row_fid)
             _record_attendance_row(
                 session_id=session_id,
-                event_type=self.session.db_event_type,
-                event_date=self.session.detected_date,
-                event_subtype=self.session.detected_legion,
-                alliance_id=self.session.alliance_id,
+                **self._event_key(),
                 fid=row_fid,
                 name=r["nickname"] or r["name"],
                 status="registered",
@@ -959,26 +865,14 @@ class EventReviewView(ui_v2.MenuLayout):
             )
         return name_to_neg
 
-    def _own_alliance_name(self) -> Optional[str]:
-        with sqlite3.connect("db/alliance.sqlite", timeout=30.0) as conn:
-            row = conn.execute(
-                "SELECT name FROM alliance_list WHERE alliance_id = ?",
-                (self.session.alliance_id,),
-            ).fetchone()
-        return row[0] if row else None
-
     def _is_own_scoreboard_entry(self, sc: dict) -> bool:
-        own = self._own_alliance_name() or ""
+        own = alliance_name_of(self.session.alliance_id)
         if not own:
             return False
         own_clean = re.sub(r"[\[\]]", "", own).casefold()
         tag = (sc.get("tag") or "").casefold()
         name = (sc.get("name") or "").casefold()
-        if tag and tag in own_clean:
-            return True
-        if name and (name == own_clean or name in own_clean or own_clean in name):
-            return True
-        return False
+        return bool(tag and tag in own_clean) or bool(name and (name in own_clean or own_clean in name))
 
     def _write_scoreboard(self, conn, session_id: str):
         conn.execute(
@@ -1025,7 +919,7 @@ class EventReviewView(ui_v2.MenuLayout):
     # ── what stays after Submit ───────────────────────────────────────────
 
     def _previous_event_total(self, session_id: str) -> Optional[int]:
-        with sqlite3.connect("db/attendance.sqlite", timeout=30.0) as conn:
+        with sqlite3.connect(_ATT_DB, timeout=30.0) as conn:
             prior = conn.execute(
                 "SELECT session_id FROM attendance_sessions "
                 "WHERE event_type = ? AND alliance_id = ? "
@@ -1033,7 +927,7 @@ class EventReviewView(ui_v2.MenuLayout):
                 "AND session_id != ? "
                 "AND event_date < COALESCE(?, '9999-12-31') "
                 "ORDER BY event_date DESC LIMIT 1",
-                (self.session.db_event_type, self.session.alliance_id,
+                (self.session.event_type, self.session.alliance_id,
                  self.session.detected_legion, session_id,
                  self.session.detected_date.isoformat() if self.session.detected_date else None),
             ).fetchone()
@@ -1050,7 +944,7 @@ class EventReviewView(ui_v2.MenuLayout):
         cfg = EVENT_TYPES.get(self.session.event_type)
         matched = sorted((r for r in self.result_rows if r["fid"]), key=lambda r: -(r["value"] or 0))
         unmatched = len(self.result_rows) - len(matched)
-        lead = f"{theme.chartIcon} Power updated for {count_text(self._power_updated_count, 'player')}."
+        lead = f"{theme.chartIcon} Power updated for {count_text(len(matched), 'player')}."
         if unmatched:
             lead += (f"\n{theme.warnIcon} {count_text(unmatched, 'unmatched row')} skipped. "
                      "Upload again to assign them.")
@@ -1095,10 +989,8 @@ class EventReviewView(ui_v2.MenuLayout):
             lines.append(f"{count_text(len(self.registered_rows), 'player')} registered"
                          + (f", {unmatched} unmatched" if unmatched else ""))
         else:
-            merged = self._build_merged_view()
-            present = sum(1 for r in merged if r["attendance"] == "present")
-            absent = sum(1 for r in merged if r["attendance"] == "absent")
-            to_check = sum(1 for r in merged if r["attendance"] == "needs_review")
+            counts = self._attendance_counts()
+            present, absent, to_check = counts["present"], counts["absent"], counts["needs_review"]
             lines.append(f"{present} of {present + absent} registered players scored, {absent} marked absent" if absent
                          else f"{count_text(present, 'player')} scored")
             if to_check:
@@ -1165,7 +1057,7 @@ class _StatsMvpEditView(_SubScreen):
         (so a missed panel can be filled from scratch), plus any already parsed."""
         order = list(_STAT_LABELS)
         keys = set(self.parent.session.stats) | {m["stat_key"] for m in self.parent.session.mvps}
-        if self.parent.session.db_event_type in STATS_PANEL_EVENTS:
+        if self.parent.session.event_type in STATS_PANEL_EVENTS:
             keys |= set(order)
         return sorted(keys, key=lambda k: order.index(k) if k in order else len(order))
 
@@ -1252,6 +1144,17 @@ def _insert_member(fid, member, alliance_id):
         conn.commit()
 
 
+async def _finish_row_edit(interaction: discord.Interaction, view: "EventReviewView", notes: list[str]) -> None:
+    """Saves an edited or added row, then tells the admin what it was matched to and what moved for it."""
+    await view._save_edit(interaction)
+    if notes:
+        await interaction.followup.send("\n".join(notes), ephemeral=True)
+
+
+def _value_label(view: "EventReviewView", kind: str) -> str:
+    return view.registration_value_label if kind == "registration" else view.result_value_label
+
+
 class _StatEditModal(discord.ui.Modal):
     """Edit one stat's aggregate total and its MVP (player + value) together.
     Blank the total to clear the stat; blank the MVP player to clear the MVP."""
@@ -1301,13 +1204,12 @@ class _StatEditModal(discord.ui.Modal):
                 await interaction.response.send_message(
                     f"{theme.deniedIcon} MVP value must be a whole number.", ephemeral=True)
                 return
-            fid, nickname, _status, note = await _resolve_player_field(
+            _fid, nickname, _status, note = await _resolve_player_field(
                 interaction, parent, player_text)
             session.mvps.append({
                 "stat_key": self.stat_key,
                 "name": nickname or player_text,
                 "value": mvp_value,
-                "fid_str": str(fid) if fid else None,
             })
 
         # Autosave when editing a saved session (mirrors the row-edit path).
@@ -1316,12 +1218,7 @@ class _StatEditModal(discord.ui.Modal):
                 parent._persist()
             except Exception as e:
                 logger.exception("Attendance stat/MVP autosave failed")
-                if interaction.response.is_done():
-                    await interaction.followup.send(
-                        f"{theme.deniedIcon} Couldn't save: {e}", ephemeral=True)
-                else:
-                    await interaction.response.send_message(
-                        f"{theme.deniedIcon} Couldn't save: {e}", ephemeral=True)
+                await ui_v2.tell(interaction, f"{theme.deniedIcon} Couldn't save: {e}")
                 return
 
         await self.sub_view.rerender(interaction)
@@ -1339,9 +1236,6 @@ class _EditMergedRowModal(discord.ui.Modal):
         display = merged_row.get("nickname") or merged_row.get("name") or "player"
         super().__init__(title=f"Edit {display}"[:45])
         self.view = view
-        self.merged_row = merged_row
-        self.reg_idx = merged_row.get("_reg_idx")
-        self.res_idx = merged_row.get("_res_idx")
         self._orig_player = display
 
         self.player_input = discord.ui.TextInput(
@@ -1351,79 +1245,49 @@ class _EditMergedRowModal(discord.ui.Modal):
         self.add_item(self.player_input)
         # Offer a field for every phase the event has, not just the buckets this
         # row already fills — so a missing Combat Power / result can be added here.
-        if view.has_registration:
-            self.reg_value_input: Optional[discord.ui.TextInput] = discord.ui.TextInput(
-                label=f"Reg power ({view.registration_value_label})"[:45],
-                default=str(merged_row.get("registered_value") or 0),
+        self.fields = []  # (bucket, the row's index in it or None, kind, value input)
+        for bucket, idx, kind, label, value in (
+                (view.registered_rows, merged_row.get("_reg_idx"), "registration", "Reg power",
+                 merged_row.get("registered_value")),
+                (view.result_rows, merged_row.get("_res_idx"), "result", "Result pts", merged_row.get("result_value"))):
+            if not bucket:
+                continue
+            value_input = discord.ui.TextInput(
+                label=f"{label} ({_value_label(view, kind)})"[:45], default=str(value or 0),
                 required=False, max_length=15,
             )
-            self.add_item(self.reg_value_input)
-        else:
-            self.reg_value_input = None
-        if view.has_result:
-            self.res_value_input: Optional[discord.ui.TextInput] = discord.ui.TextInput(
-                label=f"Result pts ({view.result_value_label})"[:45],
-                default=str(merged_row.get("result_value") or 0),
-                required=False, max_length=15,
-            )
-            self.add_item(self.res_value_input)
-        else:
-            self.res_value_input = None
+            self.add_item(value_input)
+            self.fields.append((bucket, idx, kind, value_input))
         self.name_input = new_member_name_input(merged_row.get("name"), merged_row.get("fid"))
         self.add_item(self.name_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not self.player_input.value.strip():
-            for bucket, idx in self._underlying_targets():
+        name = self.player_input.value.strip()
+        if not name:
+            for bucket, idx, _kind, _value_input in self.fields:
                 if idx is not None and idx < len(bucket):
                     del bucket[idx]
             await self.view._save_edit(interaction)
             return
 
         fid, nickname, status, note = await _resolve_player_field(
-            interaction, self.view, self.player_input.value, new_name=self.name_input.value)
-        name = self.player_input.value.strip()
-        displaced = []
+            interaction, self.view, name, new_name=self.name_input.value)
+        notes = [note] if note and name != self._orig_player else []
         # Update the row in place (keeps its OCR name for the alias DB); if a
         # bucket has no row yet but a value was entered, create one.
-        if self.reg_value_input is not None:
-            reg_i = self._apply(self.view.registered_rows, self.reg_idx,
-                                _parse_value_input(self.reg_value_input.value) or 0,
-                                "registration", fid, nickname, status, name)
-            if fid and reg_i is not None:
-                displaced += self.view._apply_fid_collision(self.view.registered_rows, reg_i, fid)
-        if self.res_value_input is not None:
-            res_i = self._apply(self.view.result_rows, self.res_idx,
-                                _parse_value_input(self.res_value_input.value) or 0,
-                                "result", fid, nickname, status, name)
-            if fid and res_i is not None:
-                displaced += self.view._apply_fid_collision(self.view.result_rows, res_i, fid)
-        await self.view._save_edit(interaction)
-        messages = []
-        if note and name != self._orig_player:
-            messages.append(note)
-        messages.extend(displaced)
-        if messages:
-            await interaction.followup.send("\n".join(messages), ephemeral=True)
-
-    @staticmethod
-    def _apply(bucket, idx, value, kind, fid, nickname, status, name) -> Optional[int]:
-        if idx is not None and idx < len(bucket):
-            bucket[idx].update(
-                {"value": value, "fid": fid, "nickname": nickname, "status": status,
-                 "saved_status": None})  # editing clears the stored present/absent
-            return idx
-        elif value:
-            bucket.append({"name": nickname or name, "value": value, "fid": fid,
-                           "nickname": nickname, "status": status, "_kind": kind})
-            return len(bucket) - 1
-        return None
-
-    def _underlying_targets(self) -> list[tuple[list[dict], Optional[int]]]:
-        return [
-            (self.view.registered_rows, self.reg_idx),
-            (self.view.result_rows, self.res_idx),
-        ]
+        for bucket, idx, kind, value_input in self.fields:
+            match = {"value": _parse_value_input(value_input.value) or 0,
+                     "fid": fid, "nickname": nickname, "status": status}
+            if idx is not None and idx < len(bucket):
+                bucket[idx].update(match, saved_status=None)  # editing clears the stored present/absent
+            elif match["value"]:
+                idx = len(bucket)
+                bucket.append({"name": nickname or name, "_kind": kind, **match})
+            else:
+                continue
+            if fid:
+                notes += self.view._apply_fid_collision(bucket, idx, fid)
+        await _finish_row_edit(interaction, self.view, notes)
 
 
 class _EditRowModal(discord.ui.Modal):
@@ -1432,14 +1296,8 @@ class _EditRowModal(discord.ui.Modal):
     def __init__(self, view: EventReviewView, global_idx: int):
         super().__init__(title=f"Edit Row #{global_idx + 1}"[:45])
         self.view = view
-        self.global_idx = global_idx
-        bucket, local_idx = view._global_to_local(global_idx)
-        self.bucket = bucket
-        self.local_idx = local_idx
-        row = bucket[local_idx]
-        value_label = (view.registration_value_label
-                       if row["_kind"] == "registration"
-                       else view.result_value_label)
+        self.bucket, self.local_idx = view._global_to_local(global_idx)
+        row = self.bucket[self.local_idx]
 
         self._orig_player = row.get("nickname") or row.get("name") or ""
         self.player_input = discord.ui.TextInput(
@@ -1448,7 +1306,7 @@ class _EditRowModal(discord.ui.Modal):
             required=False, max_length=80,
         )
         self.value_input = discord.ui.TextInput(
-            label=f"Value ({value_label})"[:45],
+            label=f"Value ({_value_label(view, row['_kind'])})"[:45],
             default=str(row.get("value") or 0),
             required=True, max_length=15,
         )
@@ -1458,8 +1316,9 @@ class _EditRowModal(discord.ui.Modal):
         self.add_item(self.name_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not self.player_input.value.strip():
-            if self.local_idx is not None and self.local_idx < len(self.bucket):
+        player_text = self.player_input.value.strip()
+        if not player_text:
+            if self.local_idx < len(self.bucket):
                 del self.bucket[self.local_idx]
             await self.view._save_edit(interaction)
             return
@@ -1471,21 +1330,16 @@ class _EditRowModal(discord.ui.Modal):
             return
 
         fid, nickname, status, note = await _resolve_player_field(
-            interaction, self.view, self.player_input.value, new_name=self.name_input.value)
-        displaced = []
-        if self.local_idx is not None and self.local_idx < len(self.bucket):
+            interaction, self.view, player_text, new_name=self.name_input.value)
+        notes = [note] if note and player_text != self._orig_player else []
+        if self.local_idx < len(self.bucket):
             # Update in place so the original OCR name (alias key) and _kind survive.
             self.bucket[self.local_idx].update(
                 {"value": value, "fid": fid, "nickname": nickname, "status": status,
                  "saved_status": None})  # editing clears the stored present/absent
-            displaced = self.view._apply_fid_collision(self.bucket, self.local_idx, fid) if fid else []
-        await self.view._save_edit(interaction)
-        messages = []
-        if note and self.player_input.value.strip() != self._orig_player:
-            messages.append(note)
-        messages.extend(displaced)
-        if messages:
-            await interaction.followup.send("\n".join(messages), ephemeral=True)
+            if fid:
+                notes += self.view._apply_fid_collision(self.bucket, self.local_idx, fid)
+        await _finish_row_edit(interaction, self.view, notes)
 
 
 class _AddRowModal(discord.ui.Modal):
@@ -1495,15 +1349,12 @@ class _AddRowModal(discord.ui.Modal):
         super().__init__(title=f"Add {kind.title()} Row"[:45])
         self.view = view
         self.kind = kind
-        value_label = (view.registration_value_label
-                       if kind == "registration"
-                       else view.result_value_label)
         self.player_input = discord.ui.TextInput(
             label="Player (ID or name)",
             required=True, max_length=80,
         )
         self.value_input = discord.ui.TextInput(
-            label=f"Value ({value_label})"[:45],
+            label=f"Value ({_value_label(view, kind)})"[:45],
             required=True, max_length=15,
         )
         self.name_input = new_member_name_input()
@@ -1527,25 +1378,20 @@ class _AddRowModal(discord.ui.Modal):
 
         fid, nickname, status, note = await _resolve_player_field(
             interaction, self.view, player_text, new_name=self.name_input.value)
-        new_row = {
+        bucket = (self.view.registered_rows if self.kind == "registration"
+                  else self.view.result_rows)
+        bucket.append({
             "name": nickname or player_text,
             "value": value,
             "fid": fid,
             "nickname": nickname,
             "status": status,
             "_kind": self.kind,
-        }
-        bucket = (self.view.registered_rows if self.kind == "registration"
-                  else self.view.result_rows)
-        bucket.append(new_row)
-        displaced = self.view._apply_fid_collision(bucket, len(bucket) - 1, fid) if fid else []
-        await self.view._save_edit(interaction)
-        messages = []
-        if note:
-            messages.append(note)
-        messages.extend(displaced)
-        if messages:
-            await interaction.followup.send("\n".join(messages), ephemeral=True)
+        })
+        notes = [note] if note else []
+        if fid:
+            notes += self.view._apply_fid_collision(bucket, len(bucket) - 1, fid)
+        await _finish_row_edit(interaction, self.view, notes)
 
 
 class _AddRowBucketView(_SubScreen):
@@ -1573,7 +1419,7 @@ class _EditEventInfoModal(discord.ui.Modal):
 
     def __init__(self, view: EventReviewView):
         session = view.session
-        power_only = getattr(session, "power_only_snapshot", False)
+        power_only = view.power_only
         super().__init__(title="Set Date" if power_only else "Edit Event Info")
         self.view = view
         self.date_input = discord.ui.TextInput(
@@ -1583,8 +1429,6 @@ class _EditEventInfoModal(discord.ui.Modal):
         )
         self.add_item(self.date_input)
         # Legion / alliance rank don't apply to simple events — date only.
-        self.legion_input = None
-        self.rank_input = None
         if not view.simple:
             self.legion_input = discord.ui.TextInput(
                 label="Legion (1 or 2)",
@@ -1614,14 +1458,13 @@ class _EditEventInfoModal(discord.ui.Modal):
         else:
             session.detected_date = None
 
-        if self.legion_input is not None:
+        if not self.view.simple:
             legion_raw = self.legion_input.value.strip()
             if legion_raw in ("1", "2"):
                 session.detected_legion = f"Legion {legion_raw}"
             elif not legion_raw:
                 session.detected_legion = None
 
-        if self.rank_input is not None:
             rank_raw = self.rank_input.value.strip()
             if rank_raw.isdigit():
                 session.alliance_rank = int(rank_raw)
@@ -1683,6 +1526,5 @@ class _TimeSlotPickerView(_SubScreen):
         await self.parent._save_edit(interaction)
 
 
-def _allowed_time_slots(db_event_type: str) -> tuple[str, ...]:
-    from .attendance_ocr_parsers import EVENT_TIME_SLOTS
-    return EVENT_TIME_SLOTS.get(db_event_type, ())
+def _allowed_time_slots(event_type: str) -> tuple[str, ...]:
+    return EVENT_TIME_SLOTS.get(event_type, ())

@@ -55,11 +55,11 @@ DEFAULT_PROFILE = {
     "auth_header": "Authorization",
     "per_minute": 30,
     "per_day": 1000,
-    "fields": {name: "" for name in FIELDS},
+    "fields": dict.fromkeys(FIELDS, ""),
     "roster_path": "",
     "roster_list": "",
     "roster_id": "",
-    "roster_fields": {name: "" for name in ROSTER_FIELDS},
+    "roster_fields": dict.fromkeys(ROSTER_FIELDS, ""),
 }
 PATH_GROUPS = {"fields": FIELDS, "roster_fields": ROSTER_FIELDS}
 
@@ -222,7 +222,7 @@ def import_profile(text: str):
     try:
         raw = json.loads(text)
     except ValueError:
-        return None, NOT_A_PROFILE
+        raw = None
     if not isinstance(raw, dict):
         return None, NOT_A_PROFILE
     profile = normalise(raw)
@@ -298,43 +298,24 @@ KEEP_MINUTES_MIN = 1
 KEEP_MINUTES_MAX = 1440
 
 
+def _read(parse, default=None):
+    """Reads a stored text with `parse`; `default` when it's empty or broken."""
+    def read(value):
+        try:
+            return parse(value) if value else default
+        except ValueError:
+            return default
+    return read
+
+
 def _json_dict(value) -> dict:
-    try:
-        value = json.loads(value or "")
-    except ValueError:
-        return {}
+    value = _read(json.loads)(value)
     return value if isinstance(value, dict) else {}
 
 
 def _json_list(value) -> list:
-    try:
-        value = json.loads(value or "")
-    except ValueError:
-        return []
+    value = _read(json.loads)(value)
     return [str(item) for item in value] if isinstance(value, list) else []
-
-
-def _float_or_none(value):
-    try:
-        return float(value) if value else None
-    except ValueError:
-        return None
-
-
-def _datetime(value):
-    try:
-        return datetime.fromisoformat(value) if value else None
-    except ValueError:
-        return None
-
-
-def _int_or(default):
-    def parse(value) -> int:
-        try:
-            return int(value or default)
-        except ValueError:
-            return default
-    return parse
 
 
 def _int_within(low, high, unit):
@@ -364,22 +345,22 @@ SETTINGS = {
                 lambda profile: json.dumps(normalise(profile))),
     "key": ('api_sync_key', lambda value: value or "", str.strip),
     "enabled": ('api_sync_enabled', lambda value: value == '1', _flag),
-    "interval": ('api_sync_interval_hours', _int_or(INTERVAL_DEFAULT_HOURS),
+    "interval": ('api_sync_interval_hours', _read(int, INTERVAL_DEFAULT_HOURS),
                  _int_within(INTERVAL_MIN_HOURS, INTERVAL_MAX_HOURS, "hours")),
     "last_run": ('api_sync_last_run', _json_dict, json.dumps),
-    "last_queued": ('api_sync_last_queued', _datetime, datetime.isoformat),
+    "last_queued": ('api_sync_last_queued', _read(datetime.fromisoformat), datetime.isoformat),
     "budget": ('api_sync_budget', _json_dict, json.dumps),
     "keep": ('api_sync_autodelete', _keep_mode, KEEP_STORED.__getitem__),
-    "keep_minutes": ('api_sync_keep_minutes', _int_or(KEEP_MINUTES_DEFAULT),
+    "keep_minutes": ('api_sync_keep_minutes', _read(int, KEEP_MINUTES_DEFAULT),
                      _int_within(KEEP_MINUTES_MIN, KEEP_MINUTES_MAX, "minutes")),
     "tags": ('api_sync_tags', _json_dict, json.dumps),
-    "troop_interval": ('api_sync_troop_interval_hours', _int_or(TROOP_INTERVAL_DEFAULT_HOURS),
+    "troop_interval": ('api_sync_troop_interval_hours', _read(int, TROOP_INTERVAL_DEFAULT_HOURS),
                        _int_within(0, INTERVAL_MAX_HOURS, "hours")),
     "troop_alliances": ('api_sync_troop_alliances', _json_list, json.dumps),
-    "troop_queued": ('api_sync_troop_queued', _datetime, datetime.isoformat),
+    "troop_queued": ('api_sync_troop_queued', _read(datetime.fromisoformat), datetime.isoformat),
     "troop_last": ('api_sync_troop_last', _json_dict, json.dumps),
-    "troops_checked": ('api_sync_full_pass', _datetime, datetime.isoformat),
-    "pace": ('api_sync_pace', _float_or_none, str),
+    "troops_checked": ('api_sync_full_pass', _read(datetime.fromisoformat), datetime.isoformat),
+    "pace": ('api_sync_pace', _read(float), str),
 }
 
 
@@ -860,22 +841,20 @@ def _note_troop_changes(fid, name, alliance, before, values, result):
 
 
 def _no_data(fid, alliance, result):
-    with closing(sqlite3.connect(USERS_DB, timeout=30.0)) as conn:
+    with _users() as conn:
         before = member_snapshot(fid, conn)
         mark_synced(fid, utc_now(), conn)
-        conn.commit()
     name = str((before and before["nickname"]) or fid)[:NAME_LENGTH]
     result.no_data.setdefault(alliance, []).append((fid, name))
 
 
 def _apply_all(found: dict, alliance, result):
-    with closing(sqlite3.connect(USERS_DB, timeout=30.0)) as conn:
+    with _users() as conn:
         for fid, values in found.items():
             before = member_snapshot(fid, conn)
             if before is not None:
                 _write_member(conn, fid, alliance, before, values, result)
             mark_synced(fid, utc_now(), conn)
-        conn.commit()
 
 
 def _apply(fid, alliance, values, result):
@@ -997,9 +976,9 @@ async def remove_transfers(cog, result: RunResult) -> set:
     after all gets its new state now."""
     candidates = []
     for transfer in result.transfers:
-        if not await maybe_remove_transferred_member(cog, transfer.fid, candidates) and transfer.pending:
-            if await asyncio.to_thread(_write_state, transfer.fid, transfer.kid):
-                result.kingdom_changed.append(transfer.fid)
+        if (not await maybe_remove_transferred_member(cog, transfer.fid, candidates) and transfer.pending
+                and await asyncio.to_thread(_write_state, transfer.fid, transfer.kid)):
+            result.kingdom_changed.append(transfer.fid)
     if not candidates:
         return set()
     removed = {fid for _, fid, _ in await apply_removals(cog, candidates, api_confirmed=True)}
@@ -1120,13 +1099,12 @@ async def look_up_new_member(bot, fid, alliance_id, name=None, level=None, *, pr
 
 
 def _store_api_values(member: NewMember, fid):
-    with closing(sqlite3.connect(USERS_DB, timeout=30.0)) as conn:
+    with _users() as conn:
         if member.avatar_url:
             save_avatar(fid, member.avatar_url, conn)
         save_troops(fid, member.troops, conn)
         apply_member_edit(fid, power=member.power, conn=conn)
         mark_synced(fid, utc_now(), conn)
-        conn.commit()
 
 
 async def store_new_member(member: NewMember, fid) -> None:

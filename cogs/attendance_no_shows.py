@@ -10,22 +10,23 @@ import discord
 from . import ui_v2
 from .alliance_discipline import DisciplineLogView, active_counts
 from .attendance import id_text
+from .attendance_history import roster_names
 from .attendance_ocr_parsers import MANUAL_EVENT_KEYS
 from .bear_track import _isolate_rtl, _ltr_line
 from .pimp_my_bot import theme, menu_timeout, count_text
 
 _ATT_DB = "db/attendance.sqlite"
-_USERS_DB = "db/users.sqlite"
+
+MIN_EVENTS = 3  # players with fewer events aren't listed
 
 # attendance_sessions stores internal event keys; the UI shows the labels below.
 NO_SHOW_EVENT_TYPES = ["foundry_battle", "canyon_clash"]
 _EVENT_LABEL_BY_KEY = {"foundry_battle": "Foundry", "canyon_clash": "Canyon Clash"}
 
 # What the list's event and period dropdowns offer.
-_EVENT_STATES = [tuple(NO_SHOW_EVENT_TYPES)] + [(e,) for e in NO_SHOW_EVENT_TYPES]
+_EVENT_STATES = [NO_SHOW_EVENT_TYPES] + [[e] for e in NO_SHOW_EVENT_TYPES]
 _EVENT_LABELS = ["All events"] + [_EVENT_LABEL_BY_KEY[e] for e in NO_SHOW_EVENT_TYPES]
-_WINDOW_STATES = [90, 30, None]
-_WINDOW_LABELS = {90: "Last 90 days", 30: "Last 30 days", None: "All time"}
+_WINDOWS = [(90, "Last 90 days"), (30, "Last 30 days"), (None, "All time")]
 
 
 def _window_start(days: int | None) -> str | None:
@@ -96,10 +97,8 @@ def _tally_events(records):
     return totals
 
 
-def compute_no_shows(alliance_id, event_types, since_date=None, min_events=3):
+def compute_no_shows(alliance_id, event_types, since_date=None, min_events=MIN_EVENTS):
     """Ranked per-player no-show aggregates over closed sessions of the given event types."""
-    if not event_types:
-        return []
     totals = _tally_events(_closed_records(alliance_id, event_types, since_date))
     out = []
     for player_id, t in totals.items():
@@ -121,8 +120,6 @@ def compute_no_shows(alliance_id, event_types, since_date=None, min_events=3):
 
 def player_no_show_incidents(alliance_id, player_id, event_types, since_date=None):
     """One player's absences for the excuse drill-down, minus days they attended in the other legion."""
-    if not event_types:
-        return []
     records = _closed_records(alliance_id, event_types, since_date, player_id)
     attended = {_event_day(r) for r in records if r["status"] == "present"}
     return [r for r in records if r["status"] == "absent" and _event_day(r) not in attended]
@@ -136,39 +133,21 @@ def set_excused(session_id, player_id, excused, reason=None):
             "WHERE session_id = ? AND player_id = ?",
             (1 if excused else 0, reason if excused else None, session_id, player_id),
         )
-        conn.commit()
 
 
 def _enrich_names(rows, alliance_id):
     """Attach current nickname + alliance-membership flag from users.sqlite.
     Cross-DB, so it stays in the view layer rather than compute_no_shows."""
-    if not rows:
-        return rows
-    fids = [r["fid"] for r in rows]
-    nick_by_fid = {}
-    current = set()
-    try:
-        with sqlite3.connect(_USERS_DB, timeout=30.0) as conn:
-            placeholders = ",".join("?" * len(fids))
-            for fid, nick, alliance in conn.execute(
-                f"SELECT fid, nickname, alliance FROM users WHERE fid IN ({placeholders})",
-                fids,
-            ).fetchall():
-                nick_by_fid[fid] = nick or ""
-                if str(alliance) == str(alliance_id):
-                    current.add(fid)
-    except sqlite3.OperationalError:
-        pass
+    nicknames, current = roster_names([r["fid"] for r in rows], alliance_id)
     for r in rows:
-        r["display_name"] = nick_by_fid.get(r["fid"]) or r["name"]
+        r["display_name"] = nicknames.get(r["fid"]) or r["name"]
         r["left_alliance"] = r["fid"] not in current
     return rows
 
 
-def _load_rows(alliance_id, event_types, since_date, min_events):
+def _load_rows(alliance_id, event_types, since_date):
     """Compute + enrich in one thread hop since the second step depends on the first."""
-    rows = compute_no_shows(alliance_id, event_types, since_date, min_events)
-    return _enrich_names(rows, alliance_id)
+    return _enrich_names(compute_no_shows(alliance_id, event_types, since_date), alliance_id)
 
 
 # ── list view ────────────────────────────────────────────────────────────
@@ -186,21 +165,20 @@ class NoShowsView(ui_v2.MenuLayout):
         self.alliance_name = alliance_name
         self._event_idx = 0
         self._window_idx = 0
-        self.min_events = 3
         self.page = 0
         self.rows = []
 
     @property
     def event_types(self):
-        return list(_EVENT_STATES[self._event_idx])
+        return _EVENT_STATES[self._event_idx]
 
     @property
-    def window_days(self):
-        return _WINDOW_STATES[self._window_idx]
+    def since_date(self):
+        return _window_start(_WINDOWS[self._window_idx][0])
 
     async def reload(self, interaction: discord.Interaction):
         self.rows = await asyncio.to_thread(
-            _load_rows, self.alliance_id, self.event_types, _window_start(self.window_days), self.min_events)
+            _load_rows, self.alliance_id, self.event_types, self.since_date)
         await self._go(interaction, self.page)
 
     async def _go(self, interaction: discord.Interaction, page: int):
@@ -213,10 +191,10 @@ class NoShowsView(ui_v2.MenuLayout):
         self.page = min(self.page, pages - 1)
         first = self.page * self.PAGE_SIZE
         shown = self.rows[first:first + self.PAGE_SIZE]
-        events = [discord.SelectOption(label=name, value=str(n),
-                                       default=n == self._event_idx) for n, name in enumerate(_EVENT_LABELS)]
-        windows = [discord.SelectOption(label=_WINDOW_LABELS[days], value=str(n), default=n == self._window_idx)
-                   for n, days in enumerate(_WINDOW_STATES)]
+        events = [discord.SelectOption(label=name, value=str(n), default=n == self._event_idx)
+                  for n, name in enumerate(_EVENT_LABELS)]
+        windows = [discord.SelectOption(label=label, value=str(n), default=n == self._window_idx)
+                   for n, (_, label) in enumerate(_WINDOWS)]
         players = [discord.SelectOption(
             label=r["display_name"][:100], value=str(r["fid"]),
             description=f"{count_text(r['no_shows'], 'no-show')} · {r['attended']} attended · ID {r['fid']}")
@@ -224,7 +202,7 @@ class NoShowsView(ui_v2.MenuLayout):
         lines = [_format_rank_line(n, r) for n, r in enumerate(shown, first + 1)]
         self.show(
             ui_v2.header(theme.deniedIcon, f"No-Shows · {self.alliance_name}"),
-            ui_v2.note(f"Most no-shows first, for players with {self.min_events} or more events."),
+            ui_v2.note(f"Most no-shows first, for players with {MIN_EVENTS} or more events."),
             ui_v2.select("Pick an event", events, self._on_event),
             ui_v2.select("Pick a period", windows, self._on_window),
             ui_v2.separator(),
@@ -316,7 +294,7 @@ class PlayerExcuseView(ui_v2.MenuLayout):
     async def refresh(self, interaction: discord.Interaction):
         self.incidents = await asyncio.to_thread(
             player_no_show_incidents, self.alliance_id, self.fid, self.parent_view.event_types,
-            _window_start(self.parent_view.window_days))
+            self.parent_view.since_date)
         counts = await asyncio.to_thread(active_counts, self.alliance_id, [self.fid])
         self.discipline_notes = counts.get(self.fid, 0)
         await self._go(interaction, self.page)
@@ -360,13 +338,11 @@ class PlayerExcuseView(ui_v2.MenuLayout):
         self.show(*blocks, ui_v2.separator(),
                   ui_v2.open_row(theme.warnIcon, "Discipline", f"{notes}. Log a warning or kick.", self._on_discipline),
                   ui_v2.separator(),
-                  ui_v2.row(ui_v2.button("Back", self._on_back, emoji=theme.backIcon)))
+                  ui_v2.row(ui_v2.button("Back", self.parent_view.reload, emoji=theme.backIcon)))
 
     def _discipline_prefill(self) -> dict:
         latest = next((inc for inc in self.incidents if not inc["excused"]), None)
-        if latest is None:
-            return {"reason": "No Show"}
-        return {"reason": "No Show", "event": _incident_label(latest)}
+        return {"reason": "No Show"} | ({"event": _incident_label(latest)} if latest else {})
 
     async def _on_discipline(self, interaction: discord.Interaction):
         view = DisciplineLogView(self.original_user_id, self.alliance_id, self.fid, self.name,
@@ -384,6 +360,3 @@ class PlayerExcuseView(ui_v2.MenuLayout):
             await self.refresh(interaction)
         else:
             await interaction.response.send_modal(ExcuseReasonModal(self, picked["session_id"]))
-
-    async def _on_back(self, interaction: discord.Interaction):
-        await self.parent_view.reload(interaction)

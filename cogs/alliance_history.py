@@ -11,9 +11,8 @@ from discord.ext import commands
 
 from . import alliance_power_changes, ui_v2
 from .alliance_channels import channel_picker
-from .alliance_member_operations import alliance_name_of
 from .alliance_members import SelectIdsModal, load_members, member_option, not_found_text
-from .alliance_menu import may_manage
+from .alliance_menu import AllianceLayout, show_alliance_screen
 from .bear_track import _isolate_rtl, _ltr_line
 from .bot_level_mapping import format_furnace_level
 from .pimp_my_bot import count_text, menu_timeout, theme
@@ -26,10 +25,9 @@ PERIODS = {"1": "Last 24 hours", "7": "Last 7 days", "30": "Last 30 days", "90":
 KINDS = {
     "level": ("Furnace Level", "levelIcon", "furnace_changes", "old_furnace_lv", "new_furnace_lv",
               format_furnace_level),
-    "name": ("Name", "userIcon", "nickname_changes", "old_nickname", "new_nickname", lambda name: _isolate_rtl(name)),
-    **{key: (label, "chartIcon", metric["table"], metric["old_col"], metric["new_col"], lambda n: f"{int(n):,}")
-       for key, label in (("power", "Power"), ("combat_power", "Combat Power"))
-       for metric in (alliance_power_changes.METRICS[key],)},
+    "name": ("Name", "userIcon", "nickname_changes", "old_nickname", "new_nickname", _isolate_rtl),
+    **{key: (label, "chartIcon", f"{key}_changes", f"old_{key}", f"new_{key}", lambda n: f"{int(n):,}")
+       for key, label in (("power", "Power"), ("combat_power", "Combat Power"))},
 }
 
 
@@ -59,25 +57,18 @@ class AllianceHistory(commands.Cog):
         self.bot = bot
 
     async def show_history_for(self, interaction: discord.Interaction, alliance_id: int):
-        name = alliance_name_of(alliance_id)
-        if name is None:
-            await ui_v2.tell(interaction, f"{theme.deniedIcon} Alliance not found.")
-            return
-        await HistoryView(self, interaction.user.id, alliance_id, name).display(interaction)
+        await show_alliance_screen(interaction, alliance_id,
+                                   lambda name: HistoryView(self, interaction.user.id, alliance_id, name))
 
 
-class HistoryView(ui_v2.MenuLayout):
+class HistoryView(AllianceLayout):
     """The changes of one alliance, or of one of its members."""
 
     PAGE_SIZE = 20
     EVERYONE = "all"
 
     def __init__(self, cog, user_id: int, alliance_id: int, alliance_name: str):
-        super().__init__(timeout=menu_timeout())
-        self.cog = cog
-        self.original_user_id = user_id
-        self.alliance_id = alliance_id
-        self.alliance_name = alliance_name
+        super().__init__(user_id, alliance_id, cog, alliance_name)
         self.members = sorted(load_members(alliance_id), key=lambda m: (-m["furnace_lv"], m["nickname"].casefold()))
         self.names = {str(m["fid"]): _isolate_rtl(m["nickname"] or f"ID {m['fid']}") for m in self.members}
         self.kind = "level"
@@ -86,9 +77,6 @@ class HistoryView(ui_v2.MenuLayout):
         self.page = 0
         self.member_page = 0
         self._build()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await super().interaction_check(interaction) and await may_manage(interaction, self.alliance_id)
 
     def _row(self, change) -> str:
         fid, old, new, date = change
@@ -194,9 +182,6 @@ class HistoryView(ui_v2.MenuLayout):
             await self.refresh(interaction, f"{theme.deniedIcon} The bot can't post in <#{channel_id}>.")
             return
         await self.refresh(interaction, f"{theme.verifiedIcon} Posted in <#{channel_id}>.")
-
-    async def _back(self, interaction: discord.Interaction):
-        await self.cog.bot.get_cog("MainMenu").show_alliance_hub(interaction, self.alliance_id)
 
 
 async def setup(bot):

@@ -14,7 +14,7 @@ others. Manage Members does not create a signup row. Edit Slots passes
 """
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 ALREADY = "already"
@@ -31,13 +31,8 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-@contextmanager
 def users_db():
-    conn = sqlite3.connect("db/users.sqlite", timeout=30.0)
-    try:
-        yield conn
-    finally:
-        conn.close()
+    return closing(sqlite3.connect("db/users.sqlite", timeout=30.0))
 
 
 @contextmanager
@@ -47,11 +42,8 @@ def signup_db():
     if not os.path.isfile(path):
         yield None
         return
-    conn = sqlite3.connect(path, timeout=30.0)
-    try:
+    with closing(sqlite3.connect(path, timeout=30.0)) as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 def _link_columns(conn: sqlite3.Connection) -> list[str]:
@@ -68,23 +60,14 @@ def _link_row(conn: sqlite3.Connection, fid: int):
     if "discord_id" not in columns:
         found = conn.execute("SELECT 1 FROM users WHERE fid = ?", (int(fid),)).fetchone()
         return None if found is None else (None,)
-    selected = ", ".join(columns)
-    return conn.execute(
-        f"SELECT {selected} FROM users WHERE fid = ?",
-        (int(fid),),
-    ).fetchone()
+    return conn.execute(f"SELECT {', '.join(columns)} FROM users WHERE fid = ?", (int(fid),)).fetchone()
 
 
-def _write_user_link(conn: sqlite3.Connection, fid: int, discord_id, server_id, *, clear: bool) -> None:
+def _write_user_link(conn: sqlite3.Connection, fid: int, discord_id, server_id) -> None:
     columns = _link_columns(conn)
     if not columns:
         return
-    now = _now()
-    values = {
-        "discord_id": None if clear else discord_id,
-        "discord_server_id": None if clear else server_id,
-        "discord_id_updated_at": now,
-    }
+    values = {"discord_id": discord_id, "discord_server_id": server_id, "discord_id_updated_at": _now()}
     assignments = ", ".join(f"{name} = ?" for name in columns)
     conn.execute(
         f"UPDATE users SET {assignments} WHERE fid = ?",
@@ -103,9 +86,7 @@ def _player(conn: sqlite3.Connection, fid: int):
 
 
 def _move_signup(conn: sqlite3.Connection, fid: int, discord_id: int, *, create: bool) -> None:
-    if conn is None:
-        return
-    if not create and _player(conn, fid) is None:
+    if conn is None or (not create and _player(conn, fid) is None):
         return
     from .minister_slots import move_link
     move_link(conn, int(fid), int(discord_id))
@@ -148,7 +129,7 @@ def set_discord_user(conn: sqlite3.Connection, fid: int, discord_id: int, server
             _move_signup(svs_conn, fid, wanted, create=True)
             return LINKED
         return MISSING
-    _write_user_link(conn, fid, wanted, server_id, clear=False)
+    _write_user_link(conn, fid, wanted, server_id)
     conn.commit()
     result = MOVED if linked else LINKED
     _move_signup(svs_conn, fid, wanted, create=create_signup)
@@ -160,12 +141,10 @@ def clear_discord_user(conn: sqlite3.Connection, fid: int,
     """Remove the Discord link from this player. Other player IDs stay."""
     fid = int(fid)
     row = _link_row(conn, fid)
-    if row is None:
-        return CLEARED if _clear_signup(svs_conn, fid) else MISSING
     cleared_signup = _clear_signup(svs_conn, fid)
-    if row[0] is None and not cleared_signup:
-        return CLEARED
+    if row is None:
+        return CLEARED if cleared_signup else MISSING
     if row[0] is not None:
-        _write_user_link(conn, fid, None, None, clear=True)
+        _write_user_link(conn, fid, None, None)
         conn.commit()
     return CLEARED

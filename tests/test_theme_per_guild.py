@@ -24,36 +24,36 @@ def _manager(tmp_path, monkeypatch):
 
 def _color_in(manager, guild_id):
     with pmb.use_guild_theme(guild_id):
-        return manager.emColorString1
+        return manager.emColor1
 
 
 def test_server_theme_only_applies_to_that_server(tmp_path, monkeypatch):
     manager = _manager(tmp_path, monkeypatch)
-    default_color = manager.emColorString1
-    assert default_color != "#FF0000"
-    assert _color_in(manager, 1) == "#FF0000"
+    default_color = manager.emColor1
+    assert default_color != 0xFF0000
+    assert _color_in(manager, 1) == 0xFF0000
     assert _color_in(manager, 2) == default_color
-    assert manager.emColorString1 == default_color, "outside a server context the bot-wide theme applies"
+    assert manager.emColor1 == default_color, "outside a server context the bot-wide theme applies"
 
 
 def test_tasks_inherit_the_server_theme(tmp_path, monkeypatch):
     manager = _manager(tmp_path, monkeypatch)
 
     async def read_color():
-        return manager.emColorString1
+        return manager.emColor1
 
     async def run():
         with pmb.use_guild_theme(1):
             task = asyncio.ensure_future(read_color())
         return await task
 
-    assert asyncio.run(run()) == "#FF0000"
+    assert asyncio.run(run()) == 0xFF0000
 
 
 def test_clearing_the_override_falls_back_after_reload(tmp_path, monkeypatch):
     manager = _manager(tmp_path, monkeypatch)
-    assert _color_in(manager, 1) == "#FF0000"
+    assert _color_in(manager, 1) == 0xFF0000
     with sqlite3.connect(pmb.THEME_DB_PATH) as conn:
         conn.execute("DELETE FROM server_themes WHERE guild_id = 1")
     manager.load()
-    assert _color_in(manager, 1) == manager.emColorString1
+    assert _color_in(manager, 1) == manager.emColor1
