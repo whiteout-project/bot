@@ -544,3 +544,18 @@ def test_clear_reservation_logs_the_old_time():
     inter, _ = _interaction()
     asyncio.run(cog.clear_user_reservation(inter, "Construction", "1", "11:00"))
     assert changes[0]["old_time"] == "11:00" and svs.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
+
+
+def test_time_suggestions_follow_what_is_typed(monkeypatch):
+    svs, users, alliance = _dbs()
+    cog = _schedule_cog(svs, users, alliance)
+    cog.svs_cursor = svs.cursor()
+    monkeypatch.setattr(ms, "day_slots", lambda conn, guild_id: ["01:00", "09:30", "10:00", "10:30", "19:00"])
+    interaction = SimpleNamespace(guild=SimpleNamespace(id=GUILD),
+                                  data={"options": [{"name": "appointment_type", "value": "Construction Day"}]})
+
+    def suggested(typed):
+        return [choice.value for choice in asyncio.run(cog.time_autocomplete(interaction, typed))]
+    assert suggested("10") == ["10:00", "10:30"]
+    assert suggested("1") == ["01:00", "10:00", "10:30", "19:00"]
+    assert suggested("9:3") == ["09:30"]

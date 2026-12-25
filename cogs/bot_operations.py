@@ -10,6 +10,8 @@ import sqlite3
 import asyncio
 import requests
 import logging
+from .bot_restart import is_container
+from .bot_version import MAJOR, OTHER_MAJOR, is_newer_version, newest_release
 from .permission_handler import PermissionManager
 from .pimp_my_bot import theme, safe_edit_message, menu_timeout, use_guild_theme
 
@@ -17,13 +19,16 @@ logger = logging.getLogger('bot')
 
 
 class _UpdateAndRestartView(discord.ui.View):
-    """Single button on the Check-for-Updates ephemeral. Triggers a restart
-    that filters --no-update from the relaunch args so the startup updater
-    can install the pending release."""
+    """Buttons on the Check-for-Updates ephemeral: install the newest release, or switch to bot v3.
+    Both restart without --no-update so the startup updater can do the work."""
 
-    def __init__(self, bot):
+    def __init__(self, bot, updates_needed: bool, other: str | None):
         super().__init__(timeout=menu_timeout())
         self.bot = bot
+        if not updates_needed:
+            self.remove_item(self.update_and_restart)
+        if not other:
+            self.remove_item(self.switch_version)
 
     @discord.ui.button(
         label="Update & Restart",
@@ -31,6 +36,17 @@ class _UpdateAndRestartView(discord.ui.View):
         style=discord.ButtonStyle.danger,
     )
     async def update_and_restart(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._restart(interaction)
+
+    @discord.ui.button(
+        label=f"Switch to v{OTHER_MAJOR}",
+        emoji=f"{theme.retryIcon}",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def switch_version(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._restart(interaction, OTHER_MAJOR)
+
+    async def _restart(self, interaction: discord.Interaction, major: int | None = None):
         is_admin, is_global = PermissionManager.is_admin(interaction.user.id)
         if not is_admin or not is_global:
             await interaction.response.send_message(
@@ -46,7 +62,7 @@ class _UpdateAndRestartView(discord.ui.View):
             )
             return
         await interaction.response.defer()
-        await health_cog.perform_restart(interaction, allow_update=True)
+        await health_cog.perform_restart(interaction, allow_update=True, major=major)
 
 
 class BotOperations(commands.Cog):
@@ -344,7 +360,7 @@ class BotOperations(commands.Cog):
                     return
 
                 await interaction.response.defer(ephemeral=True)
-                current_version, new_version, update_notes, updates_needed = await self.check_for_updates()
+                current_version, new_version, update_notes, updates_needed, other = await self.check_for_updates()
 
                 if not current_version or not new_version:
                     await interaction.followup.send(
@@ -416,7 +432,15 @@ class BotOperations(commands.Cog):
                     )
                     main_embed.description = "Your bot is running the latest version!"
 
-                view = _UpdateAndRestartView(self.bot) if updates_needed else discord.utils.MISSING
+                if other:
+                    switch_help = (f"All menus in Discord's new look, version `{other}`. All data stays, and you can "
+                                   f"come back to v{MAJOR} in the same menu.")
+                    if sys.platform == 'win32' and not is_container():
+                        switch_help += (f"\n{theme.warnIcon} On Windows the bot stops first. Start it with "
+                                        f"`python main.py --v{OTHER_MAJOR}`.")
+                    main_embed.add_field(name=f"{theme.retryIcon} Bot v{OTHER_MAJOR}", value=switch_help, inline=False)
+
+                view = _UpdateAndRestartView(self.bot, updates_needed, other) if updates_needed or other else discord.utils.MISSING
                 await interaction.followup.send(
                     embed=main_embed,
                     view=view,
@@ -432,65 +456,33 @@ class BotOperations(commands.Cog):
                 else:
                     await interaction.followup.send(error_text, ephemeral=True)
 
-    @staticmethod
-    def _is_stable_upgrade(current_version: str, latest_tag: str) -> bool:
-        """True if latest_tag is a strictly newer vX.Y.Z. Unparseable current
-        (e.g. v0.0.0 fresh install) => any differing tag upgrades (pull-forward)."""
-        def parse(tag):
-            try:
-                parts = [int(n) for n in tag.strip().lstrip("vV").split(".")[:3]]
-            except (ValueError, AttributeError):
-                return None
-            if not parts:
-                return None
-            while len(parts) < 3:
-                parts.append(0)
-            return tuple(parts)
-
-        cur, latest = parse(current_version), parse(latest_tag)
-        if cur is None or latest is None:
-            return current_version != latest_tag
-        return latest > cur
-
     async def check_for_updates(self):
-        """Check for updates using GitHub releases API"""
+        """The installed version, the newest release of this bot version with its notes and whether it's newer, and
+        the newest release of the other one (v2 or v3). Empty when GitHub doesn't answer."""
+        current_version = self.get_current_version()
+
+        # Beta builds (version "beta-<sha>") track main and are ahead of the
+        # latest stable tag, so don't offer the stable release as an update.
+        if current_version.startswith("beta-"):
+            return current_version, current_version, [], False, None
+
         try:
-            current_version = self.get_current_version()
-
-            # Beta builds (version "beta-<sha>") track main and are ahead of the
-            # latest stable tag, so don't offer the stable release as an update.
-            if current_version.startswith("beta-"):
-                return current_version, current_version, [], False
-
-            latest_release_url = "https://api.github.com/repos/whiteout-project/bot/releases/latest"
-
-            response = await asyncio.to_thread(requests.get, latest_release_url, timeout=10)
-            if response.status_code != 200:
-                return None, None, [], False
-
-            latest_release_data = response.json()
-            latest_tag = latest_release_data.get("tag_name", "")
-
-            if not latest_tag:
-                return current_version, None, [], False
-
-            updates_needed = self._is_stable_upgrade(current_version, latest_tag)
-            
-            # Parse release notes
-            update_notes = []
-            release_body = latest_release_data.get("body", "")
-            if release_body:
-                for line in release_body.split('\n'):
-                    line = line.strip()
-                    if line and (line.startswith('-') or line.startswith('*') or line.startswith('•')):
-                        update_notes.append(line)
-
-            return current_version, latest_tag, update_notes, updates_needed
-
+            response = await asyncio.to_thread(
+                requests.get, "https://api.github.com/repos/whiteout-project/bot/releases?per_page=100", timeout=10)
+            response.raise_for_status()
+            releases = response.json()
         except Exception as e:
             logger.error(f"Error checking for updates: {e}")
             print(f"Error checking for updates: {e}")
-            return None, None, [], False
+            return None, None, [], False, None
+
+        latest = newest_release(releases, MAJOR) or {"tag_name": current_version}
+        other = newest_release(releases, OTHER_MAJOR) or {}
+        lines = [line.strip() for line in (latest.get("body") or "").split('\n')]
+        update_notes = [line for line in lines if line.startswith(('-', '*', '•'))]
+        return (current_version, latest["tag_name"], update_notes,
+                current_version != latest["tag_name"] and is_newer_version(latest["tag_name"], current_version),
+                other.get("tag_name"))
 
 # ────────────────────────────────────────────────────────────────────────
 # Bot Presence (activity status) views

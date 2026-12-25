@@ -255,3 +255,28 @@ def test_forbidden_send_throttles_retry_hammering():
     asyncio.run(cog.process_notification(row))
 
     assert chan.attempts == 1, "a recent confirmed Forbidden must skip re-sends"
+
+
+def test_time_left_names_the_two_largest_units():
+    texts = {0: "0 minutes", 1: "1 minute", 45: "45 minutes", 60: "1 hour", 75: "1 hour 15 minutes",
+             90: "1 hour 30 minutes", 120: "2 hours", 1440: "1 day", 1500: "1 day 1 hour", 2885: "2 days 5 minutes"}
+    assert {minutes: ns._time_left_text(minutes) for minutes in texts} == texts
+
+
+def test_custom_times_message_may_contain_a_bar():
+    chan = _Chan()
+    cog, _ = _mk_cog(chan)
+    row = list(_row("UTC"))
+    row[6], row[7] = "CUSTOM_TIMES:30|PLAIN_MESSAGE:Rally | bring heroes", 6
+    asyncio.run(cog.process_notification(tuple(row)))
+    assert "Rally | bring heroes" in chan.sent[0][0]
+
+
+def test_message_above_the_embed_is_sent_without_a_mention():
+    chan = _Chan()
+    cog, _ = _mk_cog(chan)
+    _store_embed(cog, "Shield up!")
+    cog.cursor.execute("UPDATE bear_notification_embeds SET mention_message = 'Wake up'")
+    asyncio.run(cog.process_notification(_embed_row("SvS", "borders_open")))
+    assert chan.sent[0] == ("Wake up",)
+    assert "embed" in chan.sent[1]

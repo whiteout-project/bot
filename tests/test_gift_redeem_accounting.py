@@ -293,3 +293,18 @@ def test_failed_members_reach_the_final_embed(monkeypatch):
     _drive(monkeypatch, "STATE_MISMATCH", members=2)
     assert "**2** members are hiding out in the wrong state." in shown["text"]
     assert "(`1`)" in shown["text"] and "(`2`)" in shown["text"]
+
+
+def test_failed_code_does_not_end_the_batch_early(monkeypatch):
+    async def update(cog, batch_id):
+        pass
+    monkeypatch.setattr(gr, "_update_batch_progress", update)
+    batch = {"giftcodes": ["A", "B"], "total_codes": 2, "message": None,
+             "alliances": {5: {"name": "SIR", "status": "pending", "codes_completed": 0, "had_error": False}}}
+    cog = types.SimpleNamespace(redemption_batches={"b": batch})
+    asyncio.run(gr._record_batch_result(cog, "b", 5, False))
+    assert batch["alliances"][5]["status"] == "processing"
+    assert "b" in cog.redemption_batches
+    asyncio.run(gr._record_batch_result(cog, "b", 5, True))
+    assert batch["alliances"][5]["status"] == "error"
+    assert "b" not in cog.redemption_batches

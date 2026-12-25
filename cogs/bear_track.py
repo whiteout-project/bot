@@ -4775,17 +4775,27 @@ def _normalize_event_time(raw):
     return f"{hh:02d}:{mm:02d}"
 
 
-def _bear_participants(player_rows):
-    """Matched rows only (fid present) as attendance participants."""
-    out = []
-    for r in (player_rows or []):
-        fid = r.get('fid')
-        if not fid:
-            continue
-        out.append({'fid': fid,
-                    'name': r.get('nickname') or r.get('name') or '',
-                    'damage': int(r['damage'])})
-    return out
+def _sync_hunt_attendance(cog, hunt_id, alliance_name=None):
+    """Mirrors a saved hunt and its matched players into an attendance event.
+    Best-effort: a failure must never undo the saved hunt."""
+    try:
+        from .attendance_ocr_parsers import sync_bear_attendance_event
+        alliance_id, date, hunting_trap, event_time = cog.bear_cursor.execute(
+            "SELECT alliance_id, date, hunting_trap, event_time FROM bear_hunts WHERE id = ?", (hunt_id,)).fetchone()
+        players = cog.bear_cursor.execute(
+            "SELECT fid, COALESCE(resolved_nickname, raw_name, ''), damage FROM bear_player_damage "
+            "WHERE hunt_id = ? AND fid IS NOT NULL", (hunt_id,)).fetchall()
+        if alliance_name is None:
+            row = cog.alliance_conn.execute(
+                "SELECT name FROM alliance_list WHERE alliance_id = ?", (alliance_id,)).fetchone()
+            alliance_name = row[0] if row else ""
+        sync_bear_attendance_event(
+            alliance_id=alliance_id, hunt_id=hunt_id, date=date, hunting_trap=hunting_trap, event_time=event_time,
+            alliance_name=alliance_name,
+            participants=[{'fid': fid, 'name': name, 'damage': damage} for fid, name, damage in players])
+    except Exception as e:
+        logger.error(f"Bear attendance sync failed for hunt {hunt_id}: {e}")
+        print(f"[ERROR] Bear attendance sync failed for hunt {hunt_id}: {e}")
 
 
 class EditHeaderModal(discord.ui.Modal):
@@ -5175,9 +5185,10 @@ class AllianceSelect(discord.ui.Select):
             logger.error(f"Error in AllianceSelect callback: {e}")
             print(f"[ERROR] Error in AllianceSelect callback: {e}")
             try:
-                await interaction.response.send_message(
-                    f"{theme.deniedIcon} Error processing alliance selection.", ephemeral=True
-                )
+                reply = (interaction.followup.send if interaction.response.is_done()
+                         else interaction.response.send_message)
+                await reply(f"{theme.deniedIcon} This alliance couldn't be shown. The bot's log has the details.",
+                            ephemeral=True)
             except Exception:
                 pass
 
@@ -5972,6 +5983,7 @@ class BearDamageEditView(discord.ui.View):
                 "UPDATE bear_player_damage SET fid = ?, resolved_nickname = ?, match_score = ? WHERE id = ?",
                 (fid, nick, score, unmatched_rows[idx]['id']))
         self.cog.bear_conn.commit()
+        _sync_hunt_attendance(self.cog, self.selected_record_id)
         return len(assignments)
 
     async def _on_rematch(self, interaction: discord.Interaction):
@@ -6100,6 +6112,11 @@ class RecordEditModal(discord.ui.Modal):
                 (new_date, new_trap, new_rallies, new_damage, self.parent_view.selected_record_id)
             )
             self.parent_view.cog.bear_conn.commit()
+        except sqlite3.IntegrityError:
+            self.parent_view.cog.bear_conn.rollback()
+            await interaction.response.send_message(
+                f"{theme.deniedIcon} There is already a hunt for Trap {new_trap} on {new_date}.", ephemeral=True)
+            return
         except Exception as e:
             logger.error(f"Failed to update record: {e}")
             print(f"[ERROR] Failed to update record: {e}")
@@ -6108,6 +6125,7 @@ class RecordEditModal(discord.ui.Modal):
             )
             return
 
+        _sync_hunt_attendance(self.parent_view.cog, self.parent_view.selected_record_id)
         self.parent_view.date = new_date
         self.parent_view.hunting_trap = new_trap
         self.parent_view.rallies = new_rallies
@@ -6282,6 +6300,7 @@ def _write_match_to_row(view, *, row_id, fid, nick, damage, rank, raw_name=None,
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (view.hunt_id, fid, nick, nick, damage, rank, 100))
         conn.commit()
+        _sync_hunt_attendance(view.cog, view.hunt_id)
         if raw_name:
             learn_alias(view.alliance_id, raw_name, fid)
         return True
@@ -6520,6 +6539,7 @@ class EditSavedPlayerModal(discord.ui.Modal):
             try:
                 cur.execute("DELETE FROM bear_player_damage WHERE id = ?", (self.row['id'],))
                 conn.commit()
+                _sync_hunt_attendance(self.parent_view.cog, self.parent_view.hunt_id)
             except Exception as e:
                 conn.rollback()
                 logger.error(f"Failed to delete player row {self.row['id']}: {e}")
@@ -7916,17 +7936,7 @@ class DataSubmit:
         # Mirror the saved hunt into an attendance event. Best-effort: a sync
         # failure must never roll back the saved hunt.
         if player_rows is not None:
-            try:
-                from .attendance_ocr_parsers import sync_bear_attendance_event
-                sync_bear_attendance_event(
-                    alliance_id=alliance_id, hunt_id=hunt_id, date=date,
-                    hunting_trap=hunting_trap, event_time=event_time,
-                    alliance_name=alliance_name,
-                    participants=_bear_participants(player_rows),
-                )
-            except Exception as e:
-                logger.error(f"Bear attendance sync failed for hunt {hunt_id}: {e}")
-                print(f"[ERROR] Bear attendance sync failed for hunt {hunt_id}: {e}")
+            _sync_hunt_attendance(self, hunt_id, alliance_name)
 
         title_suffix = "Updated Submission" if edited else "Latest Submission"
         if player_rows:

@@ -1112,3 +1112,18 @@ def test_bear_trap_label_renders_each_slot():
     assert parsers._bear_trap_label(2) == "Trap 2"
     assert parsers._bear_trap_label(3) == "Trap 3"
     assert parsers._bear_trap_label(4) == "Trap 4"
+
+
+def test_reupload_of_a_closed_event_lists_each_player_once(monkeypatch):
+    from cogs import attendance_ocr_parsers as parsers
+    monkeypatch.setattr(parsers, "load_alliance_roster", lambda alliance_id: [(1, "Alice Wonder"), (2, "Bob")])
+    monkeypatch.setattr(parsers, "fuzzy_match_candidates", lambda name, roster, alliance_id=None: [
+        (1, "Alice Wonder", 95, "auto")] if name.startswith("Alice") else [])
+    session = parsers.CanyonClashSession(cog=None, channel=None, uploader_id=1, event_type="canyon_clash",
+                                         alliance_id=7)
+    session.result_rows = [{"name": "Alice Wond3r", "value": 500}]
+    session._merge_existing({
+        "alliance_rank": None, "event_time": None, "event_date": None, "event_subtype": None,
+        "alliance_scores": [], "stats": {}, "mvps": [],
+        "rows": [{"fid": 1, "name": "Alice Wonder", "value": 400}, {"fid": 2, "name": "Bob", "value": 300}]})
+    assert session.result_rows == [{"name": "Alice Wond3r", "value": 500}, {"name": "Bob", "value": 300}]

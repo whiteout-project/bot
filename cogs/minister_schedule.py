@@ -412,32 +412,12 @@ class MinisterSchedule(commands.Cog):
             slots = day_slots(self.svs_conn, guild_id)
             available_times = [time_slot for time_slot in slots if time_slot not in booked_times]
 
-            # Ensure user input is properly formatted (normalize input)
-            if current:
-                # Normalize single-digit hours (e.g., "1:00" -> "01:00")
-                parts = current.split(":")
-                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    formatted_input = f"{int(parts[0]):02}:{int(parts[1]):02}"
-                else:
-                    return []  # Invalid format
-
-                # Ensure input is valid for current slot mode
-                valid_times = set(slots)
-                if formatted_input not in valid_times:
-                    return []
-
-                # Filter choices based on input
-                filtered_choices = [
-                    discord.app_commands.Choice(name=time, value=time)
-                    for time in available_times if formatted_input in time
-                ][:25]
-            else:
-                filtered_choices = [
-                    discord.app_commands.Choice(name=time, value=time)
-                    for time in available_times
-                ][:25]
-
-            return filtered_choices
+            # "9" finds 09:00 and 09:30 as well
+            typed = current.strip()
+            return [
+                discord.app_commands.Choice(name=time, value=time)
+                for time in available_times if time.startswith((typed, f"0{typed}"))
+            ][:25]
         except Exception as e:
             logger.error(f"Error in time autocomplete: {e}")
             print(f"Error in time autocomplete: {e}")

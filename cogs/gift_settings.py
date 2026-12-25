@@ -511,7 +511,10 @@ class TestIDModal(discord.ui.Modal, title="Set Test ID"):
                     ephemeral=True)
                 return
             else:
-                await self.cog.update_test_fid(raw, int(kid_raw))
+                if not await self.cog.update_test_fid(raw, int(kid_raw)):
+                    await interaction.response.send_message(
+                        f"{theme.deniedIcon} The test ID wasn't saved. The bot's log has the details.", ephemeral=True)
+                    return
                 self.cog.logger.info(f"Test FID set to {raw} (state {kid_raw}) by {interaction.user.id}.")
 
             # Refresh the settings menu in place so its solver status shows the new mode.

@@ -176,6 +176,14 @@ class QuarantinedNotificationActionView(discord.ui.View):
         await interaction.response.edit_message(content=msg, embed=None, view=None)
 
 
+def _time_left_text(minutes: int) -> str:
+    """The two largest units, like "1 day 2 hours" or "1 hour 15 minutes"."""
+    days, rest = divmod(minutes, 1440)
+    amounts = ((days, "day"), (rest // 60, "hour"), (rest % 60, "minute"))
+    parts = [f"{amount} {unit if amount == 1 else unit + 's'}" for amount, unit in amounts if amount]
+    return " ".join(parts[:2]) or "0 minutes"
+
+
 class NotificationSystem(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -1110,7 +1118,7 @@ class NotificationSystem(commands.Cog):
                         notification_times = [int(t.strip()) for t in times_str.split(',')]
                     else:
                         notification_times = [int(t.strip()) for t in times_str.split('-')]
-                    description = description.split("|")[1]
+                    description = description.partition("|")[2]
 
             should_notify = False
             current_time = None
@@ -1176,24 +1184,7 @@ class NotificationSystem(commands.Cog):
 
                 rounded_time = round(minutes_until)
 
-                if rounded_time == 1:
-                    time_unit = "minute"
-                elif rounded_time < 60:
-                    time_unit = "minutes"
-                elif rounded_time == 60:
-                    rounded_time = 1
-                    time_unit = "hour"
-                elif rounded_time < 1440:
-                    rounded_time = round(rounded_time / 60)
-                    time_unit = "hours"
-                elif rounded_time == 1440:
-                    rounded_time = 1
-                    time_unit = "day"
-                else:
-                    rounded_time = round(rounded_time / 1440)
-                    time_unit = "days"
-
-                time_text = f"{rounded_time} {time_unit}"
+                time_text = _time_left_text(rounded_time)
 
                 # Calculate event name, date, and time placeholders
                 event_name = event_type if event_type else "Event"
@@ -1299,29 +1290,24 @@ class NotificationSystem(commands.Cog):
                                     embed.set_author(name=author_text)
 
                                 if embed.to_dict():
-                                    if mention_text:
-                                        mention_message = embed_data.get("mention_message", "")
-                                        if mention_message:
-                                            if "@tag" in mention_message or "{tag}" in mention_message:
-                                                mention_message = mention_message.replace("@tag", mention_text)
-                                                mention_message = mention_message.replace("{tag}", mention_text)
-                                            else:
-                                                mention_message = f"{mention_text} {mention_message}"
-                                            mention_message = mention_message.replace("%t", time_text)
-                                            mention_message = mention_message.replace("{time}", time_text)
-                                            mention_message = mention_message.replace("%n", event_name)
-                                            mention_message = mention_message.replace("%e", event_time)
-                                            mention_message = mention_message.replace("%d", event_date)
-                                            mention_message = mention_message.replace("%i", event_emoji)
-                                            msg = await channel.send(mention_message)
-                                            sent_message_ids.append(msg.id)
-                                        else:  # Fallback: auto-generate from embed title
-                                            if embed.title:
-                                                mention_message = f"{mention_text} {embed.title}"
-                                            else:  # Fallback to bare mention if no title for some reason
-                                                mention_message = mention_text
-                                            msg = await channel.send(mention_message)
-                                            sent_message_ids.append(msg.id)
+                                    mention_message = embed_data.get("mention_message", "")
+                                    if mention_message:
+                                        if "@tag" in mention_message or "{tag}" in mention_message:
+                                            mention_message = mention_message.replace("@tag", mention_text)
+                                            mention_message = mention_message.replace("{tag}", mention_text)
+                                        else:
+                                            mention_message = f"{mention_text} {mention_message}"
+                                        mention_message = mention_message.replace("%t", time_text)
+                                        mention_message = mention_message.replace("{time}", time_text)
+                                        mention_message = mention_message.replace("%n", event_name)
+                                        mention_message = mention_message.replace("%e", event_time)
+                                        mention_message = mention_message.replace("%d", event_date)
+                                        mention_message = mention_message.replace("%i", event_emoji)
+                                    elif mention_text:  # Fallback: auto-generate from embed title
+                                        mention_message = f"{mention_text} {embed.title or ''}"
+                                    if mention_message and mention_message.strip():
+                                        msg = await channel.send(mention_message.strip())
+                                        sent_message_ids.append(msg.id)
                                     msg = await channel.send(embed=embed)
                                     sent_message_ids.append(msg.id)
                                 else:

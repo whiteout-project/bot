@@ -11,6 +11,7 @@ import math
 import traceback
 import logging
 import asyncio
+import contextlib
 from .notification_event_types import get_event_icon, get_instance_display_name, get_timezone, utc_offset_zone_name
 from .permission_handler import PermissionManager
 from .pimp_my_bot import theme, safe_edit_message, menu_timeout, confirm_timeout, use_guild_theme
@@ -289,7 +290,7 @@ class NotificationSchedule(commands.Cog):
             # Check if a board with same configuration already exists
             self.cursor.execute("""
                 SELECT id FROM notification_schedule_boards
-                WHERE guild_id = ? AND channel_id = ? AND board_type = ? AND target_channel_id = ?
+                WHERE guild_id = ? AND channel_id = ? AND board_type = ? AND target_channel_id IS ?
             """, (guild_id, channel_id, board_type, target_channel_id))
             existing = self.cursor.fetchone()
             if existing:
@@ -307,8 +308,8 @@ class NotificationSchedule(commands.Cog):
             if settings.get('auto_pin', True):
                 try:
                     await message.pin()
-                except discord.Forbidden:
-                    pass  # Bot lacks pin permissions, continue anyway
+                except discord.HTTPException:
+                    pass  # No pin permission or too many pins, continue anyway
 
             # Save to database
             self.cursor.execute("""
@@ -860,7 +861,7 @@ class NotificationSchedule(commands.Cog):
                 name = embed_result[0] if embed_result and embed_result[0] else "Event"
             elif "PLAIN_MESSAGE:" in description:
                 # Extract from plain message
-                name = description.split("PLAIN_MESSAGE:")[-1].split("|")[0].strip()
+                name = description.split("PLAIN_MESSAGE:")[-1].strip()
                 if len(name) > 30:
                     name = name[:27] + "..."
             else:
@@ -1084,8 +1085,10 @@ class NotificationSchedule(commands.Cog):
                 total_pages = self._get_total_pages_from_footer(embed.footer.text if embed.footer else "")
                 view = ScheduleBoardPaginationView(self, board_id, current_page=0, total_pages=total_pages)
 
-                # Edit message
-                await message.edit(embed=embed, view=view)
+                if message.flags.components_v2:
+                    await self._replace_v3_board(message, board_id, embed, view)
+                else:
+                    await message.edit(embed=embed, view=view)
 
                 # Update last_updated timestamp
                 self.cursor.execute("""
@@ -1104,6 +1107,16 @@ class NotificationSchedule(commands.Cog):
                 print(f"[ERROR] Failed to update board {board_id}: {e}")
                 self.conn.rollback()
                 return False
+
+    async def _replace_v3_board(self, old_message, board_id: int, embed, view):
+        """A board posted by bot v3 can't be edited into an embed, so it's posted again."""
+        message = await old_message.channel.send(embed=embed, view=view)
+        self.cursor.execute("UPDATE notification_schedule_boards SET message_id = ? WHERE id = ?", (message.id, board_id))
+        self.conn.commit()
+        with contextlib.suppress(discord.HTTPException):
+            await old_message.delete()
+            if old_message.pinned:
+                await message.pin()
 
     async def update_boards_for_notification_channel(self, guild_id: int, notification_channel_id: int):
         """Updates boards that show notifications for a specific channel"""

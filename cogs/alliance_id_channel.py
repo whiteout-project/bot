@@ -37,7 +37,7 @@ def parse_id_post(content):
         return int(fid), name, level, state
 
     parts = text.split()
-    if not (1 <= len(parts) <= 2) or not all(p.isdigit() for p in parts):
+    if not (1 <= len(parts) <= 2) or not all(p.isdecimal() for p in parts):
         return None
     state = None
     if len(parts) == 2:
@@ -573,14 +573,14 @@ class AllianceIDChannel(commands.Cog):
                         )
                         return
 
-                    # Orphan: alliance was deleted from alliance_list. Drop stale row and let registration proceed.
+                    # Orphan: no alliance, or one that was deleted. Drop stale row and let registration proceed.
                     cursor.execute(
-                        "DELETE FROM users WHERE fid = ? AND alliance = ?",
+                        "DELETE FROM users WHERE fid = ? AND alliance IS ?",
                         (fid, existing_alliance[0]),
                     )
                     users_db.commit()
                     logger.info(
-                        f"Self-healed orphan ID {fid} from deleted alliance "
+                        f"Self-healed orphan ID {fid} from missing alliance "
                         f"{existing_alliance[0]}; allowing registration into alliance {alliance_id}"
                     )
 

@@ -8,12 +8,15 @@ import logging
 import sqlite3
 import types
 
+import discord
+
 import cogs.gift_redemption as gr
 
 
 class FakeMsg:
     def __init__(self, mid):
         self.id = mid
+        self.flags = discord.MessageFlags()
         self.edits = []
 
     async def edit(self, **kw):

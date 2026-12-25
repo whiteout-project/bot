@@ -8,6 +8,8 @@ during main.py's early bootstrap and from a cog. Not a cog itself (no setup()).
 import os
 import sys
 
+from .bot_version import is_version_flag
+
 
 def is_container() -> bool:
     """Check if running in a container (Docker, Kubernetes, Podman, LXC, systemd-nspawn)."""
@@ -35,7 +37,7 @@ def is_container() -> bool:
     return False
 
 
-def restart_process(allow_update: bool = False):
+def restart_process(allow_update: bool = False, major: int | None = None):
     """Restart the current bot process in a platform-aware way.
 
     - Windows host: print the run command and exit. Windows can't reliably
@@ -46,12 +48,15 @@ def restart_process(allow_update: bool = False):
 
     One-shot flags (--repair, --no-venv) are filtered from the relaunch args
     to avoid loops. --no-update is filtered only when allow_update is True, so
-    the startup updater can install a pending release on relaunch.
+    the startup updater can install a pending release on relaunch. `major` is
+    the bot version (2 or 3) to switch to.
     """
     drop = {"--repair", "--no-venv"}
     if allow_update:
         drop.add("--no-update")
     relaunch_args = [arg for arg in sys.argv if arg not in drop]
+    if major:
+        relaunch_args = [arg for arg in relaunch_args if arg != "--beta" and not is_version_flag(arg)] + [f"--v{major}"]
 
     if sys.platform == "win32":
         venv_python = os.path.join("bot_venv", "Scripts", "python.exe")

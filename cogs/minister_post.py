@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import sqlite3
 from datetime import date, datetime, timezone
@@ -782,8 +783,16 @@ class MinisterPost(commands.Cog):
                 return
             except discord.NotFound:
                 logger.info(f"Minister post: the {appointment_type} post was deleted, posting it again")
+                message_id = None
+            except discord.HTTPException as e:
+                if e.status != 400:
+                    raise
+                logger.info(f"Minister post: the {appointment_type} post is from bot v3, posting it again")
         message = await channel.send(embed=embed, view=view, allowed_mentions=QUIET_MENTIONS)
         self.store_reference(guild_id, appointment_type, message.id)
+        if message_id is not None:
+            with contextlib.suppress(discord.HTTPException):
+                await channel.get_partial_message(message_id).delete()
 
     async def refresh_day_post(self, guild_id: int, appointment_type: str) -> bool:
         try:

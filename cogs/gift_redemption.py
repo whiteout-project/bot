@@ -272,10 +272,8 @@ async def _record_batch_result(cog, batch_id, alliance_id, success):
     had_error = alliances[alliance_id].get('had_error', False)
     if codes_done >= total_codes:
         alliances[alliance_id]['status'] = 'completed' if not had_error else 'error'
-    elif not had_error:
-        alliances[alliance_id]['status'] = 'processing'
     else:
-        alliances[alliance_id]['status'] = 'error'
+        alliances[alliance_id]['status'] = 'processing'
 
     await _update_batch_progress(cog, batch_id)
 
@@ -565,8 +563,9 @@ class _StateScanProgress:
             if channel is not None:
                 try:
                     message = await channel.fetch_message(int(saved[1]))
-                    self.messages[alliance_id] = message
-                    return message
+                    if not message.flags.components_v2:  # bot v3's messages can't be edited into an embed
+                        self.messages[alliance_id] = message
+                        return message
                 except discord.NotFound:
                     pass  # admin deleted it - fall through and post a fresh one
 
@@ -1127,7 +1126,7 @@ def _build_batch_progress_embed(giftcodes, alliances_info, total_codes=None):
         else:
             lines.append(f"{icon} **{info['name']}**")
 
-    completed_alliances = sum(1 for info in alliances_info.values() if info['status'] == 'completed')
+    completed_alliances = sum(1 for info in alliances_info.values() if info['status'] in ('completed', 'error'))
     total_alliances = len(alliances_info)
 
     # Build description based on single or multiple codes
@@ -2618,11 +2617,12 @@ async def _resume_or_post_progress(cog, channel, embed, process):
     if saved_id:
         try:
             msg = await channel.fetch_message(saved_id)
-            try:
-                await msg.edit(embed=embed)
-            except Exception:
-                pass
-            return msg
+            if not msg.flags.components_v2:  # bot v3's messages can't be edited into an embed
+                try:
+                    await msg.edit(embed=embed)
+                except Exception:
+                    pass
+                return msg
         except Exception:
             pass  # deleted/unreachable — fall through to a fresh post
     try:
@@ -2784,6 +2784,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
         # Main Processing Loop
         last_embed_update = time.time()
         code_is_invalid = False
+        sign_error = False
 
         # Cooperative preemption: yield to higher-priority work between players
         process_queue_cog = cog.bot.get_cog('ProcessQueue')
@@ -2896,6 +2897,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
 
             if response_status == "SIGN_ERROR":
                 cog.logger.error(f"GiftOps: Sign error detected (likely wrong encrypt key). Stopping redemption for alliance {alliance_id}.")
+                sign_error = True
 
                 embed.title = f"{theme.settingsIcon} Sign Error: {giftcode}"
                 embed.color = discord.Color.red()
@@ -3018,7 +3020,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
                     cog.logger.warning(f"GiftOps: WARN - Failed to edit progress embed: {embed_edit_err}")
 
         # Final Embed Update
-        if not code_is_invalid:
+        if not code_is_invalid and not sign_error:
             cog.logger.info(f"GiftOps: Alliance {alliance_id} processing loop finished. Preparing final update.")
             final_title = (f"{theme.warnIcon} Gift Code Process Stopped by an Admin: {giftcode}"
                            if stopped_by_admin else f"{theme.giftIcon} Gift Code Process Complete: {giftcode}")

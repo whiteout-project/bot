@@ -1588,6 +1588,11 @@ class MinisterLeaders(commands.Cog):
                 return
             except discord.NotFound:
                 logger.info("Minister leaders: the leaders' panel was deleted, posting it again")
+            except discord.HTTPException as e:
+                if e.status != 400:
+                    raise
+                logger.info("Minister leaders: the leaders' panel is from bot v3, posting it again")
+                await self.remove_panel(channel.id, message_id)
         message = await channel.send(embed=embed, view=view)
         post.store_reference(guild_id, PANEL_CONTEXT, message.id)
         post.store_reference(guild_id, PANEL_CHANNEL_CONTEXT, channel.id)

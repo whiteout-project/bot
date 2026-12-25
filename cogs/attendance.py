@@ -2346,14 +2346,14 @@ class Attendance(commands.Cog):
                             cursor.execute("""
                                 INSERT INTO attendance_records 
                                 (player_id, player_name, session_id, session_name, alliance_id, alliance_name,
-                                 status, points, event_type, event_date, 
+                                 status, points, event_type, event_subtype, event_date, 
                                  marked_at, marked_by, marked_by_username)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """, (
                                 str(fid), player_data['nickname'], session_id, session_name, 
                                 str(alliance_id), alliance_name,
                                 player_data['attendance_type'], player_data['points'], 
-                                event_type, 
+                                event_type, event_subtype,
                                 event_date.isoformat() if event_date else datetime.utcnow().isoformat(),
                                 datetime.utcnow().isoformat(), 
                                 str(interaction.user.id), interaction.user.name
