@@ -198,7 +198,7 @@ def parse_edit_line(line):
     """`id, name, level, state, power, combat power` (all but the id optional) -> 6-tuple, or an error string."""
     parts = [p.strip() for p in line.split(",")]
     fid = parts[0]
-    if not fid.isdigit():
+    if not fid.isdecimal():
         return f"`{line.strip()[:60]}` - doesn't start with a player ID"
     name, *rest = (parts[1:] + [""] * 5)[:5]
     values = [name or None]

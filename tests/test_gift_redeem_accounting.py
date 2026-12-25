@@ -283,3 +283,29 @@ def test_failed_members_reach_the_final_post(monkeypatch):
     _drive(monkeypatch, "STATE_MISMATCH", members=2)
     assert "**2** members are hiding out in the wrong state." in shown["text"]
     assert "(`1`)" in shown["text"] and "(`2`)" in shown["text"]
+
+
+def test_sign_error_keeps_its_own_message(monkeypatch):
+    titles = []
+
+    async def update(self, layout):
+        titles.append(v2_text(layout))
+    monkeypatch.setattr(gr._AllianceRun, "update", update)
+    _drive(monkeypatch, "SIGN_ERROR")
+    assert "Redemption Stopped" in titles[-1]
+
+
+def test_failed_code_does_not_end_the_batch_early(monkeypatch):
+    async def update(cog, batch):
+        pass
+    monkeypatch.setattr(gr, "_update_batch_progress", update)
+    batch = {"giftcodes": ["A", "B"], "message": None,
+             "alliances": {5: {"name": "SIR", "status": "pending", "codes_completed": 0, "had_error": False}}}
+    cog = types.SimpleNamespace(redemption_batches={"b": batch})
+    asyncio.run(gr._record_batch_result(cog, "b", 5, False))
+    assert batch["alliances"][5]["status"] == "processing"
+    assert "b" in cog.redemption_batches
+    asyncio.run(gr._record_batch_result(cog, "b", 5, True))
+    assert batch["alliances"][5]["status"] == "error"
+    assert "b" not in cog.redemption_batches
+    assert "Redemption Complete" in v2_text(gr._build_batch_progress(batch))

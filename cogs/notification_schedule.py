@@ -271,7 +271,7 @@ class NotificationSchedule(commands.Cog):
             # Check if a board with same configuration already exists
             self.cursor.execute("""
                 SELECT id FROM notification_schedule_boards
-                WHERE guild_id = ? AND channel_id = ? AND board_type = ? AND target_channel_id = ?
+                WHERE guild_id = ? AND channel_id = ? AND board_type = ? AND target_channel_id IS ?
             """, (guild_id, channel_id, board_type, target_channel_id))
             if self.cursor.fetchone():
                 return (None, "A board with this configuration already exists in this channel. Delete the existing board first or choose a different channel.")
@@ -282,8 +282,8 @@ class NotificationSchedule(commands.Cog):
             if settings["auto_pin"]:
                 try:
                     await message.pin()
-                except discord.Forbidden:
-                    pass  # Bot lacks pin permissions, continue anyway
+                except discord.HTTPException:
+                    pass  # No pin permission or too many pins, continue anyway
 
             self.cursor.execute("""
                 INSERT INTO notification_schedule_boards
@@ -503,7 +503,7 @@ class NotificationSchedule(commands.Cog):
             row = self.cursor.fetchone()
             name = row[0] if row and row[0] else "Event"
         elif "PLAIN_MESSAGE:" in event.description:
-            name = event.description.split("PLAIN_MESSAGE:")[-1].split("|")[0].strip()
+            name = event.description.split("PLAIN_MESSAGE:")[-1].strip()
             if len(name) > 30:
                 name = name[:27] + "..."
         else:

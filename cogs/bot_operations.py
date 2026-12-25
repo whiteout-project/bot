@@ -12,6 +12,7 @@ import logging
 from .permission_handler import PermissionManager
 from . import ui_v2
 from .bot_restart import is_container
+from .bot_version import MAJOR, OTHER_MAJOR, is_newer_version, newest_release
 from .db_helpers import add_missing_columns
 from .pimp_my_bot import theme, menu_timeout, use_guild_theme
 
@@ -200,51 +201,33 @@ class BotOperations(commands.Cog):
         await interaction.response.defer()
         await UpdateView(self, *await self.check_for_updates()).display(interaction)
 
-    @staticmethod
-    def _is_stable_upgrade(current_version: str, latest_tag: str) -> bool:
-        """True if latest_tag is a strictly newer vX.Y.Z. Unparseable current
-        (e.g. v0.0.0 fresh install) => any differing tag upgrades (pull-forward)."""
-        def parse(tag):
-            try:
-                parts = [int(n) for n in tag.strip().lstrip("vV").split(".")[:3]]
-            except ValueError:
-                return None
-            return parts + [0] * (3 - len(parts))
-
-        cur, latest = parse(current_version), parse(latest_tag)
-        if cur is None or latest is None:
-            return current_version != latest_tag
-        return latest > cur
-
     async def check_for_updates(self):
-        """Check for updates using GitHub releases API"""
+        """The installed version, the newest release of this bot version with its notes and whether it's newer, and
+        the newest release of the other one (v2 or v3). Empty when GitHub doesn't answer."""
+        current_version = self.get_current_version()
+
+        # Beta builds (version "beta-<sha>") track main and are ahead of the
+        # latest stable tag, so don't offer the stable release as an update.
+        if current_version.startswith("beta-"):
+            return current_version, current_version, [], False, None
+
         try:
-            current_version = self.get_current_version()
-
-            # Beta builds (version "beta-<sha>") track main and are ahead of the
-            # latest stable tag, so don't offer the stable release as an update.
-            if current_version.startswith("beta-"):
-                return current_version, current_version, [], False
-
-            latest_release_url = "https://api.github.com/repos/whiteout-project/bot/releases/latest"
-            response = await asyncio.to_thread(requests.get, latest_release_url, timeout=10)
-            if response.status_code != 200:
-                return None, None, [], False
-
-            latest_release_data = response.json()
-            latest_tag = latest_release_data.get("tag_name", "")
-
-            if not latest_tag:
-                return current_version, None, [], False
-
-            lines = [line.strip() for line in (latest_release_data.get("body") or "").split('\n')]
-            update_notes = [line for line in lines if line.startswith(('-', '*', '•'))]
-            return current_version, latest_tag, update_notes, self._is_stable_upgrade(current_version, latest_tag)
-
+            response = await asyncio.to_thread(
+                requests.get, "https://api.github.com/repos/whiteout-project/bot/releases?per_page=100", timeout=10)
+            response.raise_for_status()
+            releases = response.json()
         except Exception as e:
             logger.error(f"Error checking for updates: {e}")
             print(f"Error checking for updates: {e}")
-            return None, None, [], False
+            return None, None, [], False, None
+
+        latest = newest_release(releases, MAJOR) or {"tag_name": current_version}
+        other = newest_release(releases, OTHER_MAJOR) or {}
+        lines = [line.strip() for line in (latest.get("body") or "").split('\n')]
+        update_notes = [line for line in lines if line.startswith(('-', '*', '•'))]
+        return (current_version, latest["tag_name"], update_notes,
+                current_version != latest["tag_name"] and is_newer_version(latest["tag_name"], current_version),
+                other.get("tag_name"))
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -270,9 +253,10 @@ _STREAM_URL_RE = re.compile(
 
 
 class UpdateView(ui_v2.MenuLayout):
-    """Maintenance -> Check for Updates: the installed and the latest version, with a button to install it."""
+    """Maintenance -> Check for Updates: installs the latest version, or goes back to bot v2."""
 
-    def __init__(self, cog: 'BotOperations', current: str | None, latest: str | None, notes: list[str], is_newer: bool):
+    def __init__(self, cog: 'BotOperations', current: str | None, latest: str | None, notes: list[str], is_newer: bool,
+                 other: str | None):
         super().__init__(timeout=menu_timeout())
         self.cog = cog
         blocks = [ui_v2.header(theme.refreshIcon, "Bot Update")]
@@ -286,24 +270,46 @@ class UpdateView(ui_v2.MenuLayout):
             if notes:
                 blocks += [ui_v2.separator(), ui_v2.subheader("What's New"),
                            ui_v2.listing([f"• {note.lstrip('- *•').strip()}" for note in notes], "changes", 2500)]
-            blocks += [ui_v2.separator(), ui_v2.text(
-                f"{theme.warnIcon} The bot runs on Windows, so it stops after downloading the update. Someone has to "
-                f"start it again with `python main.py`." if sys.platform == 'win32' and not is_container() else
-                "The bot restarts to install the update and reconnects by itself.")]
+            blocks += [ui_v2.separator(), ui_v2.text(self._restart_text("python main.py"))]
             buttons.append(ui_v2.button("Update and Restart", self._update, emoji=theme.refreshIcon,
                                         style=discord.ButtonStyle.danger))
+        if other:
+            blocks += [ui_v2.separator(), ui_v2.open_row(
+                theme.retryIcon, f"Go Back to v{OTHER_MAJOR}", f"The menus from before, version {other}", self._ask_switch)]
         self.show(*blocks, ui_v2.separator(), ui_v2.row(*buttons))
+
+    @staticmethod
+    def _restart_text(command: str) -> str:
+        if sys.platform == 'win32' and not is_container():
+            return (f"{theme.warnIcon} The bot runs on Windows, so it stops now. Someone has to start it again with "
+                    f"`{command}`.")
+        return "The bot restarts to install it and reconnects by itself."
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _global_only(interaction, "update the bot")
 
+    async def _ask_switch(self, interaction: discord.Interaction):
+        await ui_v2.ConfirmPage(
+            f"Go Back to v{OTHER_MAJOR}?",
+            f"All data and settings stay. You can switch to v{MAJOR} again here.\n"
+            + self._restart_text(f"python main.py --v{OTHER_MAJOR}"),
+            f"Restart with v{OTHER_MAJOR}", self._switch, self.cog.show_update_check, user_id=interaction.user.id,
+            icon=theme.retryIcon).display(interaction)
+
+    async def _switch(self, interaction: discord.Interaction):
+        if await _global_only(interaction, "update the bot"):
+            await self._restart(interaction, OTHER_MAJOR)
+
     async def _update(self, interaction: discord.Interaction):
+        await self._restart(interaction)
+
+    async def _restart(self, interaction: discord.Interaction, major: int | None = None):
         health_cog = self.cog.bot.get_cog("BotHealth")
         if not health_cog:
             await ui_v2.tell(interaction, f"{theme.deniedIcon} Bot Health module not found. The bot can't restart.")
             return
         await interaction.response.defer()
-        await health_cog.perform_restart(interaction, allow_update=True)
+        await health_cog.perform_restart(interaction, allow_update=True, major=major)
 
     async def _back(self, interaction: discord.Interaction):
         await self.cog.bot.get_cog("MainMenu").show_maintenance(interaction)

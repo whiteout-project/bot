@@ -897,7 +897,7 @@ class Attendance(commands.Cog):
                         "WHERE player_id = ? AND session_id = ?",
                         (player['attendance_type'], player['points'], now, str(fid), session_id)).rowcount
                     if not updated:  # joined the alliance after the session was made
-                        add(fid, player['nickname'], player['attendance_type'], player['points'], None)
+                        add(fid, player['nickname'], player['attendance_type'], player['points'], event_subtype)
 
             present_count = sum(player['attendance_type'] == 'present' for player in marked.values())
             absent_count = sum(player['attendance_type'] == 'absent' for player in marked.values())

@@ -58,12 +58,11 @@ def _send_times(notification_type: int, description: str) -> list[int]:
 
 
 def _time_left_text(minutes: int) -> str:
-    for unit, size in (("day", 1440), ("hour", 60), ("minute", 1)):
-        if minutes == size:
-            return f"1 {unit}"
-        if minutes > size:
-            return f"{round(minutes / size)} {unit}s"
-    return "0 minutes"
+    """The two largest units, like "1 day 2 hours" or "1 hour 15 minutes"."""
+    days, rest = divmod(minutes, 1440)
+    amounts = ((days, "day"), (rest // 60, "hour"), (rest % 60, "minute"))
+    parts = [count_text(amount, unit) for amount, unit in amounts if amount]
+    return " ".join(parts[:2]) or "0 minutes"
 
 
 async def _mention_text(guild: discord.Guild, mention_type: str) -> str:
@@ -801,12 +800,13 @@ class NotificationSystem(commands.Cog):
         try:
             embed = _build_embed(
                 parts, parts["description"] or get_instance_defaults(event_type).get(instance_identifier), fill)
-            if mention:
-                above = parts["mention_message"]
-                if above:
-                    await send(fill(above) if "@tag" in above or "{tag}" in above else f"{mention} {fill(above)}")
-                else:
-                    await send(f"{mention} {embed.title}" if embed.title else mention)
+            above = parts["mention_message"]
+            if above:
+                text = fill(above) if "@tag" in above or "{tag}" in above else f"{mention} {fill(above)}"
+            else:
+                text = f"{mention} {embed.title or ''}" if mention else ""
+            if text.strip():
+                await send(text.strip())
             await send(embed=embed)
         except Exception as e:
             report(e)
@@ -839,7 +839,7 @@ class NotificationSystem(commands.Cog):
             if current_time is None or self._sent_recently(id, current_time):
                 return
             if notification_type == CUSTOM_TIMES:
-                description = description.split("|")[1]
+                description = description.partition("|")[2]
 
             # Resolve the channel only now, when we are actually about to send.
             channel = await self._resolve_send_channel(channel_id)

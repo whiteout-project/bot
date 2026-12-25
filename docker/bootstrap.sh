@@ -21,6 +21,11 @@ if [ "${BETA}" = "1" ]; then
     ARGS="$ARGS --beta"
 fi
 
+# 2 or 3: run that version of the bot
+if [ -n "${BOT_VERSION}" ]; then
+    ARGS="$ARGS --v${BOT_VERSION}"
+fi
+
 if [ "${DEBUG}" = "1" ]; then
     ARGS="$ARGS --debug"
 fi

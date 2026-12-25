@@ -481,6 +481,17 @@ async def test_schedule_board(sim):
     assert "Board deleted" in text(page) and _db("SELECT * FROM notification_schedule_boards") == []
 
 
+async def test_the_server_board_is_only_made_once_per_channel(sim):
+    async def create():
+        page = await sim.walk("Notifications", "Schedule Boards")
+        page = await _ok(sim.click(page, "New Board"))
+        page = await _ok(_pick_channel(sim, page, sim.channel))
+        return await _ok(sim.click(page, "Create"))
+    assert "Board posted" in text(await create())
+    assert "already exists" in text(await create())
+    assert len(_db("SELECT * FROM notification_schedule_boards")) == 1
+
+
 async def test_everything_on_a_big_server(big_sim):
     sim = big_sim
     _seed(sim, 60)

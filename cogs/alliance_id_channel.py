@@ -38,7 +38,7 @@ def parse_id_post(content):
         return int(fid), name, level, state
 
     parts = text.split()
-    if not (1 <= len(parts) <= 2) or not all(p.isdigit() for p in parts):
+    if not (1 <= len(parts) <= 2) or not all(p.isdecimal() for p in parts):
         return None
     state = None
     if len(parts) == 2:
@@ -442,10 +442,10 @@ class AllianceIDChannel(commands.Cog):
                                    delete_after)
             return True
 
-        # Orphan: alliance was deleted from alliance_list. Drop stale row and let registration proceed.
+        # Orphan: no alliance, or one that was deleted. Drop stale row and let registration proceed.
         with closing(sqlite3.connect('db/users.sqlite')) as db, db:
-            db.execute("DELETE FROM users WHERE fid = ? AND alliance = ?", (fid, home))
-        logger.info(f"Self-healed orphan ID {fid} from deleted alliance "
+            db.execute("DELETE FROM users WHERE fid = ? AND alliance IS ?", (fid, home))
+        logger.info(f"Self-healed orphan ID {fid} from missing alliance "
                     f"{home}; allowing registration into alliance {alliance_id}")
         return False
 

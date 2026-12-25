@@ -1577,7 +1577,8 @@ class OcrUploadSession:
 
     async def resume(self) -> None:
         """Re-post the progress message for a session recovered after a restart."""
-        kept = len(getattr(self, 'rows', [])) + len(self.result_rows) + len(self.registered_rows)
+        # `rows` is what Power Rankings builds its result rows from
+        kept = max(len(getattr(self, 'rows', [])), len(self.result_rows)) + len(self.registered_rows)
         view = _ProgressView(self, f"{theme.refreshIcon} The bot restarted. {count_text(kept, 'row')} kept. Upload the "
                                    "screenshots that are still missing, or click **Done Uploading**.")
         msg_id = getattr(self, 'progress_message_id', None)
@@ -1897,11 +1898,11 @@ class _PointsSession(OcrUploadSession):
             self.mvps = existing["mvps"]
 
         merged = list(self.result_rows)
-        seen_fids = {r["fid"] for r in self.result_rows if r.get("fid")}
-        seen_names = {
-            _normalize_for_match(r.get("name") or "")
-            for r in self.result_rows if not r.get("fid")
-        }
+        # The new rows only have the name from the screenshot, so match them to members first.
+        matched = assign_unique_fids(
+            self.result_rows, load_alliance_roster(self.alliance_id), alliance_id=self.alliance_id)
+        seen_fids = {r["fid"] for r in matched if r["fid"]}
+        seen_names = {_normalize_for_match(r["name"]) for r in matched if not r["fid"]}
         for r in existing["rows"]:
             fid = r["fid"]
             name_key = _normalize_for_match(r["name"])

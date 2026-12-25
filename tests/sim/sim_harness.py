@@ -304,7 +304,7 @@ def _forget_cogs() -> None:
 
 def never_look_up_releases(bot: commands.Bot) -> None:
     async def up_to_date():
-        return "v3.0.0", "v3.0.0", [], False
+        return "v3.0.0", "v3.0.0", [], False, "v2.4.0"
 
     bot.get_cog("BotOperations").check_for_updates = up_to_date
 

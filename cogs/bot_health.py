@@ -1061,22 +1061,22 @@ class BotHealth(commands.Cog):
         return results
 
     async def perform_restart(self, interaction: discord.Interaction,
-                              allow_update: bool = False):
+                              allow_update: bool = False, major: int | None = None):
         """
         Perform a bot restart through restart_process, which has the per-platform behaviour.
 
         When allow_update=True, the --no-update flag is filtered out of the
         relaunch args so the bot's startup updater can pick up a pending
-        release.
+        release. `major` switches to bot v2 or v3.
         """
         self.logger.info(
-            f"Bot restart initiated by user (allow_update={allow_update})"
+            f"Bot restart initiated by user (allow_update={allow_update}, major={major})"
         )
         if sys.platform == 'win32' and not is_container():
             title = f"{theme.refreshIcon} Stopping the bot..."
             description = (
                 "The bot is stopping. On Windows the bot does not auto-restart. "
-                "Start it again on the host (`python main.py`) and this "
+                f"Start it again on the host (`python main.py{f' --v{major}' if major else ''}`) and this "
                 "message will refresh once it's back online."
             )
         elif allow_update:
@@ -1108,7 +1108,7 @@ class BotHealth(commands.Cog):
         await asyncio.sleep(1)
 
         self.logger.info("Self-restarting...")
-        restart_process(allow_update=allow_update)
+        restart_process(allow_update=allow_update, major=major)
 
     @commands.Cog.listener()
     async def on_ready(self):

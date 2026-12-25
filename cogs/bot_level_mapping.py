@@ -59,4 +59,4 @@ def parse_furnace_level(text):
 def parse_state(text):
     """A typed state as an int in 1..MAX_STATE, or None."""
     raw = str(text).strip() if text is not None else ""
-    return int(raw) if raw.isdigit() and 1 <= int(raw) <= MAX_STATE else None
+    return int(raw) if raw.isdecimal() and 1 <= int(raw) <= MAX_STATE else None

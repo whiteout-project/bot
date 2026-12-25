@@ -72,6 +72,7 @@ def _bootstrap_from_main_branch(zip_url):
 try:
     from cogs import bot_startup_display as startup
     from cogs.bot_restart import is_container, restart_process
+    from cogs.bot_version import MAJOR, chosen_major, is_newer_version, newest_release
 except ImportError:
     # cogs/ is missing (likely a bare main.py drop). Fetch the full source for this branch and restart.
     _bootstrap_from_main_branch(os.environ.get(
@@ -297,40 +298,21 @@ def cleanup_removed_packages(debug=False):
 UPDATE_SOURCES = [
     {
         "name": "GitHub",
-        "api_url": "https://api.github.com/repos/whiteout-project/bot/releases/latest",
+        "api_url": "https://api.github.com/repos/whiteout-project/bot/releases?per_page=100",
     },
     {
         "name": "GitLab",
-        "api_url": "https://gitlab.whiteout-bot.com/api/v4/projects/1/releases",
+        "api_url": "https://gitlab.whiteout-bot.com/api/v4/projects/1/releases?per_page=100",
     }
 ]
-
-def _parse_version(tag):
-    """(major, minor, patch) for a vX.Y.Z tag, else None."""
-    if not tag:
-        return None
-    try:
-        parts = [int(n) for n in tag.strip().lstrip("vV").split(".")[:3]]
-    except ValueError:
-        return None
-    parts += [0] * (3 - len(parts))
-    return tuple(parts)
-
-def _is_newer_version(candidate, current):
-    """True if candidate is a strictly newer vX.Y.Z than current; unparseable -> True so odd tags aren't blocked."""
-    c, cur = _parse_version(candidate), _parse_version(current)
-    if c is None or cur is None:
-        return True
-    return c > cur
 
 def _fetch_release(source, beta_mode):
     """Latest release of one update source, or None. Beta mode follows GitHub's main branch; GitLab only has releases."""
     if source['name'] == "GitLab":
         response = requests.get(source['api_url'], timeout=30)
-        releases = response.json() if response.status_code == 200 else []
-        if not releases:
+        latest = newest_release(response.json(), chosen_major() or MAJOR) if response.status_code == 200 else None
+        if not latest:
             return None
-        latest = releases[0]  # GitLab returns array, first is latest
         tag_name = latest['tag_name']
         return {
             "tag_name": tag_name,
@@ -344,7 +326,9 @@ def _fetch_release(source, beta_mode):
     response = requests.get(url, timeout=30)
     if response.status_code != 200:
         return None
-    data = response.json()
+    data = response.json() if beta_mode else newest_release(response.json(), chosen_major() or MAJOR)
+    if not data:
+        return None
     if beta_mode:
         commit_sha = data['commit']['sha'][:7]
         return {
@@ -369,7 +353,7 @@ def get_latest_release_info(beta_mode=False):
             if release:
                 return release
 
-    startup.phase_fail("Update check failed (all sources unreachable)")
+    startup.phase_fail(f"Update check failed (no v{chosen_major() or MAJOR} release found)")
     return None
 
 def download_requirements_from_release(beta_mode=False):
@@ -445,8 +429,7 @@ def ensure_opencv_headless():
     startup.phase_start("Switching OpenCV to headless")
     try:
         subprocess.check_call(
-            [sys.executable, "-m", "pip", "uninstall", "-y",
-             "opencv-python", "opencv-contrib-python", "opencv-python-headless"],
+            _pip_command("uninstall", "-y", "opencv-python", "opencv-contrib-python", "opencv-python-headless"),
             timeout=600, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         subprocess.check_call(_pip_command("install", "--no-cache-dir", "opencv-python-headless"), timeout=1200,
@@ -470,7 +453,7 @@ def setup_dependencies(beta_mode=False):
     else:
         ensure_opencv_headless()
 
-setup_dependencies(beta_mode="--beta" in sys.argv)
+setup_dependencies(beta_mode="--beta" in sys.argv and chosen_major() is None)
 
 try:
     from colorama import init
@@ -769,7 +752,7 @@ if __name__ == "__main__":
         restart_process()
 
     def check_and_update_files():
-        beta_mode = "--beta" in sys.argv
+        beta_mode = "--beta" in sys.argv and chosen_major() is None
         repair_mode = "--repair" in sys.argv
         current_version = installed_version("v0.0.0")
         # Auto-detect beta installs (version starts with "beta-") so --repair stays on the same channel.
@@ -791,7 +774,9 @@ if __name__ == "__main__":
         elif current_version == latest_tag:
             startup.up_to_date(current_version, source_name)
             return
-        elif not beta_mode and not _is_newer_version(latest_tag, current_version):
+        elif switching:
+            print(f"  Switching to {latest_tag}. The bot's data stays as it is.")
+        elif not beta_mode and not is_newer_version(latest_tag, current_version):
             # A stale mirror (e.g. GitLab behind GitHub) must never downgrade us.
             startup.phase_ok(f"Ignored older {source_name} release {latest_tag}; staying on {current_version}")
             return
@@ -800,13 +785,14 @@ if __name__ == "__main__":
             print(f"  Update Notes: {release_info['body']}")
         print()
 
-        if wants_update(repair_mode):
+        if switching or wants_update(repair_mode):
             install_update(release_info)
 
     import asyncio
             
     # Handle update/repair logic (--repair is detected inside check_and_update_files)
-    if "--no-update" in sys.argv:
+    switching = chosen_major() not in (None, MAJOR)
+    if "--no-update" in sys.argv and not switching:
         startup.phase_ok("Update check skipped")
     else:
         check_and_update_files()

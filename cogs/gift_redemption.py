@@ -306,12 +306,10 @@ async def _record_batch_result(cog, batch_id, alliance_id, success):
     info = batch['alliances'][alliance_id]
     info['codes_completed'] += 1
     info['had_error'] = info['had_error'] or not success
-    if info['had_error']:
-        info['status'] = 'error'
-    elif info['codes_completed'] >= len(batch['giftcodes']):
-        info['status'] = 'completed'
-    else:
+    if info['codes_completed'] < len(batch['giftcodes']):
         info['status'] = 'processing'
+    else:
+        info['status'] = 'error' if info['had_error'] else 'completed'
 
     await _update_batch_progress(cog, batch)
 
@@ -1000,7 +998,7 @@ def _build_batch_progress(batch):
     lines = [f"{icons[info['status']]} **{info['name']}**"
              + (f" ({info['codes_completed']}/{len(giftcodes)} codes)" if len(giftcodes) > 1 else "")
              for info in alliances.values()]
-    completed = sum(info['status'] == 'completed' for info in alliances.values())
+    completed = sum(info['status'] in ('completed', 'error') for info in alliances.values())
     code_display = count_text(len(giftcodes), "gift code") if len(giftcodes) > 1 else f"`{giftcodes[0]}`"
     done = completed == len(alliances)
     return ui_v2.post(
@@ -2269,7 +2267,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
         run.message = await _resume_or_post_progress(cog, channel, run.progress(running_title), process)
 
         process_queue_cog = cog.bot.get_cog('ProcessQueue')
-        code_is_invalid = stopped_by_admin = False
+        halted = stopped_by_admin = False
         while to_process or run.retry_queue:
             if process_queue_cog and process_queue_cog.stop_requested():
                 cog.logger.info(f"GiftOps: redemption of {giftcode} for {alliance_name} stopped by an admin")
@@ -2310,7 +2308,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
 
             if status in INVALID_REASONS:
                 cog.logger.info(f"GiftOps: Code {giftcode} became invalid (status: {status}) while processing {fid}. Marking as invalid in DB.")
-                code_is_invalid = True
+                halted = True
                 mark_code_invalid(cog, giftcode)
                 unshare_code(cog, giftcode)
                 await run.update(run.halted(
@@ -2321,6 +2319,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
 
             if status == "SIGN_ERROR":
                 cog.logger.error(f"GiftOps: Sign error detected (likely wrong encrypt key). Stopping redemption for alliance {alliance_id}.")
+                halted = True
                 await run.update(run.halted(
                     f"{theme.warnIcon} Redemption Stopped", "Sign error (wrong encryption key)",
                     "Check the bot's configuration."))
@@ -2346,7 +2345,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
             if run.message and time.time() - run.last_update > PROGRESS_INTERVAL:
                 await run.update(run.progress(running_title))
 
-        if not code_is_invalid:
+        if not halted:
             title = (f"{theme.warnIcon} Redemption Stopped by an Admin" if stopped_by_admin
                      else f"{theme.verifiedIcon} Redemption Complete")
             color = (theme.emColor3 if not run.failed else

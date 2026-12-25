@@ -403,3 +403,17 @@ def test_removing_is_refused_when_the_player_moved_meanwhile():
     cog, post = _mk_cog(svs, users, alliance)
     assert "Alice is no longer at 10:00" in _remove(cog, "10:00")
     assert _times(svs) == [("11:00",)] and post.logged == [] and post.changes == []
+
+
+def test_time_suggestions_follow_what_is_typed(monkeypatch):
+    cog = _schedule_cog(*_dbs())
+    monkeypatch.setattr(ms, "picked_day", lambda interaction: "Construction Day")
+    monkeypatch.setattr(ms, "day_slots", lambda conn, guild_id: ["01:00", "09:30", "10:00", "10:30", "19:00"])
+
+    def suggested(typed):
+        interaction = SimpleNamespace(guild=SimpleNamespace(id=GUILD))
+        return [choice.value for choice in asyncio.run(cog.time_autocomplete(interaction, typed))]
+    assert suggested("10") == ["10:00", "10:30"]
+    assert suggested("1") == ["01:00", "10:00", "10:30", "19:00"]
+    assert suggested("9:3") == ["09:30"]
+    assert suggested("10:30") == ["10:30"]

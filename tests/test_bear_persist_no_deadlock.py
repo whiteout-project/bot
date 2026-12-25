@@ -29,6 +29,7 @@ def test_bear_submit_no_write_lock_deadlock(tmp_path, monkeypatch):
     bear_db = tmp_path / "bear_data.sqlite"
     alliance_db = tmp_path / "alliance.sqlite"
     monkeypatch.setattr(bt, "BEAR_DB_PATH", str(bear_db))
+    monkeypatch.setattr(bt, "alliance_name_of", lambda alliance_id: "SIR")
     bt.init_bear_database()  # bear_hunts / bear_player_damage / ocr_name_alias
 
     bear_conn = sqlite3.connect(str(bear_db), timeout=30.0, check_same_thread=False)

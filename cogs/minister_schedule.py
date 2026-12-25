@@ -226,13 +226,8 @@ class MinisterSchedule(commands.Cog):
             return []
         booked = self.booked_times(interaction.guild.id, day)
         free = [time for time in day_slots(self.svs_conn, interaction.guild.id) if time not in booked]
-        if current:
-            hour, _, minute = current.partition(":")
-            if not (hour.isdigit() and minute.isdigit()):
-                return []
-            typed = f"{int(hour):02}:{int(minute):02}"
-            free = [time for time in free if time == typed]
-        return [(time, time) for time in free]
+        typed = current.strip()
+        return [(time, time) for time in free if time.startswith((typed, f"0{typed}"))]
 
     @suggests("Error in all_or_available autocomplete")
     def choice_autocomplete(self, interaction: discord.Interaction, current: str):

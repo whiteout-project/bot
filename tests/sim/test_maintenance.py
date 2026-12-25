@@ -175,9 +175,9 @@ async def test_maintenance_shows_what_you_may_use(sim):
 
 
 @pytest.mark.parametrize("found, words, can_update", [
-    (("v3.0.0", "v3.0.0", [], False), "Up to date", False),
-    (("v3.0.0", "v3.1.0", ["- One", "* Two"], True), "• One\n• Two", True),
-    ((None, None, [], False), "couldn't be looked up", False),
+    (("v3.0.0", "v3.0.0", [], False, None), "Up to date", False),
+    (("v3.0.0", "v3.1.0", ["- One", "* Two"], True, None), "• One\n• Two", True),
+    ((None, None, [], False, None), "couldn't be looked up", False),
 ])
 async def test_update_check(sim, monkeypatch, found, words, can_update):
     async def check():
@@ -187,6 +187,19 @@ async def test_update_check(sim, monkeypatch, found, words, can_update):
     screen = await sim.walk("Maintenance", "Check for Updates")
     assert words in text(screen) and ("Update and Restart" in labels(screen)) == can_update
     assert title(await _ok(sim.click(screen, "Back"))).endswith("Maintenance")
+
+
+async def test_going_back_to_v2(sim, monkeypatch):
+    import sys
+    calls = []
+    monkeypatch.setattr(sys.modules["cogs.bot_health"], "restart_process", lambda **kwargs: calls.append(kwargs))
+    confirm = await _ok(sim.click(await sim.walk("Maintenance", "Check for Updates"), "Go Back to v2"))
+    assert "All data and settings stay" in text(confirm)
+    assert title(await _ok(sim.click(confirm, "Back"))).endswith("Bot Update")
+    confirm = await _ok(sim.click(sim.current(confirm), "Go Back to v2"))
+    click = await sim.click(confirm, "Restart with v2")
+    await sim.env.advance_time(2)
+    assert not click.raised and calls == [{"allow_update": True, "major": 2}]
 
 
 async def test_restart_message_becomes_restart_complete(sim, monkeypatch):
