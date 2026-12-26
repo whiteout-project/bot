@@ -89,7 +89,7 @@ class AlliancesView(ui_v2.MenuLayout):
         self.menu = menu
         self.original_user_id = interaction.user.id
         self.guild_id = interaction.guild_id
-        self.tier = PermissionManager.get_tier(interaction.user.id)
+        self.tier = PermissionManager.tier_with_roles(interaction.user.id, interaction.guild_id)
         self.page = 0
         self._build(notice)
 

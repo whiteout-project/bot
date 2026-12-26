@@ -73,6 +73,10 @@ def make_session(cog):
     return session
 
 
+# err_code of every answer about the code itself, which the game only gives when fid+kid is a player
+RESOLVED_CODES = {20000, 40005, 40006, 40007, 40008, 40011, 40014, 40017, 40018}
+
+
 def classify_probe(status_code, payload):
     """match | nomatch | throttle | error, from a probe's HTTP status + JSON body."""
     if status_code in (429, 500, 502, 503, 504):
@@ -82,9 +86,7 @@ def classify_probe(status_code, payload):
         return "throttle"
     if err == 40020:                       # USER INFO ERROR - fid+kid didn't resolve
         return "nomatch"
-    if payload.get("msg"):                 # any real verdict = fid+kid resolved
-        return "match"
-    return "error"
+    return "match" if err in RESOLVED_CODES else "error"
 
 
 async def _probe(cog, session, fid, kid, code):

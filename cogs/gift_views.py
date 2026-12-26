@@ -232,6 +232,7 @@ class GiftCodeListView(ui_v2.MenuLayout):
         try:
             self.cog.cursor.execute("DELETE FROM gift_codes WHERE giftcode = ?", (code,))
             self.cog.cursor.execute("DELETE FROM user_giftcodes WHERE giftcode = ?", (code,))
+            gift_redemption.remember_deleted_code(self.cog, code)
             self.cog.conn.commit()
             notice = f"{theme.verifiedIcon} `{code}` was deleted."
         except sqlite3.Error as e:

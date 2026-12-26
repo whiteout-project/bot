@@ -71,7 +71,7 @@ def _bootstrap_from_main_branch(zip_url):
 
 try:
     from cogs import bot_startup_display as startup
-    from cogs.bot_restart import is_container, restart_process
+    from cogs.bot_restart import UPDATE_NOW, is_container, restart_process
     from cogs.bot_version import MAJOR, chosen_major, is_newer_version, newest_release
 except ImportError:
     # cogs/ is missing (likely a bare main.py drop). Fetch the full source for this branch and restart.
@@ -106,7 +106,7 @@ def break_system_packages() -> bool:
 def _pip_command(*args):
     """A pip command line for this Python, with --break-system-packages when the user asked for it and it's needed."""
     command = [sys.executable, "-m", "pip", *args]
-    if break_system_packages() and not should_skip_venv():
+    if break_system_packages() and should_skip_venv():
         command.append("--break-system-packages")
     return command
 
@@ -627,7 +627,7 @@ if __name__ == "__main__":
 
     def wants_update(repair_mode: bool) -> bool:
         """Whether to install the update that was found. Asks on an interactive terminal."""
-        if is_container() or repair_mode or "--autoupdate" in sys.argv:
+        if is_container() or repair_mode or update_now or "--autoupdate" in sys.argv:
             return True
         if not sys.stdin or not sys.stdin.isatty():
             # Headless host: input() would raise EOFError and crash-loop startup while an update is pending.
@@ -651,9 +651,10 @@ if __name__ == "__main__":
             with contextlib.suppress(Exception):
                 shutil.copytree("db", db_bak_path)
 
-    def copy_update_files(update_dir: str):
+    def copy_update_files(update_dir: str) -> list[str]:
         """Copies the new files over the bot, except main.py, the token, the version and the databases.
-        Changed cogs are kept in cogs.bak."""
+        Changed cogs are kept in cogs.bak. Returns what couldn't be copied."""
+        errors = []
         for root, _, files in os.walk(update_dir):
             for file in files:
                 src_path = os.path.join(root, file)
@@ -673,8 +674,11 @@ if __name__ == "__main__":
                             safe_remove(backup_path)
                             shutil.copy2(dst_path, backup_path)
 
-                with contextlib.suppress(Exception):
+                try:
                     shutil.copy2(src_path, dst_path)
+                except OSError as e:
+                    errors.append(f"{rel_path}: {e}")
+        return errors
 
     def install_update(release_info: dict):
         """Downloads and installs a release, then restarts the bot. Returns only when it failed."""
@@ -714,35 +718,28 @@ if __name__ == "__main__":
         if len(extracted_items) == 1 and os.path.isdir(os.path.join(update_dir, extracted_items[0])):
             update_dir = os.path.join(update_dir, extracted_items[0])
 
+        # main.py goes last: until then the old bot still starts, and tries the update again.
+        debug = "--verbose" in sys.argv or "--debug" in sys.argv
+        requirements_path = os.path.join(update_dir, "requirements.txt")
+        if os.path.exists(requirements_path) and not install_packages(requirements_path, debug=debug):
+            return  # install_packages already reported pip's real error
+
+        errors = copy_update_files(update_dir)
+        if errors:
+            startup.phase_fail("Update failed", details=["Some files couldn't be replaced:", *errors[:10]])
+            return
+
         main_py_path = os.path.join(update_dir, "main.py")
         if os.path.exists(main_py_path):
-            safe_remove("main.py.bak")
-            try:
-                if os.path.exists("main.py"):
-                    os.rename("main.py", "main.py.bak")
-            except Exception:
-                # If backup fails, just remove the current file
-                safe_remove("main.py")
-
+            with contextlib.suppress(OSError):
+                shutil.copy2("main.py", "main.py.bak")
             try:
                 shutil.copy2(main_py_path, "main.py")
-            except Exception as e:
+            except OSError as e:
                 startup.phase_fail("Update failed", details=[f"Could not install new main.py: {e}"])
                 return
 
-        requirements_path = os.path.join(update_dir, "requirements.txt")
-        if os.path.exists(requirements_path):
-            debug = "--verbose" in sys.argv or "--debug" in sys.argv
-            if not install_packages(requirements_path, debug=debug):
-                return  # install_packages already reported pip's real error
-
-            with contextlib.suppress(Exception):
-                safe_remove("requirements.txt")
-                shutil.copy2(requirements_path, "requirements.txt")
-            cleanup_removed_packages(debug=debug)
-            safe_remove(requirements_path)
-
-        copy_update_files(update_dir)
+        cleanup_removed_packages(debug=debug)
         safe_remove("update")
 
         with open("version", "w") as f:
@@ -791,6 +788,7 @@ if __name__ == "__main__":
     import asyncio
             
     # Handle update/repair logic (--repair is detected inside check_and_update_files)
+    update_now = os.environ.pop(UPDATE_NOW, None) is not None  # "Update and Restart" was clicked
     switching = chosen_major() not in (None, MAJOR)
     if "--no-update" in sys.argv and not switching:
         startup.phase_ok("Update check skipped")

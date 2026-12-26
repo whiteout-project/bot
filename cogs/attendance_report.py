@@ -2,6 +2,7 @@
 Attendance report generator. Produces charts and summaries using matplotlib.
 """
 import csv
+import html
 import io
 import logging
 import re
@@ -197,10 +198,15 @@ class ShareReportView(ui_v2.MenuLayout):
 
 
 def _table_export(report: dict, delimiter: str) -> str:
+    def safe(text) -> str:
+        """Text that a spreadsheet would run as a formula gets a ' in front."""
+        text = str(text)
+        return f"'{text}" if text.startswith(('=', '+', '-', '@', '\t', '\r')) else text
+
     output = io.StringIO()
     writer = csv.writer(output, delimiter=delimiter)
-    writer.writerow(['Session Name:', report['session_name']])
-    writer.writerow(['Alliance:', report['alliance_name']])
+    writer.writerow(['Session Name:', safe(report['session_name'])])
+    writer.writerow(['Alliance:', safe(report['alliance_name'])])
     writer.writerow(['Event Type:', event_type_display(report['event_type'])[0]])
     if report['event_date']:
         writer.writerow(['Event Date:', str(report['event_date']).split('T')[0]])
@@ -210,27 +216,28 @@ def _table_export(report: dict, delimiter: str) -> str:
     writer.writerow([])
     writer.writerow(EXPORT_COLUMNS)
     for fid, name, status, points, last, _, marked_by in report['records']:
-        writer.writerow([fid, name, _status_text(status), points or 0, last, marked_by])
+        writer.writerow([fid, safe(name), _status_text(status), points or 0, safe(last), safe(marked_by)])
     return output.getvalue()
 
 
 def _html_export(report: dict) -> str:
+    session_name, alliance_name = html.escape(report['session_name']), html.escape(report['alliance_name'])
     event_date = (f"        <p><strong>Event Date:</strong> {str(report['event_date']).split('T')[0]}</p>\n"
                   if report['event_date'] else "")
     rows = "".join(f"""            <tr>
                 <td>{fid}</td>
-                <td>{name}</td>
+                <td>{html.escape(str(name))}</td>
                 <td class="{status.replace('_', '-')}">{_status_text(status)}</td>
                 <td>{points or 0:,}</td>
-                <td>{last}</td>
-                <td>{marked_by}</td>
+                <td>{html.escape(str(last))}</td>
+                <td>{html.escape(str(marked_by))}</td>
             </tr>
 """ for fid, name, status, points, last, _, marked_by in report['records'])
     return f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>Attendance Report - {report['alliance_name']} - {report['session_name']}</title>
+    <title>Attendance Report - {alliance_name} - {session_name}</title>
     <style>
         body {{
             font-family: Arial, sans-serif;
@@ -287,7 +294,7 @@ def _html_export(report: dict) -> str:
 <body>
     <div class="header">
         <h1>Attendance Report</h1>
-        <h2>{report['alliance_name']} - {report['session_name']}</h2>
+        <h2>{alliance_name} - {session_name}</h2>
     </div>
     
     <div class="stats">

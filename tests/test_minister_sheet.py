@@ -736,7 +736,8 @@ def test_picking_a_column_saves_it(cog):
 
 
 @pytest.mark.parametrize("back,linked,labels", [
-    (no_back, True, ["Back", "Change Link", "Remove Sheet"]), (None, True, ["Change Link", "Remove Sheet"]),
+    (no_back, True, ["Back", "Change Link", "Timezone", "Remove Sheet"]),
+    (None, True, ["Change Link", "Timezone", "Remove Sheet"]),
     (no_back, False, ["Back", "Set Link"]), (None, False, ["Set Link"])])
 def test_settings_buttons(cog, back, linked, labels):
     if not linked:

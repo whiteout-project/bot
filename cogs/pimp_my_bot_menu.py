@@ -184,7 +184,8 @@ class ImportThemeModal(discord.ui.Modal, title="Import a Theme"):
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            name = self.menu.cog.save_import(await self.file.component.values[0].read(), interaction.user.id)
+            name = self.menu.cog.save_import(
+                await self.file.component.values[0].read(), interaction.user.id, interaction.guild_id)
         except ValueError:
             await self.menu.refresh(interaction, f"{theme.deniedIcon} That isn't an exported theme file.")
             return

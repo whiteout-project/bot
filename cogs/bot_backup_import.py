@@ -12,6 +12,7 @@ from datetime import datetime
 
 import discord
 
+from .alliance import next_alliance_id
 from .alliance_member_edit import new_member_name
 from . import ui_v2
 from .pimp_my_bot import count_text, theme, menu_timeout, confirm_timeout
@@ -30,7 +31,7 @@ TARGET_DB_FILES = ["users.sqlite", "alliance.sqlite", "settings.sqlite",
 
 STAT_KEYS = ["alliances_matched", "alliances_new", "players_imported",
              "players_skipped_existing", "players_skipped_orphan",
-             "admins_imported", "gift_codes_imported", "redemptions_imported",
+             "admins_imported", "admins_skipped", "gift_codes_imported", "redemptions_imported",
              "id_channels_imported", "furnace_changes_imported",
              "nickname_changes_imported", "test_fids_imported"]
 
@@ -133,7 +134,7 @@ def validate_js_db(path):
     return True, "OK"
 
 
-def _import_alliances(js, alliance_db, gift_db, gt, stats):
+def _import_alliances(js, alliance_db, gift_db, gt, stats, next_id):
     """Map JS alliance IDs to local ones: match by name, else insert with a fresh ID."""
     local_by_name = {name: aid for aid, name in
                      alliance_db.execute("SELECT alliance_id, name FROM alliance_list")}
@@ -143,10 +144,10 @@ def _import_alliances(js, alliance_db, gift_db, gt, stats):
             local_id = local_by_name[a["name"]]
             stats["alliances_matched"] += 1
         else:
-            cur = alliance_db.execute(
-                "INSERT INTO alliance_list (name, discord_server_id, kid) VALUES (?,?,?)",
-                (a["name"], _int(a["guide_id"]), a["state"]))
-            local_id = cur.lastrowid
+            local_id, next_id = next_id, next_id + 1
+            alliance_db.execute(
+                "INSERT INTO alliance_list (alliance_id, name, discord_server_id, kid) VALUES (?,?,?,?)",
+                (local_id, a["name"], _int(a["guide_id"]), a["state"]))
             local_by_name[a["name"]] = local_id  # a duplicate JS name merges into this one
             stats["alliances_new"] += 1
         mapping[a["id"]] = local_id
@@ -183,19 +184,22 @@ def _import_admins(js, settings_db, mapping, stats):
             continue
         # JS owners become Global Admins, never Bot Owner - the local install keeps its single owner.
         is_initial = 1 if ad["is_owner"] else 0
+        try:
+            scoped = [mapping[a_id] for a_id in json.loads(ad["alliances"] or "[]") if a_id in mapping]
+        except (ValueError, TypeError):
+            scoped = []
+        # Without an alliance they would become Server Admin here, which is more than they had.
+        if not is_initial and not scoped:
+            stats["admins_skipped"] += 1
+            continue
         cur = settings_db.execute(
             "INSERT OR IGNORE INTO admin (id, is_initial, is_owner) VALUES (?,?,0)",
             (uid, is_initial))
-        stats["admins_imported"] += cur.rowcount
-        try:
-            scoped = json.loads(ad["alliances"] or "[]")
-        except (ValueError, TypeError):
-            scoped = []
-        for a_id in scoped:
-            if a_id in mapping:
-                settings_db.execute(
-                    "INSERT OR IGNORE INTO adminserver (admin, alliances_id) VALUES (?,?)",
-                    (uid, mapping[a_id]))
+        if not cur.rowcount:
+            continue  # already an admin here, keeps their own permissions
+        stats["admins_imported"] += 1
+        settings_db.executemany("INSERT OR IGNORE INTO adminserver (admin, alliances_id) VALUES (?,?)",
+                                [(uid, alliance_id) for alliance_id in scoped])
 
 
 def _import_gift_data(js, gift_db, gt, stats):
@@ -260,7 +264,7 @@ def run_import(js_db_path, db_dir, game_type=GAME_TYPE, dry_run=False):
     """Merge one game's data from the JS Database.db into this bot's db/ files.
 
     Existing rows always win; JS alliance IDs are remapped (match by name,
-    else fresh AUTOINCREMENT ID). Returns a stats dict. Sync - call via
+    else a new ID). Returns a stats dict. Sync - call via
     asyncio.to_thread from the bot.
     """
     missing = [f for f in TARGET_DB_FILES if not os.path.isfile(os.path.join(db_dir, f))]
@@ -272,7 +276,8 @@ def run_import(js_db_path, db_dir, game_type=GAME_TYPE, dry_run=False):
     js.row_factory = sqlite3.Row
     conns = {f: sqlite3.connect(os.path.join(db_dir, f), timeout=30.0) for f in TARGET_DB_FILES}
     try:
-        mapping = _import_alliances(js, conns["alliance.sqlite"], conns["giftcode.sqlite"], game_type, stats)
+        mapping = _import_alliances(js, conns["alliance.sqlite"], conns["giftcode.sqlite"], game_type, stats,
+                                    next_alliance_id(db_dir))
         _import_players(js, conns["users.sqlite"], game_type, mapping, stats)
         _import_admins(js, conns["settings.sqlite"], mapping, stats)
         _import_gift_data(js, conns["giftcode.sqlite"], game_type, stats)
@@ -298,6 +303,7 @@ STAT_LABELS = [
     ("players_imported", "Members"),
     ("players_skipped_existing", "Members already here (skipped)"),
     ("admins_imported", "Admins"),
+    ("admins_skipped", "Admins without an alliance here (skipped)"),
     ("gift_codes_imported", "Gift codes"),
     ("redemptions_imported", "Redemption records"),
     ("id_channels_imported", "ID channels"),

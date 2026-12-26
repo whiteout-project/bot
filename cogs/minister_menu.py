@@ -298,7 +298,8 @@ class MinisterSettings(MinisterPage):
             return
 
         async def save(interaction, text):
-            await self.cog.show_settings_menu(interaction, self.cog.save_names(self.guild_id, day, text))
+            await self.cog.show_settings_menu(interaction, self.cog.save_names(
+                self.guild_id, day, text, interaction.user.id))
         await interaction.response.send_modal(FieldForm("Update Names", save, lines=field(
             "Per line: id, name", "\n".join(lines), hint="12345678, PlayerName", long=True, limit=4000)))
 
@@ -586,20 +587,31 @@ class MinisterMenu(commands.Cog):
                UNION SELECT 1 FROM minister_players WHERE fid = ?""",
             (guild_id, fid, guild_id, fid, fid)).fetchone() is not None
 
+    def may_name(self, guild_id: int, fid: int, user_id: int) -> bool:
+        """Players who are booked or signed up here, and members of the alliances this admin manages."""
+        member = self.users_conn.execute("SELECT alliance FROM users WHERE fid = ?", (fid,)).fetchone()
+        if member is None:
+            return self.is_signed_up(guild_id, fid)
+        alliance_ids, is_global = PermissionManager.get_admin_alliance_ids(user_id, guild_id)
+        return is_global or str(member[0]) in map(str, alliance_ids) or self.svs_conn.execute(
+            """SELECT 1 FROM appointments WHERE guild_id = ? AND fid = ?
+               UNION SELECT 1 FROM minister_applications WHERE guild_id = ? AND fid = ?""",
+            (guild_id, fid, guild_id, fid)).fetchone() is not None
+
     def save_name(self, fid: int, name: str) -> bool:
         if self.is_member(fid):
             return bool(apply_member_edit(fid, nickname=name))
         upsert_player(self.svs_conn, fid, nickname=name)
         return True
 
-    def save_names(self, guild_id: int, day: str, text: str) -> str:
+    def save_names(self, guild_id: int, day: str, text: str, user_id: int) -> str:
         """Saves one `id, name` per line. Returns what happened."""
         updated, skipped, unknown = 0, 0, []
         for line in filter(None, map(str.strip, text.splitlines())):
             fid, _, name = (part.strip() for part in line.partition(","))
             if not (fid.isascii() and fid.isdigit()) or not name:
                 skipped += 1
-            elif not self.is_member(int(fid)) and not self.is_signed_up(guild_id, int(fid)):
+            elif not self.may_name(guild_id, int(fid), user_id):
                 unknown.append(fid)
             elif self.save_name(int(fid), name):
                 updated += 1

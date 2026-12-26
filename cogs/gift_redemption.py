@@ -54,6 +54,19 @@ def save_pending_code(cog, giftcode):
     cog.conn.commit()
 
 
+def remember_deleted_code(cog, giftcode):
+    """The API still has the code, so without this the next sync would add it again."""
+    cog.cursor.execute("CREATE TABLE IF NOT EXISTS deleted_gift_codes (giftcode TEXT PRIMARY KEY)")
+    cog.cursor.execute("INSERT OR IGNORE INTO deleted_gift_codes VALUES (?)", (giftcode,))
+
+
+def deleted_codes(cursor) -> set:
+    try:
+        return {code for (code,) in cursor.execute("SELECT giftcode FROM deleted_gift_codes")}
+    except sqlite3.OperationalError:
+        return set()  # nothing was ever deleted
+
+
 def clear_redemptions(cog, giftcode, source):
     """A code held as invalid that validates again: clear old redemptions so members can claim it again.
     Returns how many were cleared."""
@@ -191,14 +204,22 @@ async def handle_member_redeem_process(cog, process):
     results = {}
     removals, api_checks = [], []
     tried = 0
+    retries = MAX_RETRY_CYCLES
     for done, giftcode in enumerate(codes, start=1):
         tried = done
-        try:
-            status = await claim_giftcode_rewards_wos(cog, fid, giftcode, removal_collector=removals,
-                                                      api_checks=api_checks)
-        except Exception as e:
-            cog.logger.exception(f"GiftOps: catch-up redemption failed for FID {fid}/{giftcode}: {e}")
-            status = "ERROR"
+        while True:
+            try:
+                status = await claim_giftcode_rewards_wos(cog, fid, giftcode, removal_collector=removals,
+                                                          api_checks=api_checks)
+            except Exception as e:
+                cog.logger.exception(f"GiftOps: catch-up redemption failed for FID {fid}/{giftcode}: {e}")
+                status = "ERROR"
+            if status not in RETRY_REASONS or not retries:
+                break
+            retries -= 1
+            if process_queue and process_queue.should_preempt():
+                raise PreemptedException()  # starts over later, codes that worked are skipped
+            await asyncio.sleep(API_RATE_LIMIT_COOLDOWN)
         results[status] = results.get(status, 0) + 1
         # Persist progress so the Member States screens can show a live line.
         if process_queue:
@@ -333,8 +354,8 @@ async def handle_gift_redeem_process(cog, process):
     await _record_batch_start(cog, batch_id, alliance_id)
 
     try:
-        # False means it bailed before redeeming anyone (no channel, invalid
-        # code, no members) — record that, don't report a phantom success.
+        # False means it didn't get to everyone (invalid code, no members, stopped):
+        # record that, don't report a phantom success.
         ok = await use_giftcode_for_alliance(cog, alliance_id, giftcode, process=process)
     except PreemptedException:
         # Let the processor re-queue this process; don't touch batch state
@@ -834,8 +855,8 @@ async def _notify_state_resolve_done(cog, details):
 async def _react(message, icon):
     try:
         await message.add_reaction(icon)
-    except (discord.Forbidden, discord.NotFound):
-        pass
+    except discord.HTTPException:
+        pass  # the message is gone by now, or a permission is missing
 
 
 async def _send_existing_code_response(message, giftcode):
@@ -919,6 +940,8 @@ async def _revalidation_loop(cog, giftcode, source):
     """Re-test an inconclusive new code on a bounded backoff so it redeems within minutes
     instead of waiting up to 2h. Best-effort: a restart drops the chain; the 2h loop covers it."""
     try:
+        # A code held as invalid stays that way until a check says it works again.
+        was_invalid = stored_code_status(cog, giftcode) == 'invalid'
         for delay in _REVALIDATION_BACKOFFS:
             await asyncio.sleep(delay)
 
@@ -927,13 +950,16 @@ async def _revalidation_loop(cog, giftcode, source):
                 status = stored_code_status(cog, giftcode)
             except Exception:
                 status = None
-            if status in ('validated', 'invalid'):
+            if status == 'validated' or (status == 'invalid' and not was_invalid):
                 cog.logger.info(f"GiftOps: '{giftcode}' already {status}; stopping re-validation.")
                 return
 
             cog.logger.info(f"GiftOps: re-validating pending code '{giftcode}' ({source})")
-            is_valid, msg = await validate_gift_code_immediately(cog, giftcode, source=f"{source}-retry")
+            is_valid, msg = await validate_gift_code_immediately(
+                cog, giftcode, source=f"{source}-retry", force=was_invalid)
             if is_valid and "already validated" not in msg:
+                if was_invalid:
+                    clear_redemptions(cog, giftcode, f"{source}-retry")
                 share_code(cog, giftcode)
                 await start_auto_redemption(cog, giftcode, source=f"{source}-retry")
                 return
@@ -1901,13 +1927,13 @@ async def scan_historical_messages(cog, channel: discord.TextChannel, alliance_i
                 share_code(cog, giftcode)
                 await _process_auto_use(cog, giftcode)
 
-            await found_in[giftcode].add_reaction(
-                theme.warnIcon if is_valid is None else theme.verifiedIcon if is_valid else theme.deniedIcon)
+            await _react(
+                found_in[giftcode], theme.warnIcon if is_valid is None else theme.verifiedIcon if is_valid else theme.deniedIcon)
             await asyncio.sleep(1.0)
 
         for giftcode, message in found_in.items():
             if giftcode not in results['validation_results']:
-                await message.add_reaction(theme.infoIcon)
+                await _react(message, theme.infoIcon)
 
         await _send_scan_results_message(cog, channel, results, alliance_id)
         cog.logger.info(f"History scan complete. Results: {results}")
@@ -2206,7 +2232,7 @@ def _known_invalid_reason(cog, giftcode):
 
 
 async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
-    """Redeems the code for every member. False when it bailed before redeeming anyone."""
+    """Redeems the code for every member. False when it didn't get to everyone."""
     cog.logger.info(f"GiftOps: Starting use_giftcode_for_alliance for Alliance {alliance_id}, Code {giftcode}")
     channel = None
     # Collected so the alliance gets one summary message, not one per member.
@@ -2359,7 +2385,7 @@ async def use_giftcode_for_alliance(cog, alliance_id, giftcode, process=None):
         await post_redemption_summary(cog, channel, alliance_id, alliance_name, giftcode,
                                       run.redeemed, run.already, run.failed)
         await finish_removals(cog, api_checks, removals, confirm=True)
-        return True
+        return not (halted or stopped_by_admin)
 
     except PreemptedException:
         raise

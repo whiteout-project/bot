@@ -8,6 +8,7 @@ import os
 import re
 import io
 import json
+import secrets
 import time
 import base64
 import unicodedata
@@ -667,10 +668,27 @@ class Theme(commands.Cog):
             print(f"[ERROR] Image resizing failed: {e}")
             return None
 
+    def _emoji_api(self) -> tuple[str, dict]:
+        """The address and headers to add and delete emojis of the bot."""
+        return (f"https://discord.com/api/v10/applications/{self.bot.application_id}/emojis",
+                {"Authorization": f"Bot {self.bot.http.token}"})
+
+    async def _delete_emoji(self, icon: str | None):
+        """Deletes the emoji of the bot that an icon used, if it was one."""
+        found = re.search(r'<a?:\w+:(\d+)>', icon or "")
+        if not found:
+            return
+        emojis_url, headers = self._emoji_api()
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), trust_env=True) as session:
+                async with session.delete(f"{emojis_url}/{found[1]}", headers=headers):
+                    pass
+        except Exception as e:
+            logger.warning(f"Could not delete the old emoji {found[1]}: {e}")
+
     async def _upload_emoji(self, icon_name: str, url: str, theme_name: str) -> str | None:
-        """Makes the picture an emoji of the bot, in place of the icon's old one. None when that failed."""
-        emojis_url = f"https://discord.com/api/v10/applications/{self.bot.application_id}/emojis"
-        headers = {"Authorization": f"Bot {self.bot.http.token}"}
+        """Makes the picture an emoji of the bot. None when that failed."""
+        emojis_url, headers = self._emoji_api()
         extension = url.lower()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), trust_env=True) as session:
             async with session.get(url) as resp:
@@ -682,16 +700,10 @@ class Theme(commands.Cog):
                 if image_data is None:
                     return None
 
-            old_emoji = re.search(r'<a?:\w+:(\d+)>', load_theme(theme_name)[icon_name] or "")
-            if old_emoji:
-                try:
-                    async with session.delete(f"{emojis_url}/{old_emoji[1]}", headers=headers):
-                        pass
-                except Exception:
-                    pass
-
-            # Discord emoji names: 2-32 chars, lowercase alphanumeric + underscores only
-            name = re.sub(r'[^a-z0-9]+', '_', f"{theme_name}_{icon_name}".lower()).strip('_')[:32]
+            # Discord emoji names: 2-32 chars, lowercase alphanumeric + underscores only, and used once per bot.
+            # The icon's old emoji still exists now, so the end makes the name a new one.
+            name = re.sub(r'[^a-z0-9]+', '_', f"{theme_name}_{icon_name}".lower()).strip('_')[:27]
+            name = f"{name}_{secrets.token_hex(2)}"
             if extension.endswith('.gif'):
                 mime_type = "image/gif"
             elif extension.endswith(('.jpg', '.jpeg')):
@@ -713,11 +725,14 @@ class Theme(commands.Cog):
         `on_change` is called after that. False when the icon couldn't be changed."""
         from .pimp_my_bot_editor import save_values
         try:
+            old_icon = None
             if value.startswith('http'):
                 value = await self._upload_emoji(icon_name, value, theme_name)
                 if value is None:
                     return False
+                old_icon = load_theme(theme_name)[icon_name]
             save_values(theme_name, {icon_name: value})
+            await self._delete_emoji(old_icon)
         except Exception as e:
             logger.error(f"Edit emoji error: {e}")
             print(f"Edit emoji error: {e}")
@@ -989,7 +1004,7 @@ class Theme(commands.Cog):
             return
         await interaction.response.send_message(f"{theme.exportIcon} Theme **{themename}**", file=file)
 
-    def save_import(self, content: bytes, user_id: int) -> str:
+    def save_import(self, content: bytes, user_id: int, guild_id: int | None) -> str:
         """Adds the theme from an exported file and returns its name. Raises ValueError when it isn't one."""
         theme_data = json.loads(content.decode('utf-8'))
         parts = [theme_data.get(key, {}) for key in ("icons", "dividers", "colors")] if isinstance(theme_data, dict) else []
@@ -1010,6 +1025,7 @@ class Theme(commands.Cog):
         values = {
             'themeName': theme_name,
             'themeCreator': user_id,
+            'created_guild_id': guild_id,
             'is_active': 0,
             'themeDescription': theme_data.get('themeDescription', '')
         }
@@ -1040,7 +1056,7 @@ class Theme(commands.Cog):
         """Adds a theme from a file and answers with the result."""
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            theme_name = self.save_import(await import_file.read(), interaction.user.id)
+            theme_name = self.save_import(await import_file.read(), interaction.user.id, interaction.guild_id)
         except ValueError:
             await interaction.followup.send(f"{theme.deniedIcon} That isn't an exported theme file.", ephemeral=True)
             return

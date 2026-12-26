@@ -442,7 +442,7 @@ class EventReviewView(ui_v2.MenuLayout):
             absent = self._would_be_absent_count()
             unsure = sum(1 for r in self.all_rows if r["status"] in ("likely", "review"))
         unmatched = self._unmatched_total()
-        bits = []
+        bits = [self.session.unread_text()] if getattr(self.session, "unread_images", None) else []
         if to_check:
             bits.append(f"{to_check} played without a registration")
         if unmatched:
@@ -1090,6 +1090,14 @@ class _StatsMvpEditView(_SubScreen):
 
 # ── modals ────────────────────────────────────────────────────────────────
 
+def _kept_player(row: dict, text: str, shown: str) -> tuple | None:
+    """What _resolve_player_field returns for a matched row whose name wasn't touched: the same player.
+    Looking the name up again could pick someone else with that name."""
+    if text != shown or (row.get("fid") or 0) <= 0:
+        return None
+    return row["fid"], row.get("nickname"), row.get("status") or "manual", None
+
+
 async def _resolve_player_field(interaction: discord.Interaction,
                                 view: "EventReviewView", text: str, new_name=None):
     """Resolve an ID or name to (fid, nickname, status, note); an unknown ID is added under `new_name`."""
@@ -1105,7 +1113,7 @@ async def _resolve_player_field(interaction: discord.Interaction,
         if added:
             view.roster = load_alliance_roster(view.session.alliance_id)
             return fid, nick, "manual", note
-        return fid, None, "no_match", note
+        return None, None, "no_match", note  # not a member, so the ID isn't kept
     if text:
         f, st = fuzzy_match_name(text, view.roster, alliance_id=view.session.alliance_id)
         if f is not None:
@@ -1236,6 +1244,7 @@ class _EditMergedRowModal(discord.ui.Modal):
         display = merged_row.get("nickname") or merged_row.get("name") or "player"
         super().__init__(title=f"Edit {display}"[:45])
         self.view = view
+        self.merged_row = merged_row
         self._orig_player = display
 
         self.player_input = discord.ui.TextInput(
@@ -1270,8 +1279,9 @@ class _EditMergedRowModal(discord.ui.Modal):
             await self.view._save_edit(interaction)
             return
 
-        fid, nickname, status, note = await _resolve_player_field(
-            interaction, self.view, name, new_name=self.name_input.value)
+        fid, nickname, status, note = (
+            _kept_player(self.merged_row, name, self._orig_player)
+            or await _resolve_player_field(interaction, self.view, name, new_name=self.name_input.value))
         notes = [note] if note and name != self._orig_player else []
         # Update the row in place (keeps its OCR name for the alias DB); if a
         # bucket has no row yet but a value was entered, create one.
@@ -1329,8 +1339,10 @@ class _EditRowModal(discord.ui.Modal):
             )
             return
 
-        fid, nickname, status, note = await _resolve_player_field(
-            interaction, self.view, player_text, new_name=self.name_input.value)
+        row = self.bucket[self.local_idx] if self.local_idx < len(self.bucket) else {}
+        fid, nickname, status, note = (
+            _kept_player(row, player_text, self._orig_player)
+            or await _resolve_player_field(interaction, self.view, player_text, new_name=self.name_input.value))
         notes = [note] if note and player_text != self._orig_player else []
         if self.local_idx < len(self.bucket):
             # Update in place so the original OCR name (alias key) and _kind survive.

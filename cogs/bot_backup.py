@@ -21,6 +21,8 @@ from .bot_backup_import import NOT_ALLOWED, ImportSourceView
 
 logger = logging.getLogger('bot')
 
+MAX_DM_MB = 10  # Discord's limit for a file from a bot
+
 class BackupOperations(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -96,8 +98,6 @@ class BackupOperations(commands.Cog):
         required_space = estimated_size + (50 if save_locally else 10)  # a DM backup is deleted after sending
         if free_mb < required_space:
             return False, f"Insufficient disk space. Need {required_space:.1f}MB, have {free_mb:.1f}MB"
-        if not save_locally and estimated_size > 24:  # Discord's limit for a DM is 25MB
-            return False, f"Backup too large for Discord ({estimated_size:.1f}MB > 24MB limit)"
         return True, "OK"
 
     def log_backup(self, admin_id: str, success: bool, backup_type: str, method: str, filename: str = None, error_message: str = None):
@@ -252,7 +252,8 @@ class BackupOperations(commands.Cog):
     async def _send_backup(self, user_id: str, path: str, created: datetime.datetime, has_password: bool) -> bool:
         """Sends a backup by DM. False when it's too large or the user can't be reached."""
         file_size = os.path.getsize(path)
-        if file_size > 24 * 1024 * 1024:
+        if file_size > MAX_DM_MB * 1024 * 1024:
+            logger.error(f"Backup is too large for a DM: {file_size / 1024 / 1024:.1f} MB, Discord allows {MAX_DM_MB} MB")
             return False
         filename = os.path.basename(path)
         details = [
@@ -322,7 +323,7 @@ class BackupView(BackupScreen):
             ui_v2.separator(),
             ui_v2.setting_row(theme.saveIcon, "Save a Backup", "In the bot's backups folder",
                               ui_v2.button("Save", self._save, style=discord.ButtonStyle.success)),
-            ui_v2.setting_row(theme.messageIcon, "Send Me a Backup", "By direct message, up to 24 MB",
+            ui_v2.setting_row(theme.messageIcon, "Send Me a Backup", f"By direct message, up to {MAX_DM_MB} MB",
                               ui_v2.button("Send", self._send, style=discord.ButtonStyle.success)),
             ui_v2.setting_row(theme.lockIcon, "Password",
                               "Locks the backups you make" if has_password else "None. New backups open without one",
@@ -348,7 +349,7 @@ class BackupView(BackupScreen):
                             None if filename else "Creation failed")
         if not filename:
             notice = f"{theme.deniedIcon} " + ("The backup couldn't be made. Check the disk space." if save_locally else
-                                               "The backup couldn't be sent. Check that you accept direct messages.")
+                                               f"The backup couldn't be sent. It can be {MAX_DM_MB} MB at most, and you must accept direct messages.")
         elif save_locally:
             path = os.path.join(self.cog.backup_dir, filename)
             notice = f"{theme.verifiedIcon} **Backup saved** ({_megabytes(path)})\n-# `{os.path.abspath(path)}`"

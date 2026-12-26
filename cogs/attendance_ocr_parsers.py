@@ -1417,6 +1417,7 @@ class OcrUploadSession:
         self.known_total_images = 0
         self.processed_images = 0
         self.current_image_idx: Optional[int] = None
+        self.unread_images: list[str] = []
         self.current_phase: Optional[str] = None   # 'ocr' or 'fallback'
         self.current_lang: Optional[str] = None
 
@@ -1526,7 +1527,13 @@ class OcrUploadSession:
         else:
             done = min(self.processed_images, self.known_total_images)
             lines.append(f"{theme.importIcon} **Images read:** {done} of {self.known_total_images}")
+        if self.unread_images:
+            lines.append(f"{theme.warnIcon} {self.unread_text()}")
         return "\n".join(lines) + ("\n" + self.extra_progress_lines()).rstrip()
+
+    def unread_text(self) -> str:
+        names = ", ".join(f"`{name[:40]}`" for name in self.unread_images[:5])
+        return f"{count_text(len(self.unread_images), 'screenshot')} couldn't be read, upload again: {names}"
 
     async def _phase_callback(self, phase: str, lang: str):
         """Update the live OCR phase/language so the progress embed shows which
@@ -1610,7 +1617,9 @@ class OcrUploadSession:
             try:
                 data = await att.read()
                 found = await read(data)
-            except Exception:
+            except Exception as e:
+                logger.warning(f"Attendance OCR: could not read {att.filename}: {e}")
+                self.unread_images.append(att.filename)
                 self.processed_images += 1
                 continue
             yield data, found
@@ -1910,7 +1919,7 @@ class _PointsSession(OcrUploadSession):
                 continue
             if not fid and name_key in seen_names:
                 continue
-            merged.append({"name": r["name"], "value": r["value"]})
+            merged.append(dict(r))  # with the member it was matched to, and present or absent
         self.result_rows = merged
 
     def _merge_open_registration(self, existing: dict):
@@ -1919,10 +1928,7 @@ class _PointsSession(OcrUploadSession):
         and submit closes that session instead of forking a parallel one."""
         self._fill_event_info(existing)
         if not self.registered_rows:
-            self.registered_rows = [
-                {"name": r["name"], "value": r["value"]}
-                for r in existing["registered_rows"]
-            ]
+            self.registered_rows = [dict(r) for r in existing["registered_rows"]]
 
 
 class FoundryBattleSession(_PointsSession):

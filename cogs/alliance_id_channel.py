@@ -372,10 +372,13 @@ class AllianceIDChannel(commands.Cog):
             settings = self.get_guild_settings(guild_id)
             if not settings['scan_enabled']:
                 continue
-            async for message in channel.history(limit=settings['scan_limit'], after=after):
-                if message.author.bot or any(reaction.me for reaction in message.reactions):
-                    continue
-                await self._handle_post(message, alliance_id, warn_invalid, batch)
+            try:
+                async for message in channel.history(limit=settings['scan_limit'], after=after):
+                    if message.author.bot or any(reaction.me for reaction in message.reactions):
+                        continue
+                    await self._handle_post(message, alliance_id, warn_invalid, batch)
+            except Exception as e:
+                logger.error(f"ID channel: could not check channel {channel.id}: {e}")
 
     async def _handle_post(self, message, alliance_id, warn_invalid=True, batch=None):
         parsed = parse_id_post(message.content)

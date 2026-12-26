@@ -29,7 +29,7 @@ def _interaction():
         followups.append(kwargs)
 
     return SimpleNamespace(
-        user=SimpleNamespace(id=1),
+        user=SimpleNamespace(id=1), guild_id=1,
         response=SimpleNamespace(send_message=send_message, defer=defer, is_done=lambda: False),
         followup=SimpleNamespace(send=followup_send),
     ), sent, followups

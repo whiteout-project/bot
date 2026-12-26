@@ -196,8 +196,11 @@ class GiftCodeAPI:
         """Stores and validates the codes we didn't have yet, and the ones we hold as invalid."""
         new_codes = []
         try:
+            deleted = gift_redemption.deleted_codes(self.cursor)
             for code, date in api_codes.items():
                 if code not in db_codes:
+                    if code in deleted:
+                        continue  # an admin deleted it here
                     self.cursor.execute(
                         "INSERT OR IGNORE INTO gift_codes (giftcode, date, validation_status) VALUES (?, ?, ?)",
                         (code, date.strftime("%Y-%m-%d"), "pending"))

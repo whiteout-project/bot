@@ -16,6 +16,7 @@ def test_classify_probe():
     assert res.classify_probe(429, {}) == "throttle"
     assert res.classify_probe(500, {}) == "throttle"
     assert res.classify_probe(200, {}) == "error"
+    assert res.classify_probe(200, {"msg": "Sign Error", "err_code": 0}) == "error"  # says nothing about the state
 
 
 def _cog():

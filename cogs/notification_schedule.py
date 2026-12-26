@@ -204,7 +204,7 @@ class NotificationSchedule(commands.Cog):
             await asyncio.sleep(60)
 
     def _boards_changing_section(self) -> set[int]:
-        """The boards with an event that becomes SOON or IMMINENT in the next 5 minutes."""
+        """The boards with an event that became SOON or IMMINENT since the last check, 5 minutes ago."""
         # bear_notifications is created by the notification_system cog
         self.cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bear_notifications'")
         if not self.cursor.fetchone():
@@ -224,7 +224,7 @@ class NotificationSchedule(commands.Cog):
                     next_time = pytz.UTC.localize(next_time)
 
                 hours_until = (next_time - now_utc).total_seconds() / 3600.0
-                if 6.0 < hours_until <= 6.083 or 1.0 < hours_until <= 1.083:
+                if 5.9 <= hours_until < 6.0 or 0.9 <= hours_until < 1.0:
                     channel = self.bot.get_channel(channel_id)
                     if channel:
                         board_ids.update(self._boards_showing(channel.guild.id, [channel_id]))
@@ -359,6 +359,13 @@ class NotificationSchedule(commands.Cog):
             if not new_channel.permissions_for(new_channel.guild.me).send_messages:
                 return (False, "Bot doesn't have permission to send messages in the new channel!")
 
+            self.cursor.execute("""
+                SELECT 1 FROM notification_schedule_boards
+                WHERE guild_id = ? AND channel_id = ? AND board_type = ? AND target_channel_id IS ?
+            """, (board["guild_id"], new_channel_id, board["board_type"], board.get("target_channel_id")))
+            if self.cursor.fetchone():
+                return (False, "That channel already has the same board.")
+
             new_message = await ui_v2.send(new_channel, await self.board_page(board_id))
 
             if board["auto_pin"]:
@@ -366,11 +373,6 @@ class NotificationSchedule(commands.Cog):
                     await new_message.pin()
                 except Exception:
                     pass
-
-            try:
-                await self._delete_board_message(board)
-            except Exception:
-                pass  # Old message already deleted
 
             self.cursor.execute("""
                 UPDATE notification_schedule_boards
@@ -380,11 +382,17 @@ class NotificationSchedule(commands.Cog):
 
             self.conn.commit()
 
+            try:
+                await self._delete_board_message(board)
+            except Exception:
+                pass  # Old message already deleted
+
             self.logger.info(f"[SCHEDULE] Board moved - ID: {board_id}, From: {board['channel_id']}, To: {new_channel_id}")
 
             return (True, None)
 
         except Exception as e:
+            self.conn.rollback()
             self.logger.error(f"[SCHEDULE] Failed to move board - ID: {board_id}, Error: {e}")
             print(f"[ERROR] Failed to move schedule board: {e}")
             traceback.print_exc()

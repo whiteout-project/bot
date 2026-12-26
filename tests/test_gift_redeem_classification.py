@@ -286,6 +286,6 @@ def test_stop_request_ends_redemption_early_with_a_summary(monkeypatch):
     cog.bot = types.SimpleNamespace(get_channel=lambda cid: None,
                                     get_cog=lambda name: pq if name == "ProcessQueue" else None)
     result = asyncio.run(gr.use_giftcode_for_alliance(cog, 5, "CODE"))
-    assert result is True                         # finished normally, not requeued
+    assert result is False                        # ended without a requeue, but not everyone was tried
     assert claims["n"] == 0
     assert "failed" in captured                   # the summary still went out

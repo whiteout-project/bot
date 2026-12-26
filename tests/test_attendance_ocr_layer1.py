@@ -1126,4 +1126,4 @@ def test_reupload_of_a_closed_event_lists_each_player_once(monkeypatch):
         "alliance_rank": None, "event_time": None, "event_date": None, "event_subtype": None,
         "alliance_scores": [], "stats": {}, "mvps": [],
         "rows": [{"fid": 1, "name": "Alice Wonder", "value": 400}, {"fid": 2, "name": "Bob", "value": 300}]})
-    assert session.result_rows == [{"name": "Alice Wond3r", "value": 500}, {"name": "Bob", "value": 300}]
+    assert session.result_rows == [{"name": "Alice Wond3r", "value": 500}, {"fid": 2, "name": "Bob", "value": 300}]

@@ -191,6 +191,7 @@ def _apply_member_csv(text, alliance_id, server_id, known):
     profiles = _extract_profiles_from_csv(text)
     discord_by_fid = dict(_discord_cells(text))
     stored = _stored_discord_ids() if discord_by_fid else {}
+    members = _known_fids(alliance_id)
     updated, skipped = 0, 0
     errors, state_fids = [], []
     pending, blocked = {}, set()
@@ -227,6 +228,9 @@ def _apply_member_csv(text, alliance_id, server_id, known):
             changed = bool(row_updated)
             state_fids.extend(row_states)
         if discord_id is not None:
+            if fid not in members:
+                errors.append(f"`{fid}` - is in another alliance")
+                continue
             result = _link_member_discord(fid, discord_id, server_id)
             if result in (discord_link.LINKED, discord_link.MOVED):
                 changed = True
@@ -387,9 +391,11 @@ async def transfer_members(bot, user, members, source, target, actor_label="Admi
     return lock_ok, locked_kid, moved, skipped
 
 
-def _known_fids() -> set[str]:
+def _known_fids(alliance_id=None) -> set[str]:
+    """The IDs of every member, or of one alliance."""
     with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as db:
-        return {str(fid) for (fid,) in db.execute("SELECT fid FROM users")}
+        return {str(fid) for fid, home in db.execute("SELECT fid, alliance FROM users")
+                if alliance_id is None or str(home) == str(alliance_id)}
 
 
 async def import_member_file(cog, interaction: discord.Interaction, alliance_id, text: str) -> tuple[str, bool]:
@@ -545,10 +551,10 @@ class AllianceMemberOperations(commands.Cog):
             existing = self.c_users.execute("SELECT nickname, alliance FROM users WHERE fid=?", (fid,)).fetchone()
             if existing:
                 nickname, home = existing
-                if not home or str(home) in alliances:
+                if home and str(home) in alliances:
                     (report.added if fid in added_before else report.existing).append((fid, nickname))
                     continue
-                # Orphan (alliance deleted): drop stale row so the ID can be re-added.
+                # Orphan (alliance deleted, or none): drop stale row so the ID can be re-added.
                 self.c_users.execute("DELETE FROM users WHERE fid=?", (fid,))
                 self.conn_users.commit()
             if fid not in report.failed:

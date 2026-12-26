@@ -41,7 +41,8 @@ from .minister_signup import (
     upsert_player,
     with_points,
 )
-from .notification_fields import FieldForm
+from .notification_event_types import get_timezone
+from .notification_fields import FieldForm, read_zone, zone_label
 from .notification_fields import field as form_field
 from .pimp_my_bot import count_text, menu_timeout, theme
 
@@ -168,13 +169,15 @@ def _date_parts(text: str, day_first: bool) -> tuple[tuple[int, int, int], str] 
     return (year, first, second), text[found.end():]
 
 
-def parse_timestamp(text: str, day_first: bool = False) -> datetime | None:
+def parse_timestamp(text: str, day_first: bool = False, zone: str = "UTC") -> datetime | None:
+    """The moment in a timestamp cell. Google writes them without a timezone, in the one of the sheet."""
     text = text.strip()
     if not text:
         return None
+    tz = get_timezone(zone)
     try:
         found = datetime.fromisoformat(text)
-        return found if found.tzinfo else found.replace(tzinfo=timezone.utc)
+        return found if found.tzinfo else tz.localize(found).astimezone(timezone.utc)
     except ValueError:
         pass
     parts = _date_parts(text, day_first)
@@ -185,8 +188,8 @@ def parse_timestamp(text: str, day_first: bool = False) -> datetime | None:
     if clock is None:
         return None
     try:
-        return datetime(year, month, day, *clock, tzinfo=timezone.utc)
-    except ValueError:
+        return tz.localize(datetime(year, month, day, *clock)).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
 
 
@@ -229,6 +232,10 @@ def mapped_column(mapping: dict, key: str) -> str | None:
     return mapping.get(key)
 
 
+def sheet_zone(mapping: dict) -> str:
+    return mapping.get("zone") or "UTC"
+
+
 def _cell(cells: dict[str, str], mapping: dict, key: str) -> str:
     column = mapped_column(mapping, key)
     return cells.get(column, "") if column else ""
@@ -243,7 +250,7 @@ def _parse_player(cells: dict[str, str], mapping: dict, slots: list[str] | None,
     fid, tag_text = parse_player_id(clean_id(_cell(cells, mapping, "id"))), _cell(cells, mapping, "tag")
     if fid is None:
         return {}, ID_NOT_NUMBER
-    stamp = parse_timestamp(_cell(cells, mapping, "timestamp"), day_first)
+    stamp = parse_timestamp(_cell(cells, mapping, "timestamp"), day_first, sheet_zone(mapping))
     if stamp is None:
         return {}, "unreadable timestamp"
     tag = normalise_tag(tag_text) if tag_text else None
@@ -353,6 +360,29 @@ def store_column(conn: sqlite3.Connection, guild_id: int, key: str, column: str 
     else:
         target[name] = column
     set_setting(conn, guild_id, "sheet_mapping", json.dumps(mapping))
+
+
+def store_zone(conn: sqlite3.Connection, guild_id: int, zone: str) -> None:
+    """Saves the timezone of the sheet and moves the times of the answers that were already read along with it.
+    Answers that were skipped as older than this cycle are looked at again."""
+    mapping = load_mapping(conn, guild_id)
+    old, new = get_timezone(sheet_zone(mapping)), get_timezone(zone)
+    started = cycle_start(conn, guild_id)
+    mapping["zone"] = zone
+    for key, imported_at in conn.execute(
+            "SELECT row_key, imported_at FROM minister_sheet_imports WHERE guild_id = ?", (guild_id,)).fetchall():
+        try:
+            stamp = datetime.fromisoformat(imported_at)
+        except (TypeError, ValueError):
+            continue
+        if started is not None and stamp < started:
+            conn.execute("DELETE FROM minister_sheet_imports WHERE guild_id = ? AND row_key = ?", (guild_id, key))
+        else:
+            moved = new.localize(stamp.astimezone(old).replace(tzinfo=None)).astimezone(timezone.utc)
+            conn.execute("UPDATE minister_sheet_imports SET imported_at = ? WHERE guild_id = ? AND row_key = ?",
+                         (moved.isoformat(), guild_id, key))
+    set_setting(conn, guild_id, "sheet_mapping", json.dumps(mapping))
+    conn.commit()
 
 
 def field_labels(conn: sqlite3.Connection, guild_id: int) -> list[str]:
@@ -705,6 +735,7 @@ class SheetSettings(LeaderPage):
         buttons = [ui_v2.button("Change Link" if self.url else "Set Link", self.link_clicked, emoji=theme.linkIcon,
                                 style=discord.ButtonStyle.primary)]
         if self.url:
+            buttons.append(ui_v2.button("Timezone", self.zone_clicked, emoji=theme.globeIcon))
             buttons.append(ui_v2.button("Remove Sheet", self.remove_clicked, emoji=theme.trashIcon,
                                         style=discord.ButtonStyle.danger))
         if back is not None:
@@ -727,7 +758,7 @@ class SheetSettings(LeaderPage):
                                         description=(columns[key] or NOT_IN_SHEET_LABEL)[:OPTION_LIMIT])
                    for key, label in labels.items()]
         blocks = [
-            ui_v2.text(f"**Sheet:** {self.url}\n{mapping_status(mapping, mode)}"),
+            ui_v2.text(f"**Sheet:** {self.url}\n**Timezone:** {zone_label(sheet_zone(mapping))}\n{mapping_status(mapping, mode)}"),
             ui_v2.text("\n".join(f"**{escape_markdown(label)}:** {escape_markdown(columns[key][:60]) if columns[key] else NOT_IN_SHEET_LABEL}"
                                  for key, label in labels.items())),
             ui_v2.select("Pick a detail to change its column", details, self.detail_picked)]
@@ -759,6 +790,14 @@ class SheetSettings(LeaderPage):
 
     async def link_clicked(self, interaction: discord.Interaction):
         await self.cog.ask_link(interaction, self.back)
+
+    async def zone_clicked(self, interaction: discord.Interaction):
+        async def save(interaction, zone):
+            store_zone(self.cog.svs_conn, self.guild_id, read_zone(zone))
+            await self.reopen(interaction)
+        await interaction.response.send_modal(FieldForm("Timezone of the Sheet", save, zone=form_field(
+            "In Google Sheets: File > Settings", zone_label(sheet_zone(load_mapping(self.cog.svs_conn, self.guild_id))),
+            hint="UTC, UTC+3 or Europe/Istanbul", limit=50)))
 
     async def remove_clicked(self, interaction: discord.Interaction):
         async def remove(interaction):

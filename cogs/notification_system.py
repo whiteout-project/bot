@@ -596,6 +596,7 @@ class NotificationSystem(commands.Cog):
         finally:
             self.cursor.execute("UPDATE notification_history SET deleted_at = ? WHERE id = ?",
                                 (datetime.now(pytz.UTC).isoformat(), history_id))
+            self.conn.commit()  # before the next message: an open write locks the database for the whole bot
 
     async def check_message_deletions(self):
         """Background task to delete messages when their scheduled time arrives"""
@@ -629,7 +630,10 @@ class NotificationSystem(commands.Cog):
 
     async def check_notifications(self):
         await self.bot.wait_until_ready()
+        previous = None
         while not self.bot.is_closed():
+            # One time for the whole round: sending takes a while, and everything due now has to go out.
+            now = datetime.now(pytz.UTC)
             try:
                 self.cursor.execute("""
                     SELECT id, guild_id, channel_id, hour, minute, timezone, description,
@@ -642,7 +646,7 @@ class NotificationSystem(commands.Cog):
                 for notification in self.cursor.fetchall():
                     try:
                         with use_guild_theme(notification[1]):
-                            await self.process_notification(notification)
+                            await self.process_notification(notification, now, previous)
                     except Exception as e:
                         logger.error(f"Error processing notification {notification[0]}: {e}")
                         print(f"Error processing notification {notification[0]}: {e}")
@@ -651,6 +655,7 @@ class NotificationSystem(commands.Cog):
                 logger.error(f"Error in notification checker: {e}")
                 print(f"Error in notification checker: {e}")
 
+            previous = now
             await asyncio.sleep(0.1)
 
     def get_guild_deletion_settings(self, guild_id: int) -> tuple[bool, int]:
@@ -817,25 +822,30 @@ class NotificationSystem(commands.Cog):
                 await send(plain_text)
         return sent_message_ids
 
-    async def process_notification(self, notification):
+    async def process_notification(self, notification, now: datetime | None = None, previous: datetime | None = None):
+        """Sends a notification when it's due. `previous` is when the round before `now` started."""
         (id, guild_id, channel_id, hour, minute, timezone, description,
          notification_type, mention_type, repeat_enabled, repeat_minutes,
          _, _, _, _, next_notification, event_type, instance_identifier, custom_delete_delay_minutes) = notification
         try:
             tz = get_timezone(timezone)
-            now = datetime.now(tz)
+            now = now.astimezone(tz) if now else datetime.now(tz)
             next_time = datetime.fromisoformat(next_notification)
+            notification_times = _send_times(notification_type, description)
+            minutes_until = (next_time - now).total_seconds() / 60
+            # Minutes the round before this one took. What became due meanwhile is sent now, unless the PC slept.
+            round_took = min(10, (now - previous).total_seconds() / 60) if previous else 0
+            missed = next((minutes for minutes in notification_times
+                           if minutes_until - minutes <= -0.1 <= minutes_until - minutes + round_took - 0.2), None)
 
-            if next_time < now:
+            if next_time < now and missed is None:
                 next_time = self._next_after_missed(id, next_time, now, hour, minute, tz, repeat_enabled, repeat_minutes)
                 self.cursor.execute("UPDATE bear_notifications SET next_notification = ? WHERE id = ?",
                                     (next_time.isoformat(), id))
                 self.conn.commit()
                 return
 
-            minutes_until = (next_time - now).total_seconds() / 60
-            notification_times = _send_times(notification_type, description)
-            current_time = next((minutes for minutes in notification_times if abs(minutes_until - minutes) < 0.1), None)
+            current_time = next((minutes for minutes in notification_times if abs(minutes_until - minutes) < 0.1), missed)
             if current_time is None or self._sent_recently(id, current_time):
                 return
             if notification_type == CUSTOM_TIMES:
@@ -854,7 +864,7 @@ class NotificationSystem(commands.Cog):
             await self.delete_previous_notifications(id, channel_id, event_type, instance_identifier)
 
             mention = await _mention_text(channel.guild, mention_type)
-            rounded_time = round(minutes_until)
+            rounded_time = max(0, round(minutes_until))
             time_text = _time_left_text(rounded_time)
             start = next_time.astimezone(tz)
 

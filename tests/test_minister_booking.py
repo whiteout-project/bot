@@ -344,14 +344,15 @@ def test_archive_screen_reads_the_stored_tag(tmp_path, monkeypatch):
         cog.users_conn.close()
 
 
-def test_update_names_saves_signup_only_players(sync_dbs):
+def test_update_names_saves_signup_only_players(sync_dbs, monkeypatch):
+    monkeypatch.setattr(mm.PermissionManager, "get_admin_alliance_ids", staticmethod(lambda user_id, guild_id: ([], True)))
     svs, users, alliance = _dbs()
     _stored_user(1)
     cog, _ = _mk_cog(svs, users, alliance)
     cog.users_conn = sqlite3.connect("db/users.sqlite")
     _add(svs, 99, "10:00", alliance=0)
     signup.save_application(svs, GUILD, 98, "Research Day", 0, 24, {}, "button", "2026-11-15T12:00:00")
-    notice = cog.save_names(GUILD, "Construction", "99, Outsider\n98, Applicant\n55, Stranger\n1, Alice\nnonsense")
+    notice = cog.save_names(GUILD, "Construction", "99, Outsider\n98, Applicant\n55, Stranger\n1, Alice\nnonsense", 7)
     assert signup.get_player(svs, 99)["nickname"] == "Outsider"
     assert signup.get_player(svs, 98)["nickname"] == "Applicant"
     assert signup.get_player(svs, 55) is None and signup.get_player(svs, 1) is None

@@ -34,6 +34,8 @@ class _Cog:
 
 def _view(monkeypatch, alliance_id=ALLIANCE):
     monkeypatch.setattr(bear_track, "menu_timeout", lambda: 60.0)
+    monkeypatch.setattr(bear_track.PermissionManager, "get_admin_alliances",
+                        staticmethod(lambda user_id, guild_id: ([(ALLIANCE, "Test Alliance")], False)))
     cog = _Cog()
 
     async def build():

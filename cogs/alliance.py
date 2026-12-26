@@ -7,10 +7,12 @@ from discord.ext import commands
 import sqlite3
 import asyncio
 import logging
+import os
 from contextlib import closing
 from . import ui_v2
 from .alliance_menu import may_manage
 from .db_helpers import add_missing_columns
+from .permission_handler import PermissionManager
 from .pimp_my_bot import count_text, theme
 
 logger = logging.getLogger('alliance')
@@ -70,17 +72,58 @@ def check_alliance_state(alliance_id: int, player_kid) -> "str | None":
     return state_lock_reason(alliance_kid, player_kid)
 
 
+# Tables that keep an alliance's ID after the alliance is deleted
+KEPT_ALLIANCE_IDS = {
+    "users": [("users", "alliance")],
+    "settings": [("adminserver", "alliances_id"), ("adminserver_role", "alliances_id"),
+                 ("redemption_summary_settings", "alliance_id")],
+    "attendance": [("attendance_records", "alliance_id"), ("attendance_sessions", "alliance_id"),
+                   ("ocr_name_alias", "alliance_id"), ("ocr_channel_settings", "alliance_id")],
+    "discipline": [("discipline_records", "alliance_id")],
+    "bear_data": [("bear_hunts", "alliance_id"), ("bear_name_alias", "alliance_id"),
+                  ("bear_ocr_lang_stats", "alliance_id"), ("bear_farm_link", "main_alliance_id"),
+                  ("bear_farm_link", "farm_alliance_id")],
+    "svs": [("minister_archive_appointments", "alliance")],
+}
+
+
+def next_alliance_id(db_dir: str = "db") -> int:
+    """An ID no alliance had before, so a new alliance never takes over what a deleted one left behind."""
+    used = [0]
+    for database, tables in {"alliance": [("alliance_list", "alliance_id")], **KEPT_ALLIANCE_IDS}.items():
+        path = os.path.join(db_dir, f"{database}.sqlite")
+        if not os.path.exists(path):
+            continue
+        with closing(sqlite3.connect(path, timeout=30.0)) as conn:
+            for table, column in tables:
+                try:
+                    used.append(conn.execute(f"SELECT MAX(CAST({column} AS INTEGER)) FROM {table}").fetchone()[0] or 0)
+                except sqlite3.OperationalError as e:
+                    if "no such" not in str(e):
+                        raise
+    return max(used) + 1
+
+
+def check_name_free(conn: sqlite3.Connection, name: str, alliance_id: int | None = None) -> None:
+    """Raises IntegrityError when another alliance has this name. Not every database enforces it."""
+    if conn.execute("SELECT 1 FROM alliance_list WHERE name = ? AND alliance_id IS NOT ?",
+                    (name, alliance_id)).fetchone():
+        raise sqlite3.IntegrityError(f"There already is an alliance named {name}")
+
+
 def rename_alliance(alliance_id: int, name: str) -> None:
     with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as conn:
+        check_name_free(conn, name, alliance_id)
         conn.execute("UPDATE alliance_list SET name = ? WHERE alliance_id = ?", (name, alliance_id))
         conn.commit()
 
 
 def create_alliance(name: str, server_id: int, kid: int | None) -> int:
+    alliance_id = next_alliance_id()
     with closing(sqlite3.connect('db/alliance.sqlite', timeout=30.0)) as conn, conn:
-        alliance_id = conn.execute(
-            "INSERT INTO alliance_list (name, discord_server_id, kid, state_locked) VALUES (?, ?, ?, 0)",
-            (name, server_id, kid)).lastrowid
+        check_name_free(conn, name)
+        conn.execute("INSERT INTO alliance_list (alliance_id, name, discord_server_id, kid, state_locked) "
+                     "VALUES (?, ?, ?, ?, 0)", (alliance_id, name, server_id, kid))
         conn.execute("INSERT INTO alliancesettings (alliance_id, channel_id, interval) VALUES (?, NULL, 0)",
                      (alliance_id,))
     with closing(sqlite3.connect('db/giftcode.sqlite', timeout=30.0)) as conn, conn:
@@ -105,7 +148,8 @@ def delete_alliance_data(alliance_id: int) -> tuple[int, list]:
                     for table, column in tables][0]
 
     members = delete("users", ("users", "alliance"))
-    delete("settings", ("adminserver", "alliances_id"), ("alliance_logs", "alliance_id"))
+    PermissionManager.forget_alliance(alliance_id)
+    delete("settings", ("alliance_logs", "alliance_id"))
     delete("giftcode", ("giftcode_channel", "alliance_id"), ("giftcodecontrol", "alliance_id"))
     with closing(sqlite3.connect('db/id_channel.sqlite', timeout=30.0)) as conn:
         id_channels = conn.execute("SELECT channel_id, info_message_id FROM id_channels WHERE alliance_id = ?",
@@ -121,12 +165,8 @@ def make_first_admin(user_id: int) -> bool:
         if conn.execute("SELECT 1 FROM admin LIMIT 1").fetchone():
             return False
         conn.execute("INSERT INTO admin (id, is_initial) VALUES (?, 1)", (user_id,))
-        return True
-
-
-def is_stored_admin(user_id: int) -> bool:
-    with closing(sqlite3.connect('db/settings.sqlite', timeout=30.0)) as conn:
-        return conn.execute("SELECT 1 FROM admin WHERE id = ?", (user_id,)).fetchone() is not None
+    PermissionManager._admin_cache = None
+    return True
 
 
 class Alliance(commands.Cog):
@@ -166,7 +206,7 @@ class Alliance(commands.Cog):
                     "The Settings Menu opens in a moment."), ephemeral=True)
                 await asyncio.sleep(3)
 
-            if not is_stored_admin(interaction.user.id):
+            if not PermissionManager.is_admin(interaction.user.id)[0]:
                 await interaction.response.send_message(
                     "You do not have permission to access this menu.", ephemeral=True)
                 return
@@ -238,7 +278,7 @@ class Alliance(commands.Cog):
         await ui_v2.ConfirmPage(
             f"Delete {name}?",
             f"This deletes the alliance, its {count_text(members, 'member')}, its channel settings, its gift code settings "
-            "and its admin assignments.\nIt can't be undone.",
+            "and its admin assignments. Admins who only manage this alliance lose their access.\nIt can't be undone.",
             "Delete", confirm, back, user_id=interaction.user.id).display(interaction)
 
     async def delete_alliance(self, alliance_id: int) -> int:

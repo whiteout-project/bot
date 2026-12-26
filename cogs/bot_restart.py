@@ -10,6 +10,8 @@ import sys
 
 from .bot_version import is_version_flag
 
+UPDATE_NOW = "BOT_UPDATE_NOW"  # set for one start: install a pending update without asking
+
 
 def _read(path: str) -> str:
     """The text of a file, empty when it can't be read."""
@@ -40,14 +42,19 @@ def restart_process(allow_update: bool = False, major: int | None = None):
 
     One-shot flags (--repair, --no-venv) are filtered from the relaunch args
     to avoid loops. --no-update is filtered only when allow_update is True, so
-    the startup updater can install a pending release on relaunch. `major` is
+    the startup updater installs a pending release on relaunch. `major` is
     the bot version (2 or 3) to switch to.
     """
     drop = {"--repair", "--no-venv"}
     if allow_update:
         drop.add("--no-update")
+        os.environ[UPDATE_NOW] = "1"
     relaunch_args = [arg for arg in sys.argv if arg not in drop]
     if major:
+        if is_container():
+            # docker/bootstrap.sh reads this, so the choice stays until BOT_VERSION is changed
+            with open(os.path.join("db", "bot_version"), "w") as f:
+                f.write(f"{major} {os.environ.get('BOT_VERSION', '')}\n")
         relaunch_args = [arg for arg in relaunch_args if arg != "--beta" and not is_version_flag(arg)] + [f"--v{major}"]
 
     if sys.platform == "win32":

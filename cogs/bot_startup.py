@@ -29,15 +29,16 @@ class OrphanView(ui_v2.MenuLayout):
         self.page = self.alliance_page = 0
         self._build()
 
-    def _members(self) -> list[tuple]:
-        if self.group in self.orphans:
-            return self.orphans[self.group]
-        return [member for members in self.orphans.values() for member in members]
+    def _still_listed(self, members: list[tuple]) -> list:
+        """The IDs of these members, without the ones another admin handled in the meantime."""
+        listed = {fid for names in self.orphans.values() for fid, _ in names}
+        return [fid for fid, _ in members if fid in listed]
 
     def _build(self, notice: str = ""):
         if self.group not in self.orphans:
             self.group = "all"
-        members = self._members()
+        members = self.members = self.orphans.get(self.group) or [
+            member for names in self.orphans.values() for member in names]
         total = sum(map(len, self.orphans.values()))
         groups = [discord.SelectOption(label=f"All {count_text(total, 'member')}", value="all")]
         groups += [discord.SelectOption(label=f"Alliance ID {aid}"[:100], value=str(aid),
@@ -87,14 +88,14 @@ class OrphanView(ui_v2.MenuLayout):
         self.alliance_page = page
         await self.refresh(interaction)
 
-    async def _handle(self, interaction: discord.Interaction, sql: str, args: tuple, action: str):
-        """Runs `sql` for every member of the picked group, and takes the group off the list."""
+    async def _handle(self, interaction: discord.Interaction, fids: list, sql: str, args: tuple, action: str):
+        """Runs `sql` for these members and takes them off the list."""
         with closing(sqlite3.connect('db/users.sqlite', timeout=30.0)) as conn, conn:
-            conn.executemany(sql, [(*args, fid) for fid, _ in self._members()])
-        if self.group in self.orphans:
-            del self.orphans[self.group]
-        else:
-            self.orphans.clear()
+            conn.executemany(sql, [(*args, fid) for fid in fids])
+        for group, names in list(self.orphans.items()):
+            self.orphans[group] = [member for member in names if member[0] not in fids]
+            if not self.orphans[group]:
+                del self.orphans[group]
         if self.orphans:
             await self.refresh(interaction, f"{theme.verifiedIcon} {action}")
         else:
@@ -110,17 +111,20 @@ class OrphanView(ui_v2.MenuLayout):
         if name is None:
             await self.refresh(interaction, f"{theme.deniedIcon} That alliance is gone.")
             return
-        await self._handle(interaction, "UPDATE users SET alliance = ? WHERE fid = ?", (alliance_id,),
-                           f"Moved {count_text(len(self._members()), 'member')} to {name}.")
+        fids = self._still_listed(self.members)
+        await self._handle(interaction, fids, "UPDATE users SET alliance = ? WHERE fid = ?", (alliance_id,),
+                           f"Moved {count_text(len(fids), 'member')} to {name}.")
 
     async def _ask_delete(self, interaction: discord.Interaction):
-        who = count_text(len(self._members()), "member")
+        members = self.members
 
         async def delete(clicked: discord.Interaction):
             if await self.interaction_check(clicked):
-                await self._handle(clicked, "DELETE FROM users WHERE fid = ?", (), f"Deleted {who}.")
+                fids = self._still_listed(members)
+                await self._handle(clicked, fids, "DELETE FROM users WHERE fid = ?", (),
+                                   f"Deleted {count_text(len(fids), 'member')}.")
 
-        await ui_v2.ConfirmPage("Delete Members", f"{who} will be deleted from the bot.", "Delete", delete,
+        await ui_v2.ConfirmPage("Delete Members", f"{count_text(len(members), 'member')} will be deleted from the bot.", "Delete", delete,
                                 self.refresh).display(interaction)
 
     async def _dismiss(self, interaction: discord.Interaction):

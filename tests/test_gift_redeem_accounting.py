@@ -116,7 +116,7 @@ def _drive(monkeypatch, status, preseed=None, claim=None, queue=None, members=1,
     monkeypatch.setattr(gr, "post_redemption_summary", post or _anoop)
 
     if queue is None:
-        assert asyncio.run(gr.use_giftcode_for_alliance(cog, 5, "CODE")) is True
+        assert asyncio.run(gr.use_giftcode_for_alliance(cog, 5, "CODE")) is (status != "SIGN_ERROR")
     else:
         with pytest.raises(gr.PreemptedException):
             asyncio.run(gr.use_giftcode_for_alliance(cog, 5, "CODE"))
